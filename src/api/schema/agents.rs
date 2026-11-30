@@ -346,19 +346,52 @@ pub struct AgentPromptParams {
 
 /// Hands a task to an idle agent; the calling agent gets a notice when the
 /// task's turn ends, when the target waits for input, and when it goes away.
+/// The calling agent is named by exactly one of `caller_pane_id` and
+/// `remote_caller`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentCallParams {
     /// The agent that does the task, written like an `agent.prompt` target.
     pub target: String,
     /// The task, submitted to the target like an `agent.prompt` text.
     pub text: String,
-    /// Pane of the calling agent; it receives the notices.
-    pub caller_pane_id: String,
+    /// Pane of the calling agent on this server; it receives the notices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_pane_id: Option<String>,
+    /// The calling agent on another machine; its notices go there through
+    /// this server's relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_caller: Option<RemoteCaller>,
     /// Turns remote answers on for the target during the call so that the
     /// calling agent can answer its requests with `agent.answer`; the
     /// previous setting returns when the call ends.
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub answer_requests: bool,
+}
+
+/// A calling agent on another machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RemoteCaller {
+    /// The caller's machine, as the relays name it.
+    pub machine: String,
+    /// The caller's pane on that machine.
+    pub pane_id: String,
+    /// The caller's agent kind, such as `claude`.
+    pub agent: String,
+}
+
+/// Queues a notice of a call that an agent on another machine took, for the
+/// calling agent in `pane_id`. The notice waits for that agent the way the
+/// notices of local calls do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentDeliverCallNoticeParams {
+    /// Pane of the calling agent on this server.
+    pub pane_id: String,
+    /// The calling agent's kind; only that agent receives the notice.
+    pub agent: String,
+    /// The call's id on the target's server, for logs.
+    pub call_id: u64,
+    /// The notice: one line of text.
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

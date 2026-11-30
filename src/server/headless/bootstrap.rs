@@ -29,12 +29,14 @@ pub fn run_server() -> io::Result<()> {
     let loaded_config = config::Config::load();
     let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let event_hub = api::EventHub::default();
+    let relay = api::relay::Relay::default();
     let should_quit = Arc::new(AtomicBool::new(false));
 
     // Start the JSON API socket server.
     let _api_server = match api::start_server_with_stop_control(
         api_tx.clone(),
         event_hub.clone(),
+        relay.clone(),
         should_quit.clone(),
     ) {
         Ok(server) => server,
@@ -60,6 +62,9 @@ pub fn run_server() -> io::Result<()> {
             api_rx,
             event_hub,
         );
+        // The API server started first, with the relay that the app uses
+        // for the notices of calls whose caller is on another machine.
+        app.relay = relay;
         seed_startup_workspace_if_empty(&mut app);
 
         // Create the headless server.
@@ -174,6 +179,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         let api_server = api::start_server_with_stop_control(
             api_tx.clone(),
             event_hub.clone(),
+            app.relay.clone(),
             should_quit.clone(),
         )?;
         let mut server = HeadlessServer::new(

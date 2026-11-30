@@ -669,6 +669,8 @@ mod tests {
                     text: "[herdr] call 3 finished: ...".into(),
                 }],
             }],
+            remote_calls: Vec::new(),
+            remote_notices: Vec::new(),
         };
         let manifest = manifest_for(
             empty_snapshot(),

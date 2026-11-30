@@ -66,9 +66,16 @@ impl ServerHandle {
 pub(crate) fn start_server_with_stop_control(
     api_tx: ApiRequestSender,
     event_hub: EventHub,
+    relay: Relay,
     server_stop: Arc<AtomicBool>,
 ) -> std::io::Result<ServerHandle> {
-    start_server_inner(api_tx, event_hub, default_capabilities(), Some(server_stop))
+    start_server_inner(
+        api_tx,
+        event_hub,
+        relay,
+        default_capabilities(),
+        Some(server_stop),
+    )
 }
 
 fn default_capabilities() -> Option<ServerCapabilities> {
@@ -85,6 +92,7 @@ fn default_capabilities() -> Option<ServerCapabilities> {
 fn start_server_inner(
     api_tx: ApiRequestSender,
     event_hub: EventHub,
+    relay: Relay,
     mut capabilities: Option<ServerCapabilities>,
     server_stop: Option<Arc<AtomicBool>>,
 ) -> std::io::Result<ServerHandle> {
@@ -123,7 +131,6 @@ fn start_server_inner(
 
     let running = Arc::new(AtomicBool::new(true));
     let listener_running = Arc::clone(&running);
-    let relay = Relay::default();
     let thread = std::thread::spawn(move || {
         for stream in listener.incoming() {
             match stream {
@@ -649,6 +656,7 @@ pub(crate) fn api_method_name(method: &Method) -> &'static str {
         Method::AgentStartInNewWorkspace(_) => "agent.start_in_new_workspace",
         Method::AgentPrompt(_) => "agent.prompt",
         Method::AgentCall(_) => "agent.call",
+        Method::AgentDeliverCallNotice(_) => "agent.deliver_call_notice",
         Method::AgentWait(_) => "agent.wait",
         Method::PaneSplit(_) => "pane.split",
         Method::PaneSwap(_) => "pane.swap",

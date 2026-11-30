@@ -14,6 +14,14 @@
 //! Notices point at the target and at the commands that read its reply or
 //! requests; they never carry reply or request content.
 //!
+//! The calling agent may also be on another machine. Its notices then name
+//! the target with this server's machine, `<target>@<machine>`, so that the
+//! commands in them work there, and they leave through the relay instead of
+//! waiting here ([`AppState::take_remote_agent_call_notices`]). The other
+//! way round, a notice that the relay brings for a local caller from the
+//! server of another machine waits in the same queue as a local one
+//! ([`AppState::queue_delivered_agent_call_notice`]).
+//!
 //! Calls are server-owned state on [`AppState`]. Status changes, reply
 //! reports, and request reports advance them; [`AppState::advance_agent_calls`]
 //! runs their timers. The app submits the notices that
@@ -51,14 +59,47 @@ pub(crate) const CALL_NOTICE_SETTLE: Duration = Duration::from_secs(3);
 /// The parties of a new call and how it treats the target's requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NewAgentCall {
-    pub caller_pane: PaneId,
-    pub caller_agent: Agent,
+    pub caller: CallCaller,
     pub callee_pane: PaneId,
     pub callee_agent: Agent,
     /// The calling agent answers the target's requests.
     pub answer_requests: bool,
     /// The call turned remote answers on, so it turns them off when it ends.
     pub turns_remote_answers_off: bool,
+}
+
+/// The agent that made a call, which receives its notices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CallCaller {
+    /// An agent in a pane of this server.
+    Pane { pane: PaneId, agent: Agent },
+    /// An agent on another machine.
+    Remote(RemoteCallCaller),
+}
+
+/// A calling agent on another machine: its machine, its pane there, and its
+/// kind, with the name of this server's machine when the call began, which
+/// its notices use for the target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteCallCaller {
+    pub machine: String,
+    pub pane_id: String,
+    pub agent: Agent,
+    pub target_machine: String,
+}
+
+/// A notice for a calling agent on another machine, which the relay carries
+/// there.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RemoteCallNotice {
+    /// The caller's machine.
+    pub machine: String,
+    /// The caller's pane on that machine.
+    pub pane_id: String,
+    /// The caller's agent kind.
+    pub agent: String,
+    pub call_id: u64,
+    pub text: String,
 }
 
 /// A notice whose calling agent is ready to receive it.
@@ -78,6 +119,8 @@ pub(crate) struct AgentCalls {
     /// The call each target pane is working on; a target takes one at a time.
     by_callee: HashMap<PaneId, u64>,
     notices: HashMap<PaneId, CallerNotices>,
+    /// Notices for callers on other machines that the relay has not taken yet.
+    remote_notices: Vec<RemoteCallNotice>,
     /// Target panes whose remote answers a call turned off.
     remote_answers_changed: Vec<PaneId>,
 }
@@ -91,8 +134,7 @@ impl AgentCalls {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AgentCall {
     id: u64,
-    caller_pane: PaneId,
-    caller_agent: Agent,
+    caller: CallCaller,
     callee_pane: PaneId,
     callee_agent: Agent,
     /// The target's name and public pane id when the call began, for notices
@@ -379,25 +421,37 @@ struct CalleeRef<'a> {
     kind: &'static str,
     name: Option<&'a str>,
     pane: Option<&'a str>,
+    /// The target's machine, named for a caller on another machine.
+    machine: Option<&'a str>,
 }
 
 impl CalleeRef<'_> {
-    /// `codex agent reviewer (pane w1:p2)`.
+    /// `codex agent reviewer (pane w1:p2)`, or for a caller on another
+    /// machine `codex agent reviewer@cpu1 (pane w1:p2@cpu1)`.
     fn description(&self) -> String {
         let mut description = format!("{} agent", self.kind);
         if let Some(name) = self.name {
             description.push(' ');
-            description.push_str(name);
+            description.push_str(&self.on_machine(name));
         }
         if let Some(pane) = self.pane {
-            description.push_str(&format!(" (pane {pane})"));
+            description.push_str(&format!(" (pane {})", self.on_machine(pane)));
         }
         description
     }
 
     /// The target written for `herdr agent` commands.
-    fn target(&self) -> &str {
-        self.name.or(self.pane).unwrap_or(self.kind)
+    fn target(&self) -> String {
+        self.on_machine(self.name.or(self.pane).unwrap_or(self.kind))
+    }
+
+    /// `id` as the caller writes it: with the target's machine when the
+    /// caller is on another machine.
+    fn on_machine(&self, id: &str) -> String {
+        match self.machine {
+            Some(machine) => format!("{id}@{machine}"),
+            None => id.to_owned(),
+        }
     }
 }
 
@@ -468,8 +522,7 @@ impl AppState {
             id,
             AgentCall {
                 id,
-                caller_pane: call.caller_pane,
-                caller_agent: call.caller_agent,
+                caller: call.caller,
                 callee_pane: call.callee_pane,
                 callee_agent: call.callee_agent,
                 callee_name,
@@ -679,6 +732,39 @@ impl AppState {
         ready
     }
 
+    /// The notices for callers on other machines since the last call, for
+    /// the relay to carry.
+    pub(crate) fn take_remote_agent_call_notices(&mut self) -> Vec<RemoteCallNotice> {
+        std::mem::take(&mut self.agent_calls.remote_notices)
+    }
+
+    /// Queues a notice that the server of another machine sent for the
+    /// calling agent `agent` in `caller_pane`. It waits for that agent like
+    /// the notice of a local call. A pane runs one agent at a time, so
+    /// notices still queued there for another agent, which is not detected
+    /// now, give way to it.
+    pub(crate) fn queue_delivered_agent_call_notice(
+        &mut self,
+        caller_pane: PaneId,
+        agent: Agent,
+        call_id: u64,
+        text: String,
+    ) {
+        let queue = self
+            .agent_calls
+            .notices
+            .entry(caller_pane)
+            .or_insert_with(|| CallerNotices::new(agent));
+        if queue.agent != agent {
+            tracing::debug!(
+                pane = caller_pane.raw(),
+                "dropping agent call notices of another agent in the caller pane"
+            );
+            *queue = CallerNotices::new(agent);
+        }
+        queue.pending.push_back(CallNotice { call_id, text });
+    }
+
     /// The first notice of `caller_pane` was submitted.
     pub(crate) fn agent_call_notice_submitted(&mut self, caller_pane: PaneId) {
         let readiness = self
@@ -729,7 +815,9 @@ impl AppState {
             .agent_calls
             .calls
             .values()
-            .filter(|call| call.caller_pane == caller_pane)
+            .filter(
+                |call| matches!(call.caller, CallCaller::Pane { pane, .. } if pane == caller_pane),
+            )
             .map(|call| call.id)
             .collect::<Vec<_>>();
         for call_id in call_ids {
@@ -784,6 +872,10 @@ impl AppState {
             ),
             None => (call.callee_name.clone(), call.callee_public_pane_id.clone()),
         };
+        let target_machine = match &call.caller {
+            CallCaller::Pane { .. } => None,
+            CallCaller::Remote(caller) => Some(caller.target_machine.as_str()),
+        };
         let text = notice_text(
             call.id,
             outcome,
@@ -791,18 +883,32 @@ impl AppState {
                 kind: crate::detect::agent_label(call.callee_agent),
                 name: name.as_deref(),
                 pane: pane.as_deref(),
+                machine: target_machine,
             },
             call.reply_after,
         );
-        self.agent_calls
-            .notices
-            .entry(call.caller_pane)
-            .or_insert_with(|| CallerNotices::new(call.caller_agent))
-            .pending
-            .push_back(CallNotice {
-                call_id: call.id,
-                text,
-            });
+        match &call.caller {
+            CallCaller::Pane { pane, agent } => {
+                self.agent_calls
+                    .notices
+                    .entry(*pane)
+                    .or_insert_with(|| CallerNotices::new(*agent))
+                    .pending
+                    .push_back(CallNotice {
+                        call_id: call.id,
+                        text,
+                    });
+            }
+            CallCaller::Remote(caller) => {
+                self.agent_calls.remote_notices.push(RemoteCallNotice {
+                    machine: caller.machine.clone(),
+                    pane_id: caller.pane_id.clone(),
+                    agent: crate::detect::agent_label(caller.agent).to_owned(),
+                    call_id: call.id,
+                    text,
+                });
+            }
+        }
     }
 }
 
@@ -821,12 +927,24 @@ pub(crate) struct AgentCallsHandoff {
     pub calls: Vec<AgentCallHandoff>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<CallerNoticesHandoff>,
+    /// Calls whose caller is on another machine. Absent from older
+    /// manifests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_calls: Vec<RemoteAgentCallHandoff>,
+    /// Notices for callers on other machines that no relay has accepted
+    /// yet. Absent from older manifests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_notices: Vec<RemoteCallNotice>,
 }
 
 #[cfg(unix)]
 impl AgentCallsHandoff {
     pub(crate) fn is_empty(&self) -> bool {
-        self.last_call_id == 0 && self.calls.is_empty() && self.notices.is_empty()
+        self.last_call_id == 0
+            && self.calls.is_empty()
+            && self.notices.is_empty()
+            && self.remote_calls.is_empty()
+            && self.remote_notices.is_empty()
     }
 }
 
@@ -849,6 +967,20 @@ pub(crate) struct AgentCallHandoff {
     pub answer_requests: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turns_remote_answers_off: bool,
+}
+
+/// A call whose caller is on another machine. `caller_pane_id` and
+/// `caller_agent` of `call` name the caller's pane and agent there. These
+/// calls have a list of their own so that a server that knows only local
+/// callers drops them instead of taking that pane for one of its own.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RemoteAgentCallHandoff {
+    pub caller_machine: String,
+    /// This server's machine when the call began.
+    pub target_machine: String,
+    #[serde(flatten)]
+    pub call: AgentCallHandoff,
 }
 
 #[cfg(unix)]
@@ -879,36 +1011,35 @@ pub(crate) struct CallNoticeHandoff {
 
 #[cfg(unix)]
 impl AppState {
-    /// The calls and notices to carry over a live handoff.
+    /// The calls and notices to carry over a live handoff. The notices for
+    /// callers on other machines are the ones the relay has not been handed
+    /// yet; the app adds those that it keeps for the relay.
     pub(crate) fn agent_calls_for_handoff(&self) -> AgentCallsHandoff {
-        let public_id = |pane_id: PaneId| {
-            self.agent_call_pane(pane_id)
-                .and_then(|(ws_idx, _)| self.public_pane_id(ws_idx, pane_id))
-        };
-        let calls = self
-            .agent_calls
-            .calls
-            .values()
-            .filter_map(|call| {
-                Some(AgentCallHandoff {
-                    id: call.id,
-                    caller_pane_id: public_id(call.caller_pane)?,
-                    caller_agent: crate::detect::agent_label(call.caller_agent).to_string(),
-                    callee_pane_id: public_id(call.callee_pane)?,
-                    callee_agent: crate::detect::agent_label(call.callee_agent).to_string(),
-                    callee_name: call.callee_name.clone(),
-                    turn: match call.turn {
-                        CallTurn::Submitted => AgentCallTurnHandoff::Submitted,
-                        CallTurn::Running => AgentCallTurnHandoff::Running,
-                        CallTurn::Ended { .. } => AgentCallTurnHandoff::Ended,
-                    },
-                    reply_seen: call.reply_seen,
-                    input_wait_reported: call.input_wait == InputWait::Reported,
-                    answer_requests: call.answer_requests,
-                    turns_remote_answers_off: call.turns_remote_answers_off,
-                })
-            })
-            .collect();
+        let mut calls = Vec::new();
+        let mut remote_calls = Vec::new();
+        for call in self.agent_calls.calls.values() {
+            match &call.caller {
+                CallCaller::Pane { pane, agent } => {
+                    let Some(caller_pane_id) = self.handoff_public_pane_id(*pane) else {
+                        continue;
+                    };
+                    if let Some(carried) = self.agent_call_handoff(call, caller_pane_id, *agent) {
+                        calls.push(carried);
+                    }
+                }
+                CallCaller::Remote(caller) => {
+                    let carried =
+                        self.agent_call_handoff(call, caller.pane_id.clone(), caller.agent);
+                    if let Some(carried) = carried {
+                        remote_calls.push(RemoteAgentCallHandoff {
+                            caller_machine: caller.machine.clone(),
+                            target_machine: caller.target_machine.clone(),
+                            call: carried,
+                        });
+                    }
+                }
+            }
+        }
         let notices = self
             .agent_calls
             .notices
@@ -916,7 +1047,7 @@ impl AppState {
             .filter(|(_, queue)| !queue.pending.is_empty())
             .filter_map(|(&caller_pane, queue)| {
                 Some(CallerNoticesHandoff {
-                    caller_pane_id: public_id(caller_pane)?,
+                    caller_pane_id: self.handoff_public_pane_id(caller_pane)?,
                     caller_agent: crate::detect::agent_label(queue.agent).to_string(),
                     notices: queue
                         .pending
@@ -933,63 +1064,86 @@ impl AppState {
             last_call_id: self.agent_calls.last_call_id,
             calls,
             notices,
+            remote_calls,
+            remote_notices: self.agent_calls.remote_notices.clone(),
         }
+    }
+
+    fn handoff_public_pane_id(&self, pane_id: PaneId) -> Option<String> {
+        self.agent_call_pane(pane_id)
+            .and_then(|(ws_idx, _)| self.public_pane_id(ws_idx, pane_id))
+    }
+
+    /// `call` as a handoff carries it, with the caller named by
+    /// `caller_pane_id` and `caller_agent`; `None` when the target's pane
+    /// has no public id.
+    fn agent_call_handoff(
+        &self,
+        call: &AgentCall,
+        caller_pane_id: String,
+        caller_agent: Agent,
+    ) -> Option<AgentCallHandoff> {
+        Some(AgentCallHandoff {
+            id: call.id,
+            caller_pane_id,
+            caller_agent: crate::detect::agent_label(caller_agent).to_string(),
+            callee_pane_id: self.handoff_public_pane_id(call.callee_pane)?,
+            callee_agent: crate::detect::agent_label(call.callee_agent).to_string(),
+            callee_name: call.callee_name.clone(),
+            turn: match call.turn {
+                CallTurn::Submitted => AgentCallTurnHandoff::Submitted,
+                CallTurn::Running => AgentCallTurnHandoff::Running,
+                CallTurn::Ended { .. } => AgentCallTurnHandoff::Ended,
+            },
+            reply_seen: call.reply_seen,
+            input_wait_reported: call.input_wait == InputWait::Reported,
+            answer_requests: call.answer_requests,
+            turns_remote_answers_off: call.turns_remote_answers_off,
+        })
     }
 
     /// Takes over the calls and notices that the previous server carried
     /// over a live handoff. Calls and notices whose panes did not survive
-    /// the handoff are dropped.
+    /// the handoff are dropped. The notices for callers on other machines
+    /// wait for the app to hand them to the relay.
     pub(crate) fn restore_agent_calls_after_handoff(
         &mut self,
         handoff: AgentCallsHandoff,
         now: Instant,
     ) {
-        let pane = |state: &Self, public_id: &str, agent: &str| {
-            let (_, pane_id) = state.pane_with_current_public_id(public_id)?;
-            Some((pane_id, crate::detect::parse_agent_label(agent)?))
-        };
         self.agent_calls.last_call_id = self.agent_calls.last_call_id.max(handoff.last_call_id);
         for carried in handoff.calls {
-            let (Some((caller_pane, caller_agent)), Some((callee_pane, callee_agent))) = (
-                pane(self, &carried.caller_pane_id, &carried.caller_agent),
-                pane(self, &carried.callee_pane_id, &carried.callee_agent),
-            ) else {
+            let Some((caller_pane, caller_agent)) =
+                self.handoff_agent_pane(&carried.caller_pane_id, &carried.caller_agent)
+            else {
                 tracing::debug!(call_id = carried.id, "dropping agent call after handoff");
                 continue;
             };
-            self.agent_calls.by_callee.insert(callee_pane, carried.id);
-            self.agent_calls.calls.insert(
-                carried.id,
-                AgentCall {
-                    id: carried.id,
-                    caller_pane,
-                    caller_agent,
-                    callee_pane,
-                    callee_agent,
-                    callee_name: carried.callee_name,
-                    callee_public_pane_id: Some(carried.callee_pane_id),
-                    reply_after: self.next_agent_reply_seq,
-                    turn: match carried.turn {
-                        AgentCallTurnHandoff::Submitted => CallTurn::Submitted,
-                        AgentCallTurnHandoff::Running => CallTurn::Running,
-                        AgentCallTurnHandoff::Ended => CallTurn::Ended {
-                            reply_deadline: now + CALL_REPLY_GRACE,
-                        },
-                    },
-                    reply_seen: carried.reply_seen,
-                    input_wait: if carried.input_wait_reported {
-                        InputWait::Reported
-                    } else {
-                        InputWait::None
-                    },
-                    answer_requests: carried.answer_requests,
-                    turns_remote_answers_off: carried.turns_remote_answers_off,
-                },
-            );
+            let caller = CallCaller::Pane {
+                pane: caller_pane,
+                agent: caller_agent,
+            };
+            self.restore_agent_call(carried, caller, now);
+        }
+        for carried in handoff.remote_calls {
+            let Some(agent) = crate::detect::parse_agent_label(&carried.call.caller_agent) else {
+                tracing::debug!(
+                    call_id = carried.call.id,
+                    "dropping agent call after handoff"
+                );
+                continue;
+            };
+            let caller = CallCaller::Remote(RemoteCallCaller {
+                machine: carried.caller_machine,
+                pane_id: carried.call.caller_pane_id.clone(),
+                agent,
+                target_machine: carried.target_machine,
+            });
+            self.restore_agent_call(carried.call, caller, now);
         }
         for carried in handoff.notices {
             let Some((caller_pane, agent)) =
-                pane(self, &carried.caller_pane_id, &carried.caller_agent)
+                self.handoff_agent_pane(&carried.caller_pane_id, &carried.caller_agent)
             else {
                 tracing::debug!("dropping agent call notices after handoff");
                 continue;
@@ -1004,6 +1158,54 @@ impl AppState {
                     text: notice.text,
                 }));
         }
+        self.agent_calls
+            .remote_notices
+            .extend(handoff.remote_notices);
+    }
+
+    /// The pane with public id `public_id` and the agent labelled `agent`.
+    fn handoff_agent_pane(&self, public_id: &str, agent: &str) -> Option<(PaneId, Agent)> {
+        let (_, pane_id) = self.pane_with_current_public_id(public_id)?;
+        Some((pane_id, crate::detect::parse_agent_label(agent)?))
+    }
+
+    /// Takes over one carried call of `caller`, unless its target's pane did
+    /// not survive the handoff.
+    fn restore_agent_call(&mut self, carried: AgentCallHandoff, caller: CallCaller, now: Instant) {
+        let Some((callee_pane, callee_agent)) =
+            self.handoff_agent_pane(&carried.callee_pane_id, &carried.callee_agent)
+        else {
+            tracing::debug!(call_id = carried.id, "dropping agent call after handoff");
+            return;
+        };
+        self.agent_calls.by_callee.insert(callee_pane, carried.id);
+        self.agent_calls.calls.insert(
+            carried.id,
+            AgentCall {
+                id: carried.id,
+                caller,
+                callee_pane,
+                callee_agent,
+                callee_name: carried.callee_name,
+                callee_public_pane_id: Some(carried.callee_pane_id),
+                reply_after: self.next_agent_reply_seq,
+                turn: match carried.turn {
+                    AgentCallTurnHandoff::Submitted => CallTurn::Submitted,
+                    AgentCallTurnHandoff::Running => CallTurn::Running,
+                    AgentCallTurnHandoff::Ended => CallTurn::Ended {
+                        reply_deadline: now + CALL_REPLY_GRACE,
+                    },
+                },
+                reply_seen: carried.reply_seen,
+                input_wait: if carried.input_wait_reported {
+                    InputWait::Reported
+                } else {
+                    InputWait::None
+                },
+                answer_requests: carried.answer_requests,
+                turns_remote_answers_off: carried.turns_remote_answers_off,
+            },
+        );
     }
 }
 
@@ -1031,7 +1233,10 @@ mod tests {
 
     use ratatui::layout::Direction;
 
-    use super::{NewAgentCall, CALL_NOTICE_SETTLE, CALL_REPLY_GRACE, CALL_REQUEST_SETTLE};
+    use super::{
+        CallCaller, NewAgentCall, RemoteCallCaller, RemoteCallNotice, CALL_NOTICE_SETTLE,
+        CALL_REPLY_GRACE, CALL_REQUEST_SETTLE,
+    };
     use crate::app::AppState;
     use crate::detect::{Agent, AgentState};
     use crate::events::AppEvent;
@@ -1110,8 +1315,10 @@ mod tests {
 
     fn call(state: &mut AppState, caller: PaneId, callee: PaneId, answer_requests: bool) -> u64 {
         state.register_agent_call(NewAgentCall {
-            caller_pane: caller,
-            caller_agent: Agent::Claude,
+            caller: super::CallCaller::Pane {
+                pane: caller,
+                agent: Agent::Claude,
+            },
             callee_pane: callee,
             callee_agent: Agent::Codex,
             answer_requests,
@@ -1428,8 +1635,10 @@ mod tests {
         let (mut state, caller, callee) = two_agents();
         assert!(terminal_mut(&mut state, callee).enable_remote_answers());
         state.register_agent_call(NewAgentCall {
-            caller_pane: caller,
-            caller_agent: Agent::Claude,
+            caller: super::CallCaller::Pane {
+                pane: caller,
+                agent: Agent::Claude,
+            },
             callee_pane: callee,
             callee_agent: Agent::Codex,
             answer_requests: true,
@@ -1452,8 +1661,10 @@ mod tests {
 
         // Someone set them explicitly during the call.
         state.register_agent_call(NewAgentCall {
-            caller_pane: caller,
-            caller_agent: Agent::Claude,
+            caller: super::CallCaller::Pane {
+                pane: caller,
+                agent: Agent::Claude,
+            },
             callee_pane: callee,
             callee_agent: Agent::Codex,
             answer_requests: true,
@@ -1470,8 +1681,10 @@ mod tests {
         let (mut state, caller, callee) = two_agents();
         assert!(terminal_mut(&mut state, callee).enable_remote_answers());
         let id = state.register_agent_call(NewAgentCall {
-            caller_pane: caller,
-            caller_agent: Agent::Claude,
+            caller: super::CallCaller::Pane {
+                pane: caller,
+                agent: Agent::Claude,
+            },
             callee_pane: callee,
             callee_agent: Agent::Codex,
             answer_requests: true,
@@ -1504,8 +1717,10 @@ mod tests {
         set_state(&mut state, callee, Agent::Codex, AgentState::Working);
         set_state(&mut state, callee, Agent::Codex, AgentState::Blocked);
         state.register_agent_call(NewAgentCall {
-            caller_pane: caller,
-            caller_agent: Agent::Claude,
+            caller: super::CallCaller::Pane {
+                pane: caller,
+                agent: Agent::Claude,
+            },
             callee_pane: other,
             callee_agent: Agent::Pi,
             answer_requests: false,
@@ -1855,8 +2070,10 @@ mod tests {
         assert_eq!(waiting_notice.len(), 1, "the caller is busy");
         assert!(terminal_mut(&mut old, callee).enable_remote_answers());
         let second = old.register_agent_call(NewAgentCall {
-            caller_pane: caller,
-            caller_agent: Agent::Claude,
+            caller: super::CallCaller::Pane {
+                pane: caller,
+                agent: Agent::Claude,
+            },
             callee_pane: callee,
             callee_agent: Agent::Codex,
             answer_requests: true,
@@ -1938,5 +2155,228 @@ mod tests {
             .unwrap();
         assert_eq!(new.agent_call_of_callee(new_callee), None);
         assert!(new.agent_calls.is_empty());
+    }
+
+    /// A call from the Claude agent in pane w1:p1 of machine cpu2 to the
+    /// target in `callee`, on this server, whose machine is cpu1.
+    fn remote_call(state: &mut AppState, callee: PaneId, answer_requests: bool) -> u64 {
+        state.register_agent_call(NewAgentCall {
+            caller: CallCaller::Remote(RemoteCallCaller {
+                machine: "cpu2".into(),
+                pane_id: "w1:p1".into(),
+                agent: Agent::Claude,
+                target_machine: "cpu1".into(),
+            }),
+            callee_pane: callee,
+            callee_agent: Agent::Codex,
+            answer_requests,
+            turns_remote_answers_off: false,
+        })
+    }
+
+    fn remote_notice(call_id: u64, text: String) -> RemoteCallNotice {
+        RemoteCallNotice {
+            machine: "cpu2".into(),
+            pane_id: "w1:p1".into(),
+            agent: "claude".into(),
+            call_id,
+            text,
+        }
+    }
+
+    #[test]
+    fn every_outcome_for_a_caller_on_another_machine_goes_to_the_relay_naming_this_machine() {
+        let (mut state, caller, callee) = two_agents();
+        let pane = public_id(&state, callee);
+        let target = format!("codex agent reviewer@cpu1 (pane {pane}@cpu1)");
+
+        let without_reply = remote_call(&mut state, callee, false);
+        set_state(&mut state, callee, Agent::Codex, AgentState::Working);
+        set_state(&mut state, callee, Agent::Codex, AgentState::Idle);
+        state.advance_agent_calls(Instant::now() + CALL_REPLY_GRACE);
+        assert_eq!(
+            state.take_remote_agent_call_notices(),
+            [remote_notice(
+                without_reply,
+                format!(
+                    "[herdr] call {without_reply} finished without reply: {target} ended its turn without reporting a reply. See its screen with: herdr agent read reviewer@cpu1"
+                )
+            )]
+        );
+
+        let blocked = remote_call(&mut state, callee, false);
+        set_state(&mut state, callee, Agent::Codex, AgentState::Working);
+        set_state(&mut state, callee, Agent::Codex, AgentState::Blocked);
+        set_state(&mut state, callee, Agent::Codex, AgentState::Idle);
+        reply(&mut state, callee, 1).unwrap();
+        assert_eq!(
+            state.take_remote_agent_call_notices(),
+            [
+                remote_notice(
+                    blocked,
+                    format!(
+                        "[herdr] call {blocked} blocked: {target} waits for input that a person has to give in its terminal. The call stays open."
+                    )
+                ),
+                remote_notice(
+                    blocked,
+                    format!(
+                        "[herdr] call {blocked} finished: {target} ended its turn with a reply. Read it with: herdr agent replies reviewer@cpu1 --after 0"
+                    )
+                ),
+            ]
+        );
+
+        assert!(terminal_mut(&mut state, callee).enable_remote_answers());
+        let answering = remote_call(&mut state, callee, true);
+        set_state(&mut state, callee, Agent::Codex, AgentState::Working);
+        request(&mut state, callee, "codex").expect("the request waits for a remote answer");
+        state.publish_pane_process_exit_if_agent(callee, false);
+        assert_eq!(
+            state.take_remote_agent_call_notices(),
+            [
+                remote_notice(
+                    answering,
+                    format!(
+                        "[herdr] call {answering} blocked: {target} waits on 1 pending request. List it with: herdr agent requests reviewer@cpu1. Answer with: herdr agent answer reviewer@cpu1 <REQUEST_ID> --decision <DECISION>, or --answers <JSON> for a question. The call stays open."
+                    )
+                ),
+                remote_notice(
+                    answering,
+                    format!(
+                        "[herdr] call {answering} gone: {target} exited or was replaced. The call has ended."
+                    )
+                ),
+            ]
+        );
+
+        set_state(&mut state, callee, Agent::Codex, AgentState::Idle);
+        let closed = remote_call(&mut state, callee, false);
+        state.workspaces[0].close_pane(callee);
+        state.forget_removed_panes([callee]);
+        let texts = state
+            .take_remote_agent_call_notices()
+            .into_iter()
+            .map(|notice| notice.text)
+            .collect::<Vec<_>>();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(
+            texts[0].starts_with(&format!("[herdr] call {closed} gone: codex agent")),
+            "{texts:?}"
+        );
+        assert!(
+            texts[0].ends_with(&format!(
+                " (pane {pane}@cpu1) is gone because its pane was closed. The call has ended."
+            )),
+            "{texts:?}"
+        );
+
+        assert!(
+            notices(&state, caller).is_empty(),
+            "nothing waits for a pane of this server"
+        );
+        assert_eq!(state.next_agent_call_deadline(), None);
+    }
+
+    #[test]
+    fn a_local_caller_that_leaves_does_not_end_a_call_from_another_machine() {
+        let (mut state, caller, callee) = two_agents();
+        let id = remote_call(&mut state, callee, false);
+
+        state.publish_pane_process_exit_if_agent(caller, false);
+        state.workspaces[0].close_pane(caller);
+        state.forget_removed_panes([caller]);
+
+        assert_eq!(state.agent_call_of_callee(callee), Some(id));
+    }
+
+    #[test]
+    fn a_notice_from_another_machine_waits_in_the_callers_queue() {
+        let (mut state, caller, _) = two_agents();
+        set_state(&mut state, caller, Agent::Claude, AgentState::Working);
+        state.queue_delivered_agent_call_notice(
+            caller,
+            Agent::Claude,
+            7,
+            "[herdr] call 7 finished: from cpu1".into(),
+        );
+
+        let later = Instant::now() + CALL_NOTICE_SETTLE * 10;
+        assert!(
+            state.ready_agent_call_notices(later).is_empty(),
+            "the caller is working"
+        );
+        set_state(&mut state, caller, Agent::Claude, AgentState::Idle);
+        let at = settled(&mut state, caller);
+        assert!(state
+            .ready_agent_call_notices(at - Duration::from_millis(1))
+            .is_empty());
+        let ready = state.ready_agent_call_notices(at);
+        assert_eq!(ready.len(), 1, "{ready:?}");
+        assert_eq!(ready[0].call_id, 7);
+        assert_eq!(ready[0].caller_pane, caller);
+        assert_eq!(ready[0].text, "[herdr] call 7 finished: from cpu1");
+
+        // The caller leaves: its notices, from wherever, go with it.
+        state.queue_delivered_agent_call_notice(caller, Agent::Claude, 8, "second".into());
+        state.publish_pane_process_exit_if_agent(caller, false);
+        assert!(notices(&state, caller).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_call_from_another_machine_and_its_unsent_notices_cross_a_live_handoff() {
+        let (mut old, _, callee) = two_agents();
+        let id = remote_call(&mut old, callee, false);
+        set_state(&mut old, callee, Agent::Codex, AgentState::Working);
+        set_state(&mut old, callee, Agent::Codex, AgentState::Blocked);
+        let blocked = old.agent_calls.remote_notices.clone();
+        assert_eq!(blocked.len(), 1, "the relay has not taken it yet");
+        let callee_id = public_id(&old, callee);
+
+        let carried = old.agent_calls_for_handoff();
+        assert!(carried.calls.is_empty(), "{carried:?}");
+        assert_eq!(carried.remote_calls.len(), 1, "{carried:?}");
+        let carried: super::AgentCallsHandoff =
+            serde_json::from_value(serde_json::to_value(&carried).unwrap()).unwrap();
+        let mut new = handoff_successor(&mut old);
+        new.restore_agent_calls_after_handoff(carried, Instant::now());
+
+        let (_, new_callee) = new.pane_with_current_public_id(&callee_id).unwrap();
+        assert_eq!(new.agent_call_of_callee(new_callee), Some(id));
+        assert_eq!(new.take_remote_agent_call_notices(), blocked);
+
+        set_state(&mut new, new_callee, Agent::Codex, AgentState::Working);
+        set_state(&mut new, new_callee, Agent::Codex, AgentState::Idle);
+        reply(&mut new, new_callee, 1).unwrap();
+        assert_eq!(
+            new.take_remote_agent_call_notices(),
+            [remote_notice(
+                id,
+                format!(
+                    "[herdr] call {id} finished: codex agent reviewer@cpu1 (pane {callee_id}@cpu1) ended its turn with a reply. Read it with: herdr agent replies reviewer@cpu1 --after 0"
+                )
+            )]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn calls_carried_by_a_server_without_callers_on_other_machines_still_load() {
+        let carried: super::AgentCallsHandoff = serde_json::from_value(serde_json::json!({
+            "last_call_id": 2,
+            "calls": [{
+                "id": 2,
+                "caller_pane_id": "w1:p1",
+                "caller_agent": "claude",
+                "callee_pane_id": "w1:p2",
+                "callee_agent": "codex",
+                "turn": "running",
+            }],
+        }))
+        .unwrap();
+        assert_eq!(carried.calls.len(), 1);
+        assert!(carried.remote_calls.is_empty());
+        assert!(carried.remote_notices.is_empty());
     }
 }

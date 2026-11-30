@@ -4800,8 +4800,10 @@ mod tests {
         for delay_seconds in [0, 1] {
             let (mut state, pane_id, caller) = quiet_notification_app(delay_seconds);
             state.register_agent_call(crate::app::agent_calls::NewAgentCall {
-                caller_pane: caller,
-                caller_agent: Agent::Claude,
+                caller: crate::app::agent_calls::CallCaller::Pane {
+                    pane: caller,
+                    agent: Agent::Claude,
+                },
                 callee_pane: pane_id,
                 callee_agent: Agent::Pi,
                 answer_requests: false,

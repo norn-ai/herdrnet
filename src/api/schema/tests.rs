@@ -2119,7 +2119,8 @@ fn agent_call_round_trips_with_answer_requests_off_by_default() {
         &AgentCallParams {
             target: "reviewer".into(),
             text: "review the diff".into(),
-            caller_pane_id: "w1:p1".into(),
+            caller_pane_id: Some("w1:p1".into()),
+            remote_caller: None,
             answer_requests: false,
         }
     );
@@ -2137,6 +2138,90 @@ fn agent_call_round_trips_with_answer_requests_off_by_default() {
     let json = serde_json::to_value(&answering).unwrap();
     assert_eq!(json["params"]["answer_requests"], true);
     assert_eq!(serde_json::from_value::<Request>(json).unwrap(), answering);
+}
+
+#[test]
+fn agent_call_names_a_caller_on_another_machine_in_remote_caller() {
+    let json = serde_json::json!({
+        "id": "req_call",
+        "method": "agent.call",
+        "params": {
+            "target": "reviewer",
+            "text": "review the diff",
+            "remote_caller": {"machine": "cpu2", "pane_id": "w1:p1", "agent": "claude"},
+        },
+    });
+    let call: Request = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(
+        call.method,
+        Method::AgentCall(AgentCallParams {
+            target: "reviewer".into(),
+            text: "review the diff".into(),
+            caller_pane_id: None,
+            remote_caller: Some(RemoteCaller {
+                machine: "cpu2".into(),
+                pane_id: "w1:p1".into(),
+                agent: "claude".into(),
+            }),
+            answer_requests: false,
+        })
+    );
+    assert_eq!(serde_json::to_value(&call).unwrap(), json);
+}
+
+#[test]
+fn agent_deliver_call_notice_round_trips() {
+    let json = serde_json::json!({
+        "id": "req_notice",
+        "method": "agent.deliver_call_notice",
+        "params": {
+            "pane_id": "w1:p1",
+            "agent": "claude",
+            "call_id": 4,
+            "text": "[herdr] call 4 finished: ...",
+        },
+    });
+    let request: Request = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(
+        request.method,
+        Method::AgentDeliverCallNotice(AgentDeliverCallNoticeParams {
+            pane_id: "w1:p1".into(),
+            agent: "claude".into(),
+            call_id: 4,
+            text: "[herdr] call 4 finished: ...".into(),
+        })
+    );
+    assert_eq!(serde_json::to_value(&request).unwrap(), json);
+}
+
+#[test]
+fn relay_notices_and_their_acceptance_round_trip() {
+    let notice = ToRelay::Notice {
+        id: 9,
+        machine: "cpu2".into(),
+        pane_id: "w1:p1".into(),
+        agent: "claude".into(),
+        call_id: 4,
+        text: "[herdr] call 4 finished: ...".into(),
+    };
+    let json = serde_json::to_value(&notice).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "type": "notice",
+            "id": 9,
+            "machine": "cpu2",
+            "pane_id": "w1:p1",
+            "agent": "claude",
+            "call_id": 4,
+            "text": "[herdr] call 4 finished: ...",
+        })
+    );
+    assert_eq!(serde_json::from_value::<ToRelay>(json).unwrap(), notice);
+
+    let accepted: FromRelay =
+        serde_json::from_value(serde_json::json!({"type": "accepted", "id": 9})).unwrap();
+    assert_eq!(accepted, FromRelay::Accepted { id: 9 });
 }
 
 #[test]

@@ -1273,6 +1273,25 @@
           "type": "object"
         },
         {
+          "description": "The relay has taken charge of notice `id`: it delivered the notice,\nkeeps it for delivery, or learned that it can never be delivered.",
+          "properties": {
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "accepted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Message `id` could not be delivered.",
           "properties": {
             "id": {
@@ -1355,15 +1374,29 @@
           "type": "object"
         },
         "AgentCallParams": {
-          "description": "Hands a task to an idle agent; the calling agent gets a notice when the\ntask's turn ends, when the target waits for input, and when it goes away.",
+          "description": "Hands a task to an idle agent; the calling agent gets a notice when the\ntask's turn ends, when the target waits for input, and when it goes away.\nThe calling agent is named by exactly one of `caller_pane_id` and\n`remote_caller`.",
           "properties": {
             "answer_requests": {
               "description": "Turns remote answers on for the target during the call so that the\ncalling agent can answer its requests with `agent.answer`; the\nprevious setting returns when the call ends.",
               "type": "boolean"
             },
             "caller_pane_id": {
-              "description": "Pane of the calling agent; it receives the notices.",
-              "type": "string"
+              "description": "Pane of the calling agent on this server; it receives the notices.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "remote_caller": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/RemoteCaller"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The calling agent on another machine; its notices go there through\nthis server's relay."
             },
             "target": {
               "description": "The agent that does the task, written like an `agent.prompt` target.",
@@ -1376,8 +1409,37 @@
           },
           "required": [
             "target",
-            "text",
-            "caller_pane_id"
+            "text"
+          ],
+          "type": "object"
+        },
+        "AgentDeliverCallNoticeParams": {
+          "description": "Queues a notice of a call that an agent on another machine took, for the\ncalling agent in `pane_id`. The notice waits for that agent the way the\nnotices of local calls do.",
+          "properties": {
+            "agent": {
+              "description": "The calling agent's kind; only that agent receives the notice.",
+              "type": "string"
+            },
+            "call_id": {
+              "description": "The call's id on the target's server, for logs.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pane_id": {
+              "description": "Pane of the calling agent on this server.",
+              "type": "string"
+            },
+            "text": {
+              "description": "The notice: one line of text.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "agent",
+            "call_id",
+            "text"
           ],
           "type": "object"
         },
@@ -4501,6 +4563,29 @@
           ],
           "type": "object"
         },
+        "RemoteCaller": {
+          "description": "A calling agent on another machine.",
+          "properties": {
+            "agent": {
+              "description": "The caller's agent kind, such as `claude`.",
+              "type": "string"
+            },
+            "machine": {
+              "description": "The caller's machine, as the relays name it.",
+              "type": "string"
+            },
+            "pane_id": {
+              "description": "The caller's pane on that machine.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "machine",
+            "pane_id",
+            "agent"
+          ],
+          "type": "object"
+        },
         "ServerLiveHandoffParams": {
           "properties": {
             "expected_protocol": {
@@ -6211,6 +6296,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/AgentCallParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.deliver_call_notice",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentDeliverCallNoticeParams"
             }
           },
           "required": [
@@ -12223,6 +12324,48 @@
           "required": [
             "type",
             "id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Deliver a call notice to the calling agent `agent` in pane `pane_id`\non `machine`, whose server takes it with `agent.deliver_call_notice`,\nand reply `accepted` once the relay has taken charge of it.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "call_id": {
+              "description": "The call's id on this server.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "machine": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "notice",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "machine",
+            "pane_id",
+            "agent",
+            "call_id",
+            "text"
           ],
           "type": "object"
         }

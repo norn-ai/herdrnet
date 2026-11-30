@@ -115,6 +115,10 @@ pub struct App {
     pub(crate) event_rx: mpsc::Receiver<AppEvent>,
     pub(crate) api_rx: tokio::sync::mpsc::UnboundedReceiver<crate::api::ApiRequestMessage>,
     pub(crate) event_hub: crate::api::EventHub,
+    /// The relay registered with this server's API, shared with the API
+    /// server; it carries the notices of calls whose caller is on another
+    /// machine.
+    pub(crate) relay: crate::api::relay::Relay,
     pub(crate) last_focus: Option<(usize, crate::layout::PaneId)>,
     pub(crate) policy: AppPolicy,
     pub(crate) config_diagnostic_deadline: Option<Instant>,
@@ -625,6 +629,7 @@ impl App {
             last_presentation_at: None,
             api_rx,
             event_hub,
+            relay: crate::api::relay::Relay::default(),
             last_focus,
             policy,
             render_notify,

@@ -7,13 +7,12 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Serialize;
 use serde_json::Value;
 
 use crate::api::relay::{Forward, PendingReply, Relay, RelayRegisterError, RelayReply};
 use crate::api::schema::{
-    AgentCallParams, FromRelay, Method, PaneTarget, RelayRefusal, Request, ResponseResult,
-    ServerRelayRegisterParams, SuccessResponse, ToRelay,
+    AgentCallParams, FromRelay, Method, PaneTarget, RelayRefusal, RemoteCaller, Request,
+    ResponseResult, ServerRelayRegisterParams, SuccessResponse, ToRelay,
 };
 use crate::api::ApiRequestSender;
 use crate::ipc::{
@@ -246,6 +245,11 @@ fn response_to_reply(request_id: &str, machine: Option<&str>, waited: Waited) ->
         Ok(FromRelay::Refused {
             reason, message, ..
         }) => refusal_error(request_id, machine, reason, message),
+        Ok(FromRelay::Accepted { .. }) => error_response_json(
+            request_id.to_owned(),
+            "relay_invalid_answer",
+            "the relay accepted the request instead of answering it".to_owned(),
+        ),
         Err(message) => error_response_json(request_id.to_owned(), "relay_invalid_answer", message),
     }
 }
@@ -315,45 +319,31 @@ fn forwarded_request(
     }
 }
 
-/// The calling agent of a call that leaves this server, named so that the
-/// target's server can reach it: its machine, its pane there, and its kind.
-#[derive(Debug, Serialize)]
-struct RemoteCaller {
-    machine: String,
-    pane_id: String,
-    agent: String,
-}
-
-/// `agent.call` params as the target's server gets them. The caller is
-/// `remote_caller` instead of `caller_pane_id`, which only names a pane of
-/// this server; a server that takes no remote callers refuses the call
-/// rather than mistaking the pane for one of its own.
-#[derive(Debug, Serialize)]
-struct ForwardedCallParams {
-    target: String,
-    text: String,
-    remote_caller: RemoteCaller,
-    #[serde(skip_serializing_if = "is_false")]
-    answer_requests: bool,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 /// Checks that the caller of a call for another machine is an agent here,
-/// as for a local call, and names it for the target's server.
+/// as for a local call, and names it for the target's server in
+/// `remote_caller`, since `caller_pane_id` only names a pane of this server.
 fn forwarded_call(
     id: String,
     params: AgentCallParams,
     own_machine: &str,
     api_tx: &ApiRequestSender,
 ) -> Result<Value, String> {
+    let caller_pane_id = match (&params.caller_pane_id, &params.remote_caller) {
+        (Some(caller_pane_id), None) => caller_pane_id.clone(),
+        _ => {
+            return Err(error_response_json(
+                id,
+                "invalid_request",
+                "a call for an agent on another machine names its caller with caller_pane_id"
+                    .to_owned(),
+            ))
+        }
+    };
     let caller = dispatch_to_app_with_timeout(
         Request {
             id: format!("{id}:caller"),
             method: Method::PaneGet(PaneTarget {
-                pane_id: params.caller_pane_id.clone(),
+                pane_id: caller_pane_id.clone(),
             }),
         },
         api_tx,
@@ -379,29 +369,32 @@ fn forwarded_call(
         return Err(error_response_json(
             id,
             "caller_not_agent",
-            format!(
-                "caller pane {} does not run an agent",
-                params.caller_pane_id
-            ),
+            format!("caller pane {caller_pane_id} does not run an agent"),
         ));
     };
     let pane_id = pane["pane_id"]
         .as_str()
-        .unwrap_or(&params.caller_pane_id)
+        .unwrap_or(&caller_pane_id)
         .to_owned();
-    let forwarded = ForwardedCallParams {
-        target: params.target,
-        text: params.text,
-        remote_caller: RemoteCaller {
-            machine: own_machine.to_owned(),
-            pane_id,
-            agent: agent.to_owned(),
-        },
-        answer_requests: params.answer_requests,
+    let forwarded = Request {
+        id: id.clone(),
+        method: Method::AgentCall(AgentCallParams {
+            target: params.target,
+            text: params.text,
+            caller_pane_id: None,
+            remote_caller: Some(RemoteCaller {
+                machine: own_machine.to_owned(),
+                pane_id,
+                agent: agent.to_owned(),
+            }),
+            answer_requests: params.answer_requests,
+        }),
     };
-    Ok(serde_json::json!({
-        "id": id,
-        "method": "agent.call",
-        "params": forwarded,
-    }))
+    serde_json::to_value(forwarded).map_err(|error| {
+        error_response_json(
+            id,
+            "internal_error",
+            format!("cannot encode request: {error}"),
+        )
+    })
 }

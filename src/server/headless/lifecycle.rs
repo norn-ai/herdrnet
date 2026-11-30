@@ -105,7 +105,7 @@ impl HeadlessServer {
             params.expected_version,
             self.api_window_title.clone(),
             self.app.public_pane_aliases_for_handoff(),
-            self.app.state.agent_calls_for_handoff(),
+            self.app.agent_calls_for_handoff(),
         );
         let mut import_child = match crate::server::handoff::spawn_handoff_import(
             import_exe.as_deref(),
@@ -242,6 +242,7 @@ impl HeadlessServer {
         let api_server = api::start_server_with_stop_control(
             api_tx,
             self.app.event_hub.clone(),
+            self.app.relay.clone(),
             self.should_quit.clone(),
         )?;
 

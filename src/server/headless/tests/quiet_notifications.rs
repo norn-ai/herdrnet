@@ -152,8 +152,10 @@ impl Fixture {
             .app
             .state
             .register_agent_call(crate::app::agent_calls::NewAgentCall {
-                caller_pane: self.caller,
-                caller_agent: Agent::Claude,
+                caller: crate::app::agent_calls::CallCaller::Pane {
+                    pane: self.caller,
+                    agent: Agent::Claude,
+                },
                 callee_pane: self.callee,
                 callee_agent: Agent::Pi,
                 answer_requests: false,

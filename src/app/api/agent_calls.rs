@@ -3,13 +3,17 @@
 //! The calls themselves are server state on `AppState` (see
 //! `crate::app::agent_calls`); this module validates and submits a call's
 //! task and submits due notices to their calling agents, both through the
-//! same submission path as `agent.prompt`.
+//! same submission path as `agent.prompt`. The notices for callers on other
+//! machines go to the relay, and `agent.deliver_call_notice` queues the
+//! notices that the relay brings from other machines for callers here.
 
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use crate::api::schema::{AgentCallParams, AgentInfo, ResponseResult};
-use crate::app::agent_calls::NewAgentCall;
+use crate::api::schema::{
+    AgentCallParams, AgentDeliverCallNoticeParams, AgentInfo, RemoteCaller, ResponseResult,
+};
+use crate::app::agent_calls::{CallCaller, NewAgentCall, RemoteCallCaller};
 use crate::app::App;
 use crate::detect::AgentState;
 use crate::events::AppEvent;
@@ -22,6 +26,29 @@ use super::responses::{encode_error, encode_error_body, encode_success};
 /// not take it, for example because the agent is not the pane's foreground
 /// process at the moment.
 const NOTICE_RETRY: Duration = Duration::from_secs(1);
+
+#[cfg(unix)]
+impl App {
+    /// The calls and notices to carry over a live handoff, with the notices
+    /// for callers on other machines that no relay has accepted yet. The
+    /// next server keeps them for its relay.
+    pub(crate) fn agent_calls_for_handoff(&self) -> crate::app::agent_calls::AgentCallsHandoff {
+        let mut handoff = self.state.agent_calls_for_handoff();
+        let mut remote_notices = self.relay.kept_notices();
+        remote_notices.append(&mut handoff.remote_notices);
+        handoff.remote_notices = remote_notices;
+        handoff
+    }
+}
+
+/// The calling agent of `params` as logs name it.
+fn caller_for_log(params: &AgentCallParams) -> String {
+    match (&params.caller_pane_id, &params.remote_caller) {
+        (Some(caller_pane_id), _) => caller_pane_id.clone(),
+        (None, Some(caller)) => format!("{}@{}", caller.pane_id, caller.machine),
+        (None, None) => String::new(),
+    }
+}
 
 /// A call whose task is on its way to the target.
 struct QueuedAgentCall {
@@ -49,7 +76,7 @@ impl App {
         tracing::info!(
             call_id = queued.call_id,
             target = %params.target,
-            caller = %params.caller_pane_id,
+            caller = %caller_for_log(&params),
             answer_requests = params.answer_requests,
             "agent call submitted"
         );
@@ -89,34 +116,18 @@ impl App {
                 "agent call text must not be empty",
             ));
         }
-        let Some((caller_ws_idx, caller_pane)) = self.parse_pane_id(&params.caller_pane_id) else {
-            return Err(pane_not_found(id.to_string(), &params.caller_pane_id));
-        };
-        let Some(caller_agent) = self
-            .state
-            .terminal_id_for_pane(caller_ws_idx, caller_pane)
-            .and_then(|terminal_id| self.state.terminals.get(&terminal_id))
-            .and_then(crate::terminal::TerminalState::effective_known_agent)
-        else {
-            return Err(encode_error(
-                id.to_string(),
-                "caller_not_agent",
-                format!(
-                    "caller pane {} does not run an agent",
-                    params.caller_pane_id
-                ),
-            ));
-        };
+        let caller = self.agent_call_caller(id, params)?;
         let resolved = self
             .resolve_agent_target(&params.target)
             .map_err(|err| encode_error_body(id.to_string(), self.agent_target_error_body(err)))?;
-        if resolved.pane_id == caller_pane {
+        if matches!(caller, CallCaller::Pane { pane, .. } if pane == resolved.pane_id) {
             return Err(encode_error(
                 id.to_string(),
                 "caller_is_target",
                 format!(
                     "agent {} runs in the caller pane {}",
-                    params.target, params.caller_pane_id
+                    params.target,
+                    params.caller_pane_id.as_deref().unwrap_or_default()
                 ),
             ));
         }
@@ -170,8 +181,7 @@ impl App {
             self.emit_pane_updated(resolved.ws_idx, resolved.pane_id);
         }
         let call_id = self.state.register_agent_call(NewAgentCall {
-            caller_pane,
-            caller_agent,
+            caller,
             callee_pane: resolved.pane_id,
             callee_agent,
             answer_requests: params.answer_requests,
@@ -184,11 +194,169 @@ impl App {
         })
     }
 
+    /// The calling agent named by exactly one of `caller_pane_id` and
+    /// `remote_caller`; the error is the response to send.
+    fn agent_call_caller(&self, id: &str, params: &AgentCallParams) -> Result<CallCaller, String> {
+        match (&params.caller_pane_id, &params.remote_caller) {
+            (Some(caller_pane_id), None) => self.local_agent_call_caller(id, caller_pane_id),
+            (None, Some(remote_caller)) => self.remote_agent_call_caller(id, remote_caller),
+            _ => Err(encode_error(
+                id.to_string(),
+                "invalid_request",
+                "agent.call needs exactly one of caller_pane_id and remote_caller",
+            )),
+        }
+    }
+
+    /// The agent in `caller_pane_id`, a pane of this server.
+    fn local_agent_call_caller(
+        &self,
+        id: &str,
+        caller_pane_id: &str,
+    ) -> Result<CallCaller, String> {
+        let Some((caller_ws_idx, caller_pane)) = self.parse_pane_id(caller_pane_id) else {
+            return Err(pane_not_found(id.to_string(), caller_pane_id));
+        };
+        let Some(caller_agent) = self
+            .state
+            .terminal_id_for_pane(caller_ws_idx, caller_pane)
+            .and_then(|terminal_id| self.state.terminals.get(&terminal_id))
+            .and_then(crate::terminal::TerminalState::effective_known_agent)
+        else {
+            return Err(encode_error(
+                id.to_string(),
+                "caller_not_agent",
+                format!("caller pane {caller_pane_id} does not run an agent"),
+            ));
+        };
+        Ok(CallCaller::Pane {
+            pane: caller_pane,
+            agent: caller_agent,
+        })
+    }
+
+    /// A calling agent on another machine. Its notices go back through the
+    /// relay, so a relay has to be registered, and the caller's machine
+    /// cannot be this server's own.
+    fn remote_agent_call_caller(
+        &self,
+        id: &str,
+        caller: &RemoteCaller,
+    ) -> Result<CallCaller, String> {
+        let invalid = |message: String| {
+            Err(encode_error(
+                id.to_string(),
+                "invalid_remote_caller",
+                message,
+            ))
+        };
+        if !crate::api::relay::valid_machine_name(&caller.machine) {
+            return invalid(format!(
+                "remote caller machine {:?}: {}",
+                caller.machine,
+                crate::api::relay::INVALID_MACHINE_NAME_MESSAGE
+            ));
+        }
+        if caller.pane_id.is_empty() {
+            return invalid("remote caller needs the pane_id of the calling agent".to_owned());
+        }
+        let Some(agent) = crate::detect::parse_agent_label(&caller.agent) else {
+            return invalid(format!(
+                "remote caller agent {:?} is not a known agent kind",
+                caller.agent
+            ));
+        };
+        let Some(target_machine) = self.relay.machine() else {
+            return Err(encode_error(
+                id.to_string(),
+                "relay_not_registered",
+                format!(
+                    "no relay is registered with this server, so notices cannot reach machine {}",
+                    caller.machine
+                ),
+            ));
+        };
+        if caller.machine == target_machine {
+            return invalid(format!(
+                "remote caller machine {} is this server's machine; name a caller here with caller_pane_id",
+                caller.machine
+            ));
+        }
+        Ok(CallCaller::Remote(RemoteCallCaller {
+            machine: caller.machine.clone(),
+            pane_id: caller.pane_id.clone(),
+            agent,
+            target_machine,
+        }))
+    }
+
+    /// Handles `agent.deliver_call_notice`: queues a notice that the server
+    /// of another machine sent for the calling agent in a pane here.
+    ///
+    /// The notice waits for that agent with the rules of a local notice. It
+    /// is refused only when it can never be delivered: the pane does not
+    /// exist, or another agent runs in it. A pane whose agent is not
+    /// detected at the moment, for example right after a live handoff, takes
+    /// the notice, which waits until the agent is detected again.
+    pub(super) fn handle_agent_deliver_call_notice(
+        &mut self,
+        id: String,
+        params: AgentDeliverCallNoticeParams,
+    ) -> String {
+        if params.text.is_empty() || params.text.contains(['\n', '\r']) {
+            return encode_error(id, "invalid_request", "a call notice is one line of text");
+        }
+        let Some(agent) = crate::detect::parse_agent_label(&params.agent) else {
+            return encode_error(
+                id,
+                "invalid_request",
+                format!("{:?} is not a known agent kind", params.agent),
+            );
+        };
+        let Some((ws_idx, pane)) = self.parse_pane_id(&params.pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let running = self
+            .state
+            .terminal_id_for_pane(ws_idx, pane)
+            .and_then(|terminal_id| self.state.terminals.get(&terminal_id))
+            .and_then(crate::terminal::TerminalState::effective_known_agent);
+        if let Some(running) = running.filter(|&running| running != agent) {
+            return encode_error(
+                id,
+                "caller_not_agent",
+                format!(
+                    "pane {} runs {}, not {}",
+                    params.pane_id,
+                    crate::detect::agent_label(running),
+                    crate::detect::agent_label(agent)
+                ),
+            );
+        }
+        self.state
+            .queue_delivered_agent_call_notice(pane, agent, params.call_id, params.text);
+        tracing::info!(
+            call_id = params.call_id,
+            pane = %params.pane_id,
+            "agent call notice from another machine queued"
+        );
+        encode_success(id, ResponseResult::Ok {})
+    }
+
     /// Runs the timers of agent calls, reports the remote answers that ended
-    /// calls turned off, and submits the notices whose calling agents are
-    /// ready for them (see `AppState::ready_agent_call_notices`).
+    /// calls turned off, hands the notices for callers on other machines to
+    /// the relay, and submits the notices whose calling agents are ready for
+    /// them (see `AppState::ready_agent_call_notices`).
     pub(crate) fn advance_agent_calls(&mut self, now: Instant) {
         self.state.advance_agent_calls(now);
+        for notice in self.state.take_remote_agent_call_notices() {
+            tracing::info!(
+                call_id = notice.call_id,
+                machine = %notice.machine,
+                "agent call notice goes to the relay"
+            );
+            self.relay.send_notice(notice);
+        }
         let changed = self.state.take_agent_call_remote_answer_changes();
         if !changed.is_empty() {
             for pane_id in changed {
@@ -234,8 +402,8 @@ mod tests {
     use ratatui::layout::Direction;
 
     use crate::api::schema::{
-        AgentCallParams, Method, PaneMoveDestination, PaneMoveParams, PaneSetRemoteAnswersParams,
-        Request,
+        AgentCallParams, AgentDeliverCallNoticeParams, Method, PaneMoveDestination, PaneMoveParams,
+        PaneSetRemoteAnswersParams, RemoteCaller, Request, ToRelay,
     };
     use crate::app::agent_calls::CALL_NOTICE_SETTLE;
     use crate::app::App;
@@ -362,7 +530,8 @@ mod tests {
             AgentCallParams {
                 target: "reviewer".into(),
                 text: text.into(),
-                caller_pane_id: self.caller_id.clone(),
+                caller_pane_id: Some(self.caller_id.clone()),
+                remote_caller: None,
                 answer_requests: false,
             }
         }
@@ -453,21 +622,21 @@ mod tests {
             ),
             (
                 AgentCallParams {
-                    caller_pane_id: "w9:p9".into(),
+                    caller_pane_id: Some("w9:p9".into()),
                     ..base.clone()
                 },
                 "pane_not_found",
             ),
             (
                 AgentCallParams {
-                    caller_pane_id: shell_id,
+                    caller_pane_id: Some(shell_id),
                     ..base.clone()
                 },
                 "caller_not_agent",
             ),
             (
                 AgentCallParams {
-                    caller_pane_id: callee_id,
+                    caller_pane_id: Some(callee_id),
                     ..base.clone()
                 },
                 "caller_is_target",
@@ -721,5 +890,221 @@ mod tests {
             deadline <= now + grace && deadline + Duration::from_secs(1) > now + grace,
             "{deadline:?}"
         );
+    }
+
+    /// A call from the Claude agent in pane w1:p1 of machine cpu2.
+    fn remote_params(text: &str) -> AgentCallParams {
+        AgentCallParams {
+            target: "reviewer".into(),
+            text: text.into(),
+            caller_pane_id: None,
+            remote_caller: Some(remote_caller("cpu2", "claude")),
+            answer_requests: false,
+        }
+    }
+
+    fn remote_caller(machine: &str, agent: &str) -> RemoteCaller {
+        RemoteCaller {
+            machine: machine.into(),
+            pane_id: "w1:p1".into(),
+            agent: agent.into(),
+        }
+    }
+
+    /// The machine and text of a notice for the relay.
+    fn relayed_notice(message: Option<ToRelay>) -> (String, String) {
+        match message {
+            Some(ToRelay::Notice { machine, text, .. }) => (machine, text),
+            other => panic!("expected a notice for the relay, got {other:?}"),
+        }
+    }
+
+    fn deliver(app: &mut App, pane_id: &str, agent: &str, text: &str) -> serde_json::Value {
+        let response = app.handle_agent_deliver_call_notice(
+            "notice".into(),
+            AgentDeliverCallNoticeParams {
+                pane_id: pane_id.into(),
+                agent: agent.into(),
+                call_id: 4,
+                text: text.into(),
+            },
+        );
+        serde_json::from_str(&response).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_call_from_another_machine_needs_a_relay_and_a_caller_on_another_machine() {
+        let mut f = fixture();
+        let code = |app: &mut App, params: AgentCallParams| -> String {
+            let response = call(app, params);
+            response["error"]["code"]
+                .as_str()
+                .unwrap_or_else(|| panic!("expected an error: {response}"))
+                .to_string()
+        };
+        assert_eq!(
+            code(&mut f.app, remote_params("task")),
+            "relay_not_registered",
+            "its notices would have no way back"
+        );
+
+        let _relay = f.app.relay.register("cpu1").unwrap();
+        let cases = [
+            (
+                AgentCallParams {
+                    remote_caller: Some(remote_caller("cpu1", "claude")),
+                    ..remote_params("task")
+                },
+                "invalid_remote_caller",
+            ),
+            (
+                AgentCallParams {
+                    remote_caller: Some(remote_caller("cpu 2", "claude")),
+                    ..remote_params("task")
+                },
+                "invalid_remote_caller",
+            ),
+            (
+                AgentCallParams {
+                    remote_caller: Some(remote_caller("cpu2", "nope")),
+                    ..remote_params("task")
+                },
+                "invalid_remote_caller",
+            ),
+            (
+                AgentCallParams {
+                    caller_pane_id: Some(f.caller_id.clone()),
+                    ..remote_params("task")
+                },
+                "invalid_request",
+            ),
+            (
+                AgentCallParams {
+                    remote_caller: None,
+                    ..remote_params("task")
+                },
+                "invalid_request",
+            ),
+            (remote_params(""), "empty_agent_prompt"),
+        ];
+        for (params, expected) in cases {
+            assert_eq!(code(&mut f.app, params.clone()), expected, "{params:?}");
+        }
+        nothing_received(&mut f.callee_input).await;
+        assert_eq!(f.app.state.agent_call_of_callee(f.callee), None);
+    }
+
+    #[tokio::test]
+    async fn the_notices_of_a_call_from_another_machine_go_to_the_relay() {
+        let mut f = fixture();
+        let relay = f.app.relay.register("cpu1").unwrap();
+
+        let response = call(&mut f.app, remote_params("review the diff"));
+        assert_eq!(response["result"]["type"], "agent_called", "{response}");
+        assert_eq!(response["result"]["call_id"], 1);
+        assert_eq!(
+            received(&mut f.callee_input).await,
+            Bytes::from_static(b"review the diff")
+        );
+        received(&mut f.callee_input).await;
+        finish_turn(&mut f.app, f.callee, 1);
+        f.app.advance_agent_calls(Instant::now());
+
+        let callee_id = f.app.public_pane_id(0, f.callee).unwrap();
+        assert_eq!(
+            relay.next_message(Duration::ZERO),
+            Some(ToRelay::Notice {
+                id: 1,
+                machine: "cpu2".into(),
+                pane_id: "w1:p1".into(),
+                agent: "claude".into(),
+                call_id: 1,
+                text: format!(
+                    "[herdr] call 1 finished: codex agent reviewer@cpu1 (pane {callee_id}@cpu1) ended its turn with a reply. Read it with: herdr agent replies reviewer@cpu1 --after 0"
+                ),
+            })
+        );
+        let at = settled(&mut f.app, f.caller);
+        f.app.advance_agent_calls(at);
+        nothing_received(&mut f.caller_input).await;
+    }
+
+    #[tokio::test]
+    async fn a_notice_from_another_machine_is_typed_into_the_caller_once_it_is_ready() {
+        let mut f = fixture();
+        set_state(&mut f.app, f.caller, Agent::Claude, AgentState::Working);
+        let text = "[herdr] call 4 finished: codex agent reviewer@cpu1 (pane w2:p1@cpu1) ended its turn with a reply. Read it with: herdr agent replies reviewer@cpu1 --after 0";
+
+        let response = deliver(&mut f.app, &f.caller_id, "claude", text);
+        assert_eq!(response["result"]["type"], "ok", "{response}");
+        f.app
+            .advance_agent_calls(Instant::now() + CALL_NOTICE_SETTLE * 10);
+        nothing_received(&mut f.caller_input).await;
+
+        set_state(&mut f.app, f.caller, Agent::Claude, AgentState::Idle);
+        let at = settled(&mut f.app, f.caller);
+        f.app.advance_agent_calls(at - Duration::from_millis(1));
+        nothing_received(&mut f.caller_input).await;
+        f.app.advance_agent_calls(at);
+        assert_eq!(
+            received(&mut f.caller_input).await,
+            Bytes::from(text.to_owned())
+        );
+        assert_eq!(
+            received(&mut f.caller_input).await,
+            Bytes::from_static(b"\r")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_notice_that_can_never_be_delivered_is_refused() {
+        let mut f = fixture();
+        let callee_id = f.app.public_pane_id(0, f.callee).unwrap();
+        let cases = [
+            ("w9:p9", "claude", "notice", "pane_not_found"),
+            (callee_id.as_str(), "claude", "notice", "caller_not_agent"),
+            (f.caller_id.as_str(), "nope", "notice", "invalid_request"),
+            (f.caller_id.as_str(), "claude", "", "invalid_request"),
+            (
+                f.caller_id.as_str(),
+                "claude",
+                "two\nlines",
+                "invalid_request",
+            ),
+        ];
+        for (pane_id, agent, text, expected) in cases {
+            let response = deliver(&mut f.app, pane_id, agent, text);
+            assert_eq!(
+                response["error"]["code"], expected,
+                "{pane_id} {agent} {text:?}: {response}"
+            );
+        }
+        assert!(f.app.state.agent_call_notice_texts(f.caller).is_empty());
+        assert!(f.app.state.agent_call_notice_texts(f.callee).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notices_that_no_relay_accepted_cross_a_live_handoff_to_the_next_relay() {
+        let mut old = fixture();
+        let relay = old.app.relay.register("cpu1").unwrap();
+        call(&mut old.app, remote_params("task"));
+        finish_turn(&mut old.app, old.callee, 1);
+        old.app.advance_agent_calls(Instant::now());
+        let sent = relayed_notice(relay.next_message(Duration::ZERO));
+        // The handoff stops the old server's API before the relay accepted.
+        drop(relay);
+
+        let carried = old.app.agent_calls_for_handoff();
+        let carried: crate::app::agent_calls::AgentCallsHandoff =
+            serde_json::from_value(serde_json::to_value(&carried).unwrap()).unwrap();
+        let mut new = fixture();
+        new.app
+            .state
+            .restore_agent_calls_after_handoff(carried, Instant::now());
+        new.app.advance_agent_calls(Instant::now());
+        let relay = new.app.relay.register("cpu1").unwrap();
+
+        assert_eq!(relayed_notice(relay.next_message(Duration::ZERO)), sent);
     }
 }

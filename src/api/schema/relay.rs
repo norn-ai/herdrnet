@@ -24,6 +24,18 @@ pub enum ToRelay {
     /// Reply with an `agent_list` response that holds the agents of every
     /// machine the relay reaches, each with a `machine` field.
     ListAgents { id: u64 },
+    /// Deliver a call notice to the calling agent `agent` in pane `pane_id`
+    /// on `machine`, whose server takes it with `agent.deliver_call_notice`,
+    /// and reply `accepted` once the relay has taken charge of it.
+    Notice {
+        id: u64,
+        machine: String,
+        pane_id: String,
+        agent: String,
+        /// The call's id on this server.
+        call_id: u64,
+        text: String,
+    },
 }
 
 /// A message from the relay to the server.
@@ -36,6 +48,9 @@ pub enum FromRelay {
         id: u64,
         response: serde_json::Value,
     },
+    /// The relay has taken charge of notice `id`: it delivered the notice,
+    /// keeps it for delivery, or learned that it can never be delivered.
+    Accepted { id: u64 },
     /// Message `id` could not be delivered.
     Refused {
         id: u64,

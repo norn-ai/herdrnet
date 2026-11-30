@@ -1115,6 +1115,9 @@ impl App {
                     "agent.call is handled asynchronously by the app runtime",
                 );
             }
+            Method::AgentDeliverCallNotice(params) => {
+                return self.handle_agent_deliver_call_notice(request.id, params);
+            }
             Method::AgentWait(_) => {
                 return responses::encode_error(
                     request.id,

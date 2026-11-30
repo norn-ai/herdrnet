@@ -1,6 +1,10 @@
 //! Agents on other machines: starting an agent in a workspace of its own,
 //! and requests that a server hands to its registered relay.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use super::agent_call::{error_json, success_json, CallServer};
 use super::harness::*;
 
@@ -663,31 +667,119 @@ fn a_server_takes_one_relay_at_a_time() {
     server.stop();
 }
 
-/// Plays the relay between two servers the way the protocol describes it:
-/// each forwarded request goes to `destination` as one request on an
-/// ordinary API connection, and its single response line is the answer.
-/// Returns the relay after `count` forwards.
-fn carry_forwards(mut relay: FakeRelay, destination: PathBuf, count: usize) -> FakeRelay {
-    for _ in 0..count {
-        let message = relay.next_message();
-        assert_eq!(message["type"], "forward", "{message}");
-        let response = send_request(&destination, &message["request"].to_string());
-        relay.answer(&message, response);
-    }
+/// Plays the relay of one machine the way the protocol describes it, until
+/// `stop` is set or its server closes the connection. A forwarded request
+/// goes to the server of its machine as one request on an ordinary API
+/// connection, whose single response line is the answer. A notice goes to
+/// the server of its machine with `agent.deliver_call_notice` on an ordinary
+/// connection, and the relay then accepts it.
+fn carry(mut relay: FakeRelay, servers: HashMap<String, PathBuf>, stop: Arc<AtomicBool>) {
     relay
+        .reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut line = String::new();
+    loop {
+        match relay.reader.read_line(&mut line) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                continue;
+            }
+            Err(error) => panic!("relay connection failed: {error}"),
+        }
+        let message: serde_json::Value =
+            serde_json::from_str(&line).unwrap_or_else(|err| panic!("{err}: {line:?}"));
+        line.clear();
+        let Some(server) = message["machine"].as_str().and_then(|m| servers.get(m)) else {
+            relay.refuse(&message, "unknown_machine");
+            continue;
+        };
+        match message["type"].as_str() {
+            Some("forward") => {
+                let response = send_request(server, &message["request"].to_string());
+                relay.answer(&message, response);
+            }
+            Some("notice") => {
+                let request = serde_json::json!({
+                    "id": "relay:notice",
+                    "method": "agent.deliver_call_notice",
+                    "params": {
+                        "pane_id": message["pane_id"],
+                        "agent": message["agent"],
+                        "call_id": message["call_id"],
+                        "text": message["text"],
+                    },
+                });
+                let response = send_request(server, &request.to_string());
+                assert_eq!(response["result"]["type"], "ok", "{response}");
+                relay.write(serde_json::json!({ "type": "accepted", "id": message["id"] }));
+            }
+            _ => panic!("unexpected message for the relay: {message}"),
+        }
+    }
+}
+
+/// The relays of two real servers, cpu1 and cpu2, which pass requests and
+/// notices between them.
+struct TwoMachines {
+    cpu1: CallServer,
+    cpu2: CallServer,
+    stop: Arc<AtomicBool>,
+    carriers: Vec<thread::JoinHandle<()>>,
+}
+
+impl TwoMachines {
+    fn start() -> Self {
+        let cpu1 = CallServer::start();
+        let cpu2 = CallServer::start();
+        let servers = HashMap::from([
+            ("cpu1".to_string(), cpu1.socket_path.clone()),
+            ("cpu2".to_string(), cpu2.socket_path.clone()),
+        ]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let carriers = ["cpu1", "cpu2"]
+            .into_iter()
+            .map(|machine| {
+                let relay = FakeRelay::register(&servers[machine], machine);
+                let servers = servers.clone();
+                let stop = Arc::clone(&stop);
+                thread::spawn(move || carry(relay, servers, stop))
+            })
+            .collect();
+        Self {
+            cpu1,
+            cpu2,
+            stop,
+            carriers,
+        }
+    }
+
+    fn stop(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for carrier in self.carriers {
+            carrier.join().unwrap();
+        }
+        self.cpu2.stop();
+        self.cpu1.stop();
+    }
 }
 
 #[test]
-fn a_relay_carries_requests_to_the_server_of_another_machine() {
-    let cpu1 = CallServer::start();
-    let cpu2 = CallServer::start();
+fn a_relay_carries_requests_and_notices_between_the_servers_of_two_machines() {
+    let machines = TwoMachines::start();
+    let (cpu1, cpu2) = (&machines.cpu1, &machines.cpu2);
     let project = cpu1.base.join("project");
     fs::create_dir_all(&project).unwrap();
-    let relay = FakeRelay::register(&cpu2.socket_path, "cpu2");
-    let carrier = {
-        let destination = cpu1.socket_path.clone();
-        thread::spawn(move || carry_forwards(relay, destination, 4))
-    };
 
     let started = run_cli_json(
         &cpu2.socket_path,
@@ -707,9 +799,12 @@ fn a_relay_carries_requests_to_the_server_of_another_machine() {
         started["result"]["agent"]["interactive_ready"], true,
         "{started}"
     );
-    let pane = started["result"]["agent"]["pane_id"].as_str().unwrap();
+    let pane = started["result"]["agent"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let on_cpu1 = run_cli_json(&cpu1.socket_path, &["agent", "get", "helper"]);
-    assert_eq!(on_cpu1["result"]["agent"]["pane_id"], pane);
+    assert_eq!(on_cpu1["result"]["agent"]["pane_id"], pane.as_str());
     assert!(run_cli(&cpu2.socket_path, &["agent", "get", "helper"])
         .status
         .code()
@@ -725,19 +820,76 @@ fn a_relay_carries_requests_to_the_server_of_another_machine() {
     let read = run_cli(&cpu2.socket_path, &["agent", "read", "helper@cpu1"]);
     assert!(read.status.success(), "{read:?}");
 
-    // The server of cpu1 does not take callers from other machines in this
-    // version, and refuses the call instead of taking the caller's pane id
-    // for one of its own.
-    let call = error_json(&run_cli_with_pane(
-        &cpu2,
-        &cpu2.caller,
+    // An agent on cpu2 calls helper on cpu1 and learns on cpu2 how it went.
+    let lead = cpu2.start_callee("lead");
+    assert!(
+        wait_until(Duration::from_secs(5), Duration::from_millis(50), || {
+            let helper = run_cli_json(&cpu1.socket_path, &["agent", "get", "helper"]);
+            matches!(
+                helper["result"]["agent"]["agent_status"].as_str(),
+                Some("idle" | "done")
+            )
+        }),
+        "helper never went idle after its first prompt"
+    );
+    let called = success_json(&run_cli_with_pane(
+        cpu2,
+        &lead,
         &["agent", "call", "helper@cpu1", "Write the tests"],
     ));
-    assert_eq!(call["error"]["code"], "invalid_request", "{call}");
+    let call_id = called["result"]["call_id"].as_u64().unwrap();
+    cpu1.wait_for_prompt("Write the tests");
+    let reported = send_request(
+        &cpu1.socket_path,
+        &serde_json::json!({
+            "id": "test:reply",
+            "method": "pane.report_agent_reply",
+            "params": {
+                "pane_id": pane,
+                "source": "herdr:pi",
+                "agent": "pi",
+                "text": "The tests are written.",
+            },
+        })
+        .to_string(),
+    );
+    assert!(reported.get("result").is_some(), "{reported}");
 
-    carrier.join().unwrap();
-    cpu2.stop();
-    cpu1.stop();
+    let finished = format!("[herdr] call {call_id} finished: ");
+    let mut notice = None;
+    assert!(
+        wait_until(Duration::from_secs(20), Duration::from_millis(100), || {
+            notice = fs::read_to_string(&cpu2.pi_prompts)
+                .ok()
+                .and_then(|prompts| {
+                    prompts
+                        .lines()
+                        .find(|line| line.starts_with(&finished))
+                        .map(str::to_owned)
+                });
+            notice.is_some()
+        }),
+        "the notice never reached the caller on cpu2; its prompts: {:?}",
+        fs::read_to_string(&cpu2.pi_prompts)
+    );
+    let notice = notice.unwrap();
+    let command = "herdr agent replies helper@cpu1 --after 0";
+    assert_eq!(
+        notice,
+        format!(
+            "{finished}pi agent helper@cpu1 (pane {pane}@cpu1) ended its turn with a reply. Read it with: {command}"
+        )
+    );
+
+    // The command in the notice works where the caller runs.
+    let args = command.split(' ').skip(1).collect::<Vec<_>>();
+    let replies = run_cli_json(&cpu2.socket_path, &args);
+    assert_eq!(
+        replies["result"]["replies"][0]["text"], "The tests are written.",
+        "{replies}"
+    );
+
+    machines.stop();
 }
 
 fn run_cli_with_pane(server: &CallServer, pane: &str, args: &[&str]) -> std::process::Output {

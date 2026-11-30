@@ -60,7 +60,8 @@ async fn agent_call_through_the_server_responds_once_the_task_was_submitted() {
             method: api::schema::Method::AgentCall(api::schema::AgentCallParams {
                 target: callee_id.clone(),
                 text: "review".into(),
-                caller_pane_id: server.app.public_pane_id(0, caller).unwrap(),
+                caller_pane_id: Some(server.app.public_pane_id(0, caller).unwrap()),
+                remote_caller: None,
                 answer_requests: false,
             }),
         },

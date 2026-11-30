@@ -1039,7 +1039,8 @@ fn agent_call_request(call: &AgentCallArgs, target: &str) -> Request {
         method: Method::AgentCall(AgentCallParams {
             target: target.to_owned(),
             text: call.text.clone(),
-            caller_pane_id: call.caller_pane_id.clone(),
+            caller_pane_id: Some(call.caller_pane_id.clone()),
+            remote_caller: None,
             answer_requests: call.answer_requests,
         }),
     }

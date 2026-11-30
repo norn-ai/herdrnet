@@ -157,6 +157,8 @@ pub enum Method {
     AgentPrompt(AgentPromptParams),
     #[serde(rename = "agent.call")]
     AgentCall(AgentCallParams),
+    #[serde(rename = "agent.deliver_call_notice")]
+    AgentDeliverCallNotice(AgentDeliverCallNoticeParams),
     #[serde(rename = "agent.wait")]
     AgentWait(AgentWaitParams),
     #[serde(rename = "pane.split")]

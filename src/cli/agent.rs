@@ -1,15 +1,28 @@
-use std::time::{Duration, Instant};
-
+use crate::api::agent_start::{
+    agent_kind_label, error_response as cli_agent_error, start_agent_in_pane, AgentStartEnd,
+    AgentStartRequest, ApiRequests,
+};
 use crate::api::schema::{
     AgentAnswerParams, AgentCallParams, AgentPromptParams, AgentPromptWaitOptions, AgentReadParams,
     AgentRenameParams, AgentRepliesParams, AgentRequestAnswer, AgentRequestDecision,
-    AgentSendKeysParams, AgentStartParams, AgentTarget, AgentToolCallsParams, AgentWaitParams,
-    EmptyParams, ErrorBody, ErrorResponse, Method, PaneProcessInfoParams, PaneRightClickTarget,
-    PaneSplitParams, PaneTarget, ReadFormat, ReadSource, Request, SplitDirection,
+    AgentSendKeysParams, AgentTarget, AgentToolCallsParams, AgentWaitParams, EmptyParams,
+    ErrorBody, ErrorResponse, Method, PaneRightClickTarget, PaneSplitParams, PaneTarget,
+    ReadFormat, ReadSource, Request, SplitDirection,
 };
 
-const AGENT_START_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const PANE_SHELL_READINESS_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Sends the requests of `herdr agent start` and similar multi-step commands
+/// to the server this CLI talks to.
+struct CliApi;
+
+impl ApiRequests for CliApi {
+    fn send(&mut self, request: &Request) -> std::io::Result<serde_json::Value> {
+        super::send_request(request)
+    }
+
+    fn poll(&mut self, request: &Request) -> std::io::Result<serde_json::Value> {
+        super::send_request_unchecked(request)
+    }
+}
 
 pub(super) fn run_agent_command(args: &[String]) -> std::io::Result<i32> {
     let Some(subcommand) = args.first().map(|arg| arg.as_str()) else {
@@ -298,30 +311,14 @@ fn agent_start(args: &[String]) -> std::io::Result<i32> {
         Ok(request) => request,
         Err(exit_code) => return Ok(exit_code),
     };
-    match start_agent_in_pane(&request)? {
-        AgentStartEnd::Response(response) => super::print_response(&response),
+    match start_agent_in_pane(&mut CliApi, "cli:agent:start", &request)? {
+        AgentStartEnd::Ready(response)
+        | AgentStartEnd::Refused(response)
+        | AgentStartEnd::NotReady(response) => super::print_response(&response),
         AgentStartEnd::WaitFailed(err) => {
             print_agent_transport_error(err, "cli:agent:start", "agent_start_transport_failed")
         }
     }
-}
-
-/// An agent to start in an existing shell pane.
-struct AgentStartRequest {
-    name: String,
-    /// Canonical agent kind label.
-    kind: String,
-    pane_id: String,
-    agent_args: Vec<String>,
-    timeout_ms: Option<u64>,
-}
-
-/// How starting an agent ended.
-enum AgentStartEnd {
-    /// The response to print: the started agent, or why it did not start.
-    Response(serde_json::Value),
-    /// The server stopped answering while the agent was starting.
-    WaitFailed(std::io::Error),
 }
 
 /// Parses `herdr agent start`; the error is the exit code of a usage error
@@ -394,99 +391,6 @@ fn parse_agent_start_args(args: &[String]) -> Result<AgentStartRequest, i32> {
         pane_id,
         agent_args,
         timeout_ms,
-    })
-}
-
-/// The canonical label of agent kind `kind`, or the usage error for a kind
-/// Herdr cannot start.
-fn agent_kind_label(kind: &str) -> Result<String, String> {
-    crate::detect::parse_agent_label(kind)
-        .map(|agent| crate::detect::agent_label(agent).to_string())
-        .ok_or_else(|| format!("unsupported interactive agent kind: {kind}"))
-}
-
-/// Starts the agent in its pane and waits until it is ready for prompts.
-fn start_agent_in_pane(request: &AgentStartRequest) -> std::io::Result<AgentStartEnd> {
-    let AgentStartRequest {
-        name,
-        kind,
-        pane_id,
-        agent_args,
-        timeout_ms,
-    } = request;
-    let timeout = Duration::from_millis(timeout_ms.unwrap_or(30_000));
-    let retryable_timeout = timeout > crate::app::AGENT_START_SETTLE_DELAY
-        && timeout <= crate::app::MAX_AGENT_START_TIMEOUT;
-    let pinned_terminal_id = pane_terminal_id(pane_id)?;
-    let mut retry_deadline = None;
-    let mut previous_busy_response: Option<serde_json::Value> = None;
-    let mut response = loop {
-        if let Some(previous_busy_response) = previous_busy_response.as_ref() {
-            let retry_expired = retry_deadline.is_some_and(|deadline| Instant::now() >= deadline);
-            if retry_expired
-                || pane_terminal_id(pane_id)? != pinned_terminal_id
-                || !pane_shell_is_initializing(pane_id)?
-            {
-                return Ok(AgentStartEnd::Response(previous_busy_response.clone()));
-            }
-        }
-
-        let response = super::send_request(&Request {
-            id: "cli:agent:start".into(),
-            method: Method::AgentStart(AgentStartParams {
-                name: name.clone(),
-                kind: kind.clone(),
-                pane_id: pane_id.clone(),
-                args: agent_args.clone(),
-                timeout_ms: *timeout_ms,
-            }),
-        })?;
-        if response.get("error").is_none() {
-            break response;
-        }
-        if response["error"]["code"].as_str() != Some("agent_pane_busy")
-            || !retryable_timeout
-            || pinned_terminal_id.is_none()
-            || pane_terminal_id(pane_id)? != pinned_terminal_id
-            || !pane_shell_is_initializing(pane_id)?
-        {
-            return Ok(AgentStartEnd::Response(response));
-        }
-
-        let deadline = *retry_deadline
-            .get_or_insert_with(|| Instant::now() + PANE_SHELL_READINESS_RETRY_TIMEOUT);
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(AgentStartEnd::Response(response));
-        }
-        previous_busy_response = Some(response);
-        std::thread::sleep(AGENT_START_POLL_INTERVAL.min(remaining));
-    };
-
-    let Some(expected_terminal_id) = response["result"]["agent"]["terminal_id"].as_str() else {
-        return Ok(AgentStartEnd::Response(cli_agent_error(
-            "cli:agent:start",
-            "agent_start_failed",
-            "agent start response did not include terminal_id",
-        )));
-    };
-    if pinned_terminal_id
-        .as_deref()
-        .is_some_and(|pinned| pinned != expected_terminal_id)
-    {
-        return Ok(AgentStartEnd::Response(agent_name_lost_error(
-            "cli:agent:start",
-            name,
-        )));
-    }
-    let waited = wait_for_named_agent(name, pane_id, timeout, kind, expected_terminal_id);
-    Ok(match waited {
-        Ok(Ok(agent)) => {
-            response["result"]["agent"] = agent;
-            AgentStartEnd::Response(response)
-        }
-        Ok(Err(error)) => AgentStartEnd::Response(error),
-        Err(err) => AgentStartEnd::WaitFailed(err),
     })
 }
 
@@ -775,142 +679,6 @@ fn agent_wait(args: &[String]) -> std::io::Result<i32> {
     })?)
 }
 
-fn wait_for_named_agent(
-    name: &str,
-    fallback_pane_id: &str,
-    timeout: Duration,
-    expected_kind: &str,
-    expected_terminal_id: &str,
-) -> std::io::Result<Result<serde_json::Value, serde_json::Value>> {
-    let deadline = Instant::now().checked_add(timeout);
-    let mut first_poll = true;
-    loop {
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            // Let the server reconcile its matching startup deadline before
-            // returning so the pending name is immediately reusable.
-            let _ = resolve_agent_target_unchecked(name, "cli:agent:start:timeout");
-            return Ok(Err(agent_wait_timeout()));
-        }
-        let poll_id = "cli:agent:start";
-        let mut response = if first_poll {
-            first_poll = false;
-            resolve_agent_target(name, poll_id)?
-        } else {
-            resolve_agent_target_unchecked(name, poll_id)?
-        };
-        if response.get("error").is_some() {
-            response = resolve_agent_target_unchecked(fallback_pane_id, poll_id)?;
-            if response.get("error").is_some() {
-                std::thread::sleep(AGENT_START_POLL_INTERVAL);
-                continue;
-            }
-        }
-        let agent = &response["result"]["agent"];
-        let outcome = if agent["terminal_id"].as_str() != Some(expected_terminal_id) {
-            Some(Err(agent_name_lost_error("cli:agent:start", name)))
-        } else if let Some(actual) = agent["agent"]
-            .as_str()
-            .filter(|actual| *actual != expected_kind)
-        {
-            Some(Err(cli_agent_error(
-                "cli:agent:start",
-                "agent_kind_mismatch",
-                format!("expected {expected_kind}, detected {actual}"),
-            )))
-        } else if agent["name"].as_str() != Some(name) {
-            Some(Err(agent_name_lost_error("cli:agent:start", name)))
-        } else {
-            match agent["agent_status"].as_str() {
-                Some("blocked") => Some(Err(cli_agent_error(
-                    "cli:agent:start",
-                    "agent_not_ready",
-                    format!("agent {name} is blocked during startup and is not ready for prompts"),
-                ))),
-                Some("working" | "unknown") => None,
-                Some("idle" | "done") if agent["interactive_ready"].as_bool() == Some(true) => {
-                    Some(Ok(agent.clone()))
-                }
-                Some("idle" | "done") if !agent["launch_pending"].as_bool().unwrap_or(false) => {
-                    Some(Err(cli_agent_error(
-                        "cli:agent:start",
-                        "agent_start_failed",
-                        "agent process exited before becoming interactive",
-                    )))
-                }
-                _ => None,
-            }
-        };
-        if let Some(outcome) = outcome {
-            return Ok(outcome);
-        }
-        std::thread::sleep(AGENT_START_POLL_INTERVAL);
-    }
-}
-
-fn pane_terminal_id(pane_id: &str) -> std::io::Result<Option<String>> {
-    let response = super::send_request(&Request {
-        id: "cli:agent:start:pane".into(),
-        method: Method::PaneGet(PaneTarget {
-            pane_id: pane_id.to_owned(),
-        }),
-    })?;
-    Ok(response["result"]["pane"]["terminal_id"]
-        .as_str()
-        .map(str::to_owned))
-}
-
-fn pane_shell_is_initializing(pane_id: &str) -> std::io::Result<bool> {
-    let response = super::send_request(&Request {
-        id: "cli:agent:start:process_info".into(),
-        method: Method::PaneProcessInfo(PaneProcessInfoParams {
-            pane_id: Some(pane_id.to_owned()),
-        }),
-    })?;
-    Ok(process_info_shows_shell_initialization(
-        &response["result"]["process_info"],
-    ))
-}
-
-#[cfg(unix)]
-fn process_info_shows_shell_initialization(process_info: &serde_json::Value) -> bool {
-    let Some(shell_pid) = process_info["shell_pid"].as_u64() else {
-        return false;
-    };
-    if process_info["foreground_process_group_id"].as_u64() != Some(shell_pid) {
-        return false;
-    }
-    process_info["foreground_processes"]
-        .as_array()
-        .is_some_and(|processes| {
-            processes.iter().any(|process| {
-                process["pid"].as_u64() == Some(shell_pid)
-                    && (process["name"]
-                        .as_str()
-                        .is_some_and(crate::platform::is_pane_shell_process_name)
-                        || process["argv"]
-                            .as_array()
-                            .and_then(|argv| argv.first())
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(crate::platform::is_pane_shell_process_name))
-            })
-        })
-}
-
-// Windows exposes no foreground process group, so shell initialization is not
-// observable and a busy `agent.start` is not retried there.
-#[cfg(not(unix))]
-fn process_info_shows_shell_initialization(_process_info: &serde_json::Value) -> bool {
-    false
-}
-
-fn agent_name_lost_error(request_id: &str, expected_name: &str) -> serde_json::Value {
-    cli_agent_error(
-        request_id,
-        "agent_name_not_found",
-        format!("named agent {expected_name} no longer owns the target terminal"),
-    )
-}
-
 fn print_agent_transport_error(
     err: std::io::Error,
     request_id: &str,
@@ -943,30 +711,8 @@ fn agent_transport_error_response(
     Ok(Some(cli_agent_error(request_id, code, err.to_string())))
 }
 
-fn agent_wait_timeout() -> serde_json::Value {
-    cli_agent_error(
-        "cli:agent:start",
-        "timeout",
-        "timed out waiting for agent startup",
-    )
-}
-
-fn cli_agent_error(id: &str, code: &str, message: impl Into<String>) -> serde_json::Value {
-    serde_json::json!({
-        "id": id,
-        "error": { "code": code, "message": message.into() }
-    })
-}
-
 fn resolve_agent_target(target: &str, request_id: &str) -> std::io::Result<serde_json::Value> {
     super::send_request(&agent_get_request(target, request_id))
-}
-
-fn resolve_agent_target_unchecked(
-    target: &str,
-    request_id: &str,
-) -> std::io::Result<serde_json::Value> {
-    super::send_request_unchecked(&agent_get_request(target, request_id))
 }
 
 fn agent_get_request(target: &str, request_id: &str) -> Request {
@@ -1307,15 +1053,20 @@ fn call_new_agent(call: &AgentCallArgs, new: &NewCalleeArgs) -> std::io::Result<
             .name
             .clone()
             .unwrap_or_else(|| generated_agent_name(&new.kind, &taken));
-        let started = start_agent_in_pane(&AgentStartRequest {
-            name: name.clone(),
-            kind: new.kind.clone(),
-            pane_id: pane_id.clone(),
-            agent_args: new.agent_args.clone(),
-            timeout_ms: None,
-        });
+        let started = start_agent_in_pane(
+            &mut CliApi,
+            "cli:agent:start",
+            &AgentStartRequest {
+                name: name.clone(),
+                kind: new.kind.clone(),
+                pane_id: pane_id.clone(),
+                agent_args: new.agent_args.clone(),
+                timeout_ms: None,
+            },
+        );
         let response = match started {
-            Ok(AgentStartEnd::Response(response)) => response,
+            Ok(AgentStartEnd::Ready(_)) => break name,
+            Ok(AgentStartEnd::Refused(response) | AgentStartEnd::NotReady(response)) => response,
             Ok(AgentStartEnd::WaitFailed(err)) | Err(err) => {
                 return print_kept_pane_transport_error(
                     err,
@@ -1326,9 +1077,6 @@ fn call_new_agent(call: &AgentCallArgs, new: &NewCalleeArgs) -> std::io::Result<
                 );
             }
         };
-        if response.get("error").is_none() {
-            break name;
-        }
         attempts += 1;
         let generated_name_was_taken = new.name.is_none()
             && response["error"]["code"].as_str() == Some("agent_name_taken")

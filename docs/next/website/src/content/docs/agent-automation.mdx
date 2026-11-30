@@ -151,6 +151,30 @@ The turn that the target works on for the call ends without a finished notificat
 
 Calls and their queued notices survive a live handoff, such as `herdr update --handoff`. Replies do not, so after a handoff a `finished` notice from before it can point at a reply that is gone; read the target with `herdr agent read` instead. A cold server restart drops calls and notices, as it drops replies.
 
+## Agents on other machines
+
+When the machines' Herdr servers are connected through a relay, an agent reaches agents on other machines with the same commands, by writing the target with its machine: `<target>@<machine>`. The machine names are the relay's; a target without a machine, or with this server's own machine, stays on this server.
+
+```bash
+herdr agent list --network
+herdr agent read reviewer@cpu1
+herdr agent prompt reviewer@cpu1 "Summarize your progress" --wait
+herdr agent call reviewer@cpu1 "Review the current diff and list risky changes"
+```
+
+`agent list --network` lists the agents of every connected machine, each with its `machine`. `agent get`, `agent read`, `agent replies`, `agent requests`, `agent answer`, `agent prompt`, and `agent call` take a machine-qualified target. The request goes to the other machine's server, and the command prints its answer.
+
+To start a helper on another machine, give its name with the machine and a directory there:
+
+```bash
+herdr agent call --kind codex --name tester@cpu1 --cwd /home/me/project "Run the integration tests"
+herdr agent start tester@cpu1 --kind codex --cwd /home/me/project
+```
+
+The other machine has no pane of the caller to split, so its server opens a new workspace labelled `tester` in that directory and starts the agent there. `agent call --kind` then calls it. If the call fails after the agent started, the error names its pane as `PANE@MACHINE`. Close it with `herdr pane close PANE@cpu1` when the work is done.
+
+A request for a machine that is not connected fails at once with `machine_offline`, and one for a name that the relay does not know with `machine_unknown`; nothing is queued for later. Without a relay, every machine-qualified target fails with `relay_not_registered`. Calls between agents on the same machine never involve the relay. A call across machines needs the target's server to accept a caller on another machine and send its notices back through the relay; a server of this version refuses such a call. See [Agents on other machines](/docs/socket-api/#agents-on-other-machines) in the socket API reference for the relay protocol and the exact errors.
+
 ## Recipes
 
 Start a helper, give it work, and wait for that work to settle:

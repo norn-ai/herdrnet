@@ -310,7 +310,7 @@ herdr pane report-metadata <pane_id> \
 ペインとエージェントの使い分けや一連の連携例は、[エージェント自動化](/ja/docs/agent-automation/) を参照してください。
 
 ```bash
-herdr agent list
+herdr agent list [--network]
 herdr agent get <target>
 herdr agent replies <target> [--after SEQ]
 herdr agent tool-calls <target> [--after SEQ]
@@ -322,19 +322,26 @@ herdr agent read <target> [--source visible|recent|recent-unwrapped|detection] [
 herdr agent send-keys <target> <key> [key ...]
 herdr agent prompt <target> <text> [--wait] [--until STATUS]... [--timeout MS]
 herdr agent call <target> <text> [--to PANE] [--answer-requests]
-herdr agent call --kind KIND [--name NAME] [--cwd PATH] [--to PANE] [--answer-requests] <text> [-- <agent-args...>]
+herdr agent call --kind KIND [--name NAME[@MACHINE]] [--cwd PATH] [--to PANE] [--answer-requests] <text> [-- <agent-args...>]
 herdr agent rename <target> <name>|--clear
 herdr agent focus <target>
 herdr agent wait <target> [--until STATUS]... [--timeout MS]
 herdr agent attach <target> [--takeover]
 herdr agent start <name> --kind KIND --pane ID [--timeout MS] [-- <agent-args...>]
+herdr agent start <name>[@MACHINE] --kind KIND --cwd PATH [--timeout MS] [-- <agent-args...>]
 herdr agent explain <target> [--json|--verbose]
 herdr agent explain --file PATH --agent LABEL [--json|--verbose]
 ```
 
 エージェントターゲットは、一意なライブエージェント名、または現在そのエージェントをホストしているペイン ID です。ターミナル ID とエージェント kind のラベルだけでは指定できません。`agent start` で起動するエージェントには名前が必須で、手動で起動したエージェントは名前なしのままペイン ID で指定します。
 
+`agent get`、`agent read`、`agent replies`、`agent requests`、`agent answer`、`agent prompt`、`agent call`、`pane close` は、`reviewer@cpu1` や `w2:p1@cpu1` のように `<target>@<machine>` と書いた他のマシンのターゲットも受け付けます。サーバーはそのようなリクエストを自分のリレー（各マシンのサーバーをつなぐプロセス）に渡し、他のマシンのサーバーが返した答えを表示します。マシン名がこのサーバー自身のマシンであるターゲットは、接尾辞がないものとしてここで処理し、接尾辞のないターゲットの動作は変わりません。リレーが登録されていなければ、マシン名付きのターゲットは `relay_not_registered` で失敗します。リレーが知らないマシンは `machine_unknown`、いま接続されていないマシンは `machine_offline` で失敗します。プロトコルは [他のマシンのエージェント](/ja/docs/socket-api/#他のマシンのエージェント) を参照してください。これは、コマンド全体を保存済みの SSH マシンで実行する `--machine` とは別の仕組みです。
+
+`agent list` はこのサーバーのエージェントを一覧します。`--network` を付けると、リレーが届くすべてのマシンのエージェントを、それぞれ `machine` フィールド付きで一覧します。
+
 `agent start` は既存の利用可能なシェルペインを起動対象にします。対話シェル自身がフォアグラウンドを所有し、フォアグラウンドのコマンド、エディタ、エージェントが動いていない必要があります。トポロジーは別に作成します。名前はライブエージェント間で一意で、`[a-z][a-z0-9_-]{0,31}` に一致する必要があります。対応する kind は `pi`、`claude`、`codex`、`gemini`、`cursor`、`devin`、`agy`、`cline`、`omp`、`mastracode`、`opencode`、`copilot`、`kimi`、`kiro`、`droid`、`amp`、`grok`、`hermes`、`kilo`、`qodercli`、`qwen`、`letta`、`maki`、`muse` です。名前は現在のペイン占有者に属し、そのエージェントの終了、release、置換で消えます。一時的に検出できないだけでは消えません。
+
+`--pane` の代わりに `--cwd PATH` を付けると、サーバーはそのディレクトリで名前をラベルにした新しいワークスペースをフォーカスを移さずに開き、そのシェルでエージェントを起動します。`PATH` はエージェントを動かすマシン上の既存のディレクトリの絶対パスでなければなりません（そうでなければ `agent_cwd_not_found`）。名前が使用中であるなどの理由で拒否された起動は、ワークスペースを残しません。エージェントが起動したものの準備ができなかった場合は、ワークスペースが開いたまま残り、JSON のエラーにその `workspace_id` と `pane_id` が入ります。`<name>@<machine>` はリレーを通じて他のマシンでエージェントを起動し、そのとき `--cwd` はそのマシン上のディレクトリを指します。
 
 成功した start は、期待したエージェントが同じターミナルを所有し、対話入力の準備ができてから返ります。起動中の検出状態が `blocked` の場合、コマンドは直ちに `agent_not_ready` を返します。名前は `agent read` と `agent send-keys` で引き続き使用でき、検出状態が `idle` になるとプロンプトを送信できるようになります。デフォルトの起動タイムアウトは 30000 ミリ秒で、明示する値は 3000 より大きく 300000 以下でなければなりません。
 
@@ -345,6 +352,8 @@ herdr agent explain --file PATH --agent LABEL [--json|--verbose]
 `agent call` は別のエージェントにタスクを渡し、その結果を後で Herdr が呼び出し元のエージェントに知らせます。呼び出し元のエージェントは `--to PANE` のペインにいるエージェントで、指定がなければコマンドを実行したペイン（`HERDR_PANE_ID`）にいるエージェントです。どちらもなければ使用法のエラーになります。`--machine` では `HERDR_PANE_ID` を使わないため、`--to` を指定してください。ターゲットは `idle` または `done` で、呼び出し元のペインで動いていてはいけません。また、ターゲットが受けられる呼び出しは同時に 1 つだけで、ターンまたは別の呼び出しの作業中であれば `agent_working` を返します。Herdr は `agent prompt` と同じ方法でテキストを送信し、テキストがターゲットのターミナルに届いた時点でコマンドが返ります。出力は `agent.call` のレスポンスで、呼び出し ID は `.result.call_id`、ターゲットは `.result.agent` にあります。ターゲットのターンが終わったとき、ターゲットが入力を待つとき、ターゲットがいなくなったときに、サーバーは `[herdr] call <id>` で始まる 1 行の通知を、呼び出し元のエージェントが idle になってから送信します。通知にはターゲット、状態、次に実行するコマンド（返信なら `herdr agent replies <target> --after <seq>` など）が書かれますが、返信やリクエストの内容は含まれません。`--answer-requests` を付けると呼び出しの間ターゲットのリモート回答（remote answers）が有効になり、呼び出し元はターゲットの権限リクエストや質問に `agent requests` と `agent answer` で回答できます。CLI は呼び出しを開始するだけで、通知はサーバーが届けます。通知の状態と動作の詳細は [エージェント呼び出し](/ja/docs/agent-automation/#エージェント呼び出し) を参照してください。
 
 `--kind` を付けると、`agent call` はまず呼び出し元の隣で新しいエージェントを起動します。レイアウトを変更する前に、kind、名前、テキストが空でないことを確認し（使用法のエラー、終了コード 2）、続いて呼び出し元のペインで認識済みエージェントが動いていること（`caller_not_agent`）と、`--name` がほかのライブエージェントに使われていないこと（`agent_name_taken`）を確認します。そのうえで呼び出し元のペインをフォーカスを移さずに右へ分割し、`agent start <name> --kind KIND --pane <new pane> -- <agent-args...>` とまったく同じように新しいペインでエージェントを起動して（同じ 30 秒の準備待機を含みます）、そのエージェントを呼び出します。新しいペインは `--cwd PATH` で始まり、指定がなければ呼び出し元ペインの作業ディレクトリで始まります。これはフォアグラウンドプロセスのディレクトリ（`pane get` の `foreground_cwd`）で、それが不明な場合はペインの `cwd` です。`--name` を省略すると、エージェントには空いている最小の番号を使った `<kind>-<n>`（`codex-1` など）という名前が付きます。ペインは呼び出しの後も開いたままなので、呼び出し元は 1 つ目の形式で続きのタスクを送れます。作業が終わったら `pane close <pane_id>` で閉じてください。分割の後でエージェントの起動または呼び出しに失敗した場合、コマンドは終了コード 1 で終了し、新しいペインを残したまま、stderr の JSON の `error` オブジェクトにそのペインの `pane_id` と `agent_name` を加えます。
+
+`--name NAME@MACHINE` を付けると、新しいエージェントは他のマシンで起動します。そのマシンには分割できる呼び出し元のペインがないので、そのマシンのサーバーが `--cwd PATH` にエージェント用のワークスペースを開きます。このとき `--cwd` は必須で、そのマシン上のディレクトリを指し、`agent start NAME@MACHINE --cwd PATH` と同じ動作になります。コマンドはまず呼び出し元を確認し、次にエージェントを起動し、それから `NAME@MACHINE` を呼び出します。エージェントの起動後に呼び出しが失敗した場合、エラーの `pane_id` は `PANE@MACHINE` と書かれるので、それを `pane close` に渡すとそのマシンのエージェントを閉じられます。
 
 `agent send-keys` は `enter`、`up`、`esc`、`ctrl+c` などの論理キーを送ります。Herdr は 1 バイトも書き込む前に全キーを検証します。`agent read` は解決されたターミナルストリームを読み、`agent rename` は検出済みエージェントに名前を付けます。
 

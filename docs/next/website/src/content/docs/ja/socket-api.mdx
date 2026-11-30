@@ -93,7 +93,7 @@ herdr pane read w1:p2 --source recent --lines 50
 
 | 領域 | メソッド |
 | --- | --- |
-| サーバー | `ping`、`server.stop`、`server.reload_config`、`server.agent_manifests`、`server.reload_agent_manifests` |
+| サーバー | `ping`、`server.stop`、`server.reload_config`、`server.agent_manifests`、`server.reload_agent_manifests`、`server.relay.register` |
 | 通知 | `notification.show`, `notification.show_targeted` |
 | クライアント | `client.window_title.set`、`client.window_title.clear` |
 | セッション | `session.snapshot` |
@@ -103,7 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | ペイン | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_agent_reply`、`pane.report_agent_tool_call`、`pane.report_agent_request`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.set_remote_answers`、`pane.close`、`pane.wait_for_output` |
 | ポップアップ | `popup.close` |
 | レイアウト | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| エージェント | `agent.list`、`agent.get`、`agent.replies`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start` |
+| エージェント | `agent.list`、`agent.list_network`、`agent.get`、`agent.replies`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.start_in_new_workspace` |
 | イベント | `events.subscribe`、`events.wait` |
 | インテグレーション | `integration.install`、`integration.uninstall` |
 | プラグイン | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -506,7 +506,7 @@ Herdr はローカルソケット上の改行区切り JSON を使います。Un
 {"id":"req_1","result":{"type":"pong"}}
 ```
 
-イベント購読は、最初のレスポンスの後も接続を開いたままにします。
+イベント購読とリレーの登録は、最初のレスポンスの後も接続を開いたままにします。
 
 ## ソケットパス
 
@@ -675,6 +675,91 @@ Herdr は通知を、呼び出しを行ったエージェントにだけ届け�
 `answer_requests: true` は、`pane.set_remote_answers` と同じように、呼び出しの間ターゲットのリモート回答（remote answers）を有効にします。これにより、ターゲットのインテグレーションフックが報告する権限リクエストと質問は、呼び出し元のエージェントが `agent.answer` で回答するのを待ちます。Claude Code は権限リクエストと質問を、Codex は承認を報告します。ターゲットに保留中のリクエストがあると、`blocked` 通知はその数と、`herdr agent requests` および `herdr agent answer` のコマンドを示します。ターゲットがリクエストを報告せずに blocked になった場合（たとえばフォルダーの信頼確認ダイアログや Codex の質問）、Herdr は 2 秒間リクエストを待ち、その後、人がターゲットのターミナルで回答する必要があるという通知を送ります。`answer_requests` がない場合、呼び出しはリクエストを考慮せず、`blocked` 通知は常に人が回答する必要があると伝えます。呼び出しが終わると、リモート回答は以前の設定に戻ります。呼び出しがリモート回答を無効にするのは自分で有効にした場合だけで、そのときターゲットの保留中のリクエストは `closed` で終わります。呼び出しの開始時にすでに有効だった場合（たとえばチャットブリッジのため）は有効なままで、呼び出しの間にクライアントが `pane.set_remote_answers` で設定した場合も、呼び出しはその設定を変えません。変更のたびに `pane.updated` が発行されます。
 
 呼び出しとキューにある通知はサーバーのメモリにあります。ライブハンドオフはそれらを次のサーバーへ引き継ぎ、次のサーバーが続きを処理します。ハンドオフ後に残らなかったペインの呼び出しと通知は破棄され、キューにある通知は Herdr が呼び出し元のエージェントを再検出するまで待ちます。返信はハンドオフをまたがないため、次のサーバーは引き継いだ呼び出しの返信を自分の返信カウンターで数え、すでにターンが終わっていた呼び出しは再び 10 秒間返信を待ちます。そのため、ハンドオフ前にキューに入った `finished` 通知は、もう保持されていない返信を指すことがあります。その場合は `agent.read` でターゲットを読み取ってください。サーバーのコールドリスタートでは、すべての呼び出しと通知が失われます。
+
+## 他のマシンのエージェント
+
+各マシンはそれぞれ自分の Herdr サーバーを動かします。サーバーはリレーを通じて他のマシンのエージェントに届きます。リレーは JSON API でサーバーに登録し、異なるマシンのサーバーの間でリクエストを運ぶ別のプロセスです。Herdr 自身が外へ接続することはなく、リレーのほうから接続してきます。Bridge のクライアントはリレーの一つで、[リレープロトコル](#リレープロトコル)を実装したプロセスならどれでもリレーになれます。
+
+### マシン名付きのターゲット
+
+`<target>@<machine>` と書いたターゲットは、`<machine>` という名前のマシン上のエージェントを指します。`<target>` はそのマシンのメソッドが受け付ける書き方、つまりエージェント名かペイン ID です。エージェント名とペイン ID には `@` が含まれないので、最後の `@` でマシン名を区切ります。このターゲットを受け付けるメソッドは次のとおりです:
+
+| メソッド | フィールド |
+| --- | --- |
+| `agent.get`、`agent.read`、`agent.replies`、`agent.requests`、`agent.answer`、`agent.prompt`、`agent.call` | `target` |
+| `agent.start_in_new_workspace` | `name` |
+| `pane.close` | `pane_id`。他のマシンで起動したエージェントのペインを閉じるときに使います |
+
+サーバーはリクエストの行き先を次のように決めます:
+
+- `@<machine>` のないターゲットは、これまでとまったく同じようにこのサーバーが処理します。
+- マシン名がこのサーバーのマシン（リレーが登録した名前）であるターゲットは、接尾辞がないものとしてこのサーバーが処理します。
+- それ以外のマシンのターゲットは、接尾辞を外してリレーに渡します。レスポンスはそのマシンのサーバーが返したもので、`id` はこのリクエストのものになります。リレーはレスポンスを書き換えません。
+
+ターゲットが他のマシンにある `agent.call` は、まずローカルの呼び出しと同じように、`caller_pane_id` がこのサーバーのペインで、認識済みのエージェントが動いていることを確認します（`pane_not_found`、`caller_not_agent`）。ターゲットのサーバーに届く呼び出しは、呼び出し元のサーバーでしか意味を持たない `caller_pane_id` の代わりに、`remote_caller` で呼び出し元エージェントを示します:
+
+```json
+{"id":"cli:agent:call","method":"agent.call","params":{"target":"reviewer","text":"Review the current diff","remote_caller":{"machine":"cpu2","pane_id":"w1:p1","agent":"claude"}}}
+```
+
+`machine` は呼び出し元のマシン、`pane_id` はそこでのペイン、`agent` はエージェントの kind です。このバージョンのサーバーは、呼び出し元が他のマシンにある呼び出しを登録しません。ターゲットのサーバーはそのような呼び出しを `invalid_request` として拒否します。
+
+他のマシンに届かないリクエストは、次のいずれかのエラーですぐに失敗します:
+
+| コード | 意味 |
+| --- | --- |
+| `relay_not_registered` | このサーバーにリレーが登録されていないため、他のマシンには届きません。リレーがないとサーバーは自分のマシン名も知らないので、`@<machine>` の付いたターゲットはすべてこのエラーになります。 |
+| `machine_unknown` | リレーがその名前のマシンを知りません。 |
+| `machine_offline` | そのマシン、またはリレーから他のマシンへの経路が、いま接続されていません。リクエストが後で送られるように溜められることはありません。 |
+| `relay_disconnected` | マシンが答える前にリレーの接続が閉じました。 |
+| `relay_invalid_answer` | リレーの返信が JSON API のレスポンスではありません。 |
+
+エラーメッセージにはマシン名が入り、リレーが拒否と一緒に送った `message` が後ろに付きます。
+
+### 新しいワークスペースでエージェントを起動する
+
+`agent.start_in_new_workspace` は、あるディレクトリで新しいワークスペースを開き、そのシェルでエージェントを起動します。ターゲットのマシンに分割できるペインを持たない、他のマシンの呼び出し元のためのメソッドですが、どのサーバーでも使えます:
+
+```json
+{"id":"req_start","method":"agent.start_in_new_workspace","params":{"name":"helper","kind":"codex","cwd":"/home/me/project","args":["-m","gpt-5.4"],"timeout_ms":30000}}
+```
+
+`name`、`kind`、`args`、`timeout_ms` の意味は `agent.start` と同じで、`name` はワークスペースのラベルにもなります。`cwd` はサーバーのマシン上にある既存のディレクトリの絶対パスでなければなりません。ワークスペースはフォーカスを取らずに開きます。続いてサーバーは、新しいシェルの起動中の再試行も含めて `herdr agent start` と同じ方法でエージェントを起動し、エージェントがプロンプトを受け付けられるようになってから応答します。結果は `agent.start` と同じ `agent_started` で、その `agent` には新しい `workspace_id` と `pane_id` が入ります。
+
+ワークスペースを必要としない確認が先に行われ、失敗しても何も残りません: `unsupported_agent_kind`、`invalid_agent_name`、`cwd` が絶対パスでないかディレクトリでないときの `agent_cwd_not_found`、`agent_name_taken` です。`agent.start` が起動を拒否した場合（たとえば `invalid_agent_timeout` や `agent_pane_busy`）、ワークスペースは再び閉じられ、そのエラーが返ります。エージェントは起動したものの準備ができなかった場合（たとえば信頼ダイアログで止まったときの `agent_not_ready`、`agent_kind_mismatch`、`agent_start_failed`、`timeout`）、そこでエージェントに対処できるようにワークスペースは開いたまま残ります。エラーにはその `workspace_id` と `pane_id` が入り、メッセージにも書かれます。
+
+### すべてのマシンのエージェントを一覧する
+
+`agent.list_network` は、リレーが届くすべてのマシン（このサーバーのマシンを含みます）のエージェントの一覧をリレーに求めます。パラメータは空で、リレーが必要です（ない場合は `relay_not_registered`）。レスポンスはリレーが組み立てた `agent_list` で、`agent.list` と同じ形ですが、各エージェントに `machine` フィールドが付きます。`agent.list` 自体はこれまでどおりこのサーバーのエージェントだけを返します。
+
+### リレープロトコル
+
+リレーは自分のマシンのサーバーに JSON API 接続を開き、マシン名を書いたリクエストを 1 つ送ります:
+
+```json
+{"id":"relay","method":"server.relay.register","params":{"machine":"cpu2"}}
+```
+
+サーバーは `{"id":"relay","result":{"type":"ok"}}` と答え、接続を開いたままにします。登録は接続が閉じるまで続き、そのときリレーを待っているリクエストは `relay_disconnected` で失敗します。サーバーが受け付けるリレーは同時に 1 つだけで、最初の接続が閉じるまで 2 つ目の登録は `relay_already_registered` で失敗します。`machine` は 1 から 64 文字の ASCII 英字、数字、`-`、`_`、`.` でなければならず（そうでなければ `invalid_machine_name`）、マシンの宛先になるので、リレーが届くマシンの間で一意でなければなりません。
+
+レスポンスの後は、双方が 1 行に 1 つの JSON オブジェクトを書きます。生成されたスキーマはこれらを `to_relay` と `from_relay` として記述します。サーバーが書くメッセージは 2 種類で、どちらにも再利用されない数値の `id` が付きます:
+
+```json
+{"type":"forward","id":7,"machine":"cpu1","request":{"id":"cli:agent:read","method":"agent.read","params":{"target":"reviewer","source":"recent","format":"text","strip_ansi":true}}}
+{"type":"list_agents","id":8}
+```
+
+`forward` は、`request`（ターゲットからマシン名を外した JSON API リクエスト）を `machine` のサーバーに渡すようリレーに求めます。そのマシンのリレーは、通常の JSON API 接続で `request` を 1 つのリクエストとして自分のサーバーに送り、読み返した 1 行のレスポンスを返します。`list_agents` は、すべてのマシンのエージェントをそれぞれの `machine` 付きで含む `agent_list` レスポンスを求めます。
+
+リレーはすべてのメッセージに、同じ `id` で、ちょうど 1 回返信しなければなりません。順序は問いません:
+
+```json
+{"type":"answer","id":7,"response":{"id":"cli:agent:read","result":{"type":"pane_read","read":{"pane_id":"w2:p1","text":"...","...":"..."}}}}
+{"type":"answer","id":8,"response":{"result":{"type":"agent_list","agents":[{"machine":"cpu1","name":"reviewer","agent":"codex","agent_status":"idle","pane_id":"w2:p1","...":"..."}]}}}
+{"type":"refused","id":7,"reason":"offline","message":"cpu1 has been disconnected since 10:42"}
+```
+
+`answer` はレスポンス（成功またはエラー）を運び、サーバーはそれをクライアントの `id` に付け替えてクライアントに返します。`response` が `result` か `error` を持つオブジェクトでなければ `relay_invalid_answer` になります。`refused` はメッセージを届けられなかったことを示します。`reason` は `unknown_machine` か `offline` で、それぞれ `machine_unknown` と `machine_offline` になり、任意の `message` はエラーメッセージに加えられます。サーバーが `id` は読めても形を読めない返信も、そのリクエストを `relay_invalid_answer` で終わらせます。サーバーは、リクエストしたクライアントが接続を開いている限り返信を待ち続けるので、あるマシンをあきらめるリレーは `refused` でそう伝えなければなりません。クライアントがすでに去ったリクエストへの返信は捨てられます。リレーが書く 1 行は最大 16 MiB です。
 
 ## イベント購読
 

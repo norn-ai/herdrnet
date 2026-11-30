@@ -93,7 +93,7 @@ herdr pane read w1:p2 --source recent --lines 50
 
 | 领域 | 方法 |
 | --- | --- |
-| 服务器 | `ping`、`server.stop`、`server.reload_config`、`server.agent_manifests`、`server.reload_agent_manifests` |
+| 服务器 | `ping`、`server.stop`、`server.reload_config`、`server.agent_manifests`、`server.reload_agent_manifests`、`server.relay.register` |
 | 通知 | `notification.show`, `notification.show_targeted` |
 | 客户端 | `client.window_title.set`、`client.window_title.clear` |
 | 会话 | `session.snapshot` |
@@ -103,7 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | 窗格 | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_agent_reply`、`pane.report_agent_tool_call`、`pane.report_agent_request`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.set_remote_answers`、`pane.close`、`pane.wait_for_output` |
 | 弹窗 | `popup.close` |
 | 布局 | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| 智能体 | `agent.list`、`agent.get`、`agent.replies`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start` |
+| 智能体 | `agent.list`、`agent.list_network`、`agent.get`、`agent.replies`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.start_in_new_workspace` |
 | 事件 | `events.subscribe`、`events.wait` |
 | 集成 | `integration.install`、`integration.uninstall` |
 | 插件 | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -502,7 +502,7 @@ Herdr 在本地 socket 上使用换行分隔的 JSON。在 Unix 上,那个 socke
 {"id":"req_1","result":{"type":"pong"}}
 ```
 
-事件订阅在初始响应之后保持连接打开。
+事件订阅和中继注册在初始响应之后保持连接打开。
 
 ## Socket 路径
 
@@ -671,6 +671,91 @@ Herdr 只把通知投递给发起调用的智能体，并在其窗格移动时�
 `answer_requests: true` 会在调用期间为目标打开远程应答（remote answers），效果与 `pane.set_remote_answers` 相同，这样目标的集成钩子上报的权限请求和提问会等待调用方智能体用 `agent.answer` 回答。Claude Code 上报权限请求和提问，Codex 上报审批。目标有待处理请求时，`blocked` 通知会写明数量，并给出 `herdr agent requests` 和 `herdr agent answer` 命令。目标在没有上报请求的情况下进入 blocked 时，例如停在信任文件夹对话框或 Codex 的提问上，Herdr 会等待 2 秒看是否有请求上报，然后发送需要有人在目标终端中回答的通知。不带 `answer_requests` 时，调用不关注请求，`blocked` 通知总是说明需要有人回答。调用结束时，远程应答恢复为之前的设置。只有当调用自己打开了远程应答时，它才会关闭远程应答，此时目标的待处理请求以 `closed` 结束。如果调用开始时远程应答已经打开（例如为聊天桥接打开），它们会保持打开；如果有客户端在调用期间用 `pane.set_remote_answers` 设置过它们，调用也不会改动该设置。每次变化都会发出 `pane.updated`。
 
 调用和排队中的通知保存在服务器内存中。实时交接会把它们带到下一个服务器，由它继续处理；所在窗格未能在交接后保留的调用和通知会被丢弃，排队中的通知会等到 Herdr 重新检测到调用方智能体。回复不会跨越交接，因此下一个服务器用自己的回复计数器计算被带过来的调用的回复，已经结束轮次的调用会重新等待完整的 10 秒。因此，交接前排队的 `finished` 通知可能指向一条已不再保留的回复；这时请用 `agent.read` 读取目标。服务器冷重启会丢弃所有调用和通知。
+
+## 其他机器上的智能体
+
+每台机器运行自己的 Herdr 服务器。服务器可以通过中继（relay）访问其他机器上的智能体：中继是一个独立进程，它通过 JSON API 向服务器注册，在不同机器的服务器之间传递请求。Herdr 自己从不向外建立连接，而是由中继连接进来。Bridge 的客户端是一种中继；任何实现了[中继协议](#中继协议)的进程都可以充当中继。
+
+### 带机器名的目标
+
+写作 `<target>@<machine>` 的目标表示名为 `<machine>` 的机器上的智能体，其中 `<target>` 是该机器上的方法所接受的写法：智能体名称或窗格 ID。智能体名称和窗格 ID 从不包含 `@`，因此由最后一个 `@` 分隔出机器名。下列方法接受这种目标：
+
+| 方法 | 字段 |
+| --- | --- |
+| `agent.get`、`agent.read`、`agent.replies`、`agent.requests`、`agent.answer`、`agent.prompt`、`agent.call` | `target` |
+| `agent.start_in_new_workspace` | `name` |
+| `pane.close` | `pane_id`，用于关闭在另一台机器上启动的智能体的窗格 |
+
+服务器这样决定请求的去向：
+
+- 不带 `@<machine>` 的目标由本服务器处理，行为与以前完全相同。
+- 机器名是本服务器所在机器（即其中继注册时给出的名称）的目标，由本服务器处理，如同没有这个后缀。
+- 其他机器上的目标会去掉后缀后交给中继，响应就是那台机器的服务器给出的回答，`id` 换成本请求的 `id`。中继不会改动响应。
+
+目标在另一台机器上的 `agent.call` 会先像本地调用一样检查 `caller_pane_id` 是本服务器上运行着已识别智能体的窗格（`pane_not_found`、`caller_not_agent`）。到达目标服务器的调用用 `remote_caller` 标明调用方智能体，而不是 `caller_pane_id`，因为后者只在调用方的服务器上有意义：
+
+```json
+{"id":"cli:agent:call","method":"agent.call","params":{"target":"reviewer","text":"Review the current diff","remote_caller":{"machine":"cpu2","pane_id":"w1:p1","agent":"claude"}}}
+```
+
+`machine` 是调用方所在的机器，`pane_id` 是它在那里的窗格，`agent` 是它的智能体 kind。本版本的服务器不会登记调用方在另一台机器上的调用：目标服务器会以 `invalid_request` 拒绝这样的调用。
+
+无法到达另一台机器的请求会立即失败，返回下列错误之一：
+
+| 代码 | 含义 |
+| --- | --- |
+| `relay_not_registered` | 本服务器没有注册中继，因此无法到达任何其他机器。没有中继时，服务器也不知道自己的机器名，所以任何带 `@<machine>` 的目标都会得到这个错误。 |
+| `machine_unknown` | 中继不认识这个名称的机器。 |
+| `machine_offline` | 该机器，或中继通往其他机器的连接，当前未连接。请求不会排队等待稍后发送。 |
+| `relay_disconnected` | 机器回答之前，中继连接已关闭。 |
+| `relay_invalid_answer` | 中继的回复不是 JSON API 响应。 |
+
+错误消息会写明机器名；中继随拒绝一起发送的 `message` 会附加在后面。
+
+### 在新工作区中启动智能体
+
+`agent.start_in_new_workspace` 在某个目录中打开一个新工作区，并在其 shell 中启动智能体。它是为另一台机器上的调用方准备的，因为它们在目标机器上没有可以拆分的窗格，但在任何服务器上都可以使用：
+
+```json
+{"id":"req_start","method":"agent.start_in_new_workspace","params":{"name":"helper","kind":"codex","cwd":"/home/me/project","args":["-m","gpt-5.4"],"timeout_ms":30000}}
+```
+
+`name`、`kind`、`args` 和 `timeout_ms` 的含义与 `agent.start` 相同；`name` 同时成为工作区的标签。`cwd` 必须是服务器所在机器上一个已存在目录的绝对路径。工作区打开时不获取焦点。随后服务器按 `herdr agent start` 的方式启动智能体，包括新 shell 启动期间的重试，并在智能体可以接受提示后响应，结果与 `agent.start` 相同，为 `agent_started`，其中 `agent` 带有新的 `workspace_id` 和 `pane_id`。
+
+不需要工作区的检查最先进行，失败时不会留下任何东西：`unsupported_agent_kind`、`invalid_agent_name`、`cwd` 不是绝对路径或不是目录时的 `agent_cwd_not_found`，以及 `agent_name_taken`。如果 `agent.start` 拒绝启动，例如返回 `invalid_agent_timeout` 或 `agent_pane_busy`，工作区会再次关闭并返回该错误。如果智能体已经启动但没有就绪，例如停在信任对话框时的 `agent_not_ready`、`agent_kind_mismatch`、`agent_start_failed` 或 `timeout`，工作区保持打开，以便有人在那里处理该智能体；错误中带有它的 `workspace_id` 和 `pane_id`，错误消息也会写明它们。
+
+### 列出所有机器的智能体
+
+`agent.list_network` 请中继列出它能到达的每台机器上的智能体，包括本服务器所在的机器。它的参数为空，并且需要中继（否则返回 `relay_not_registered`）。响应是由中继构造的 `agent_list`，与 `agent.list` 相同，但其中每个智能体还带有 `machine` 字段。`agent.list` 本身仍只列出本服务器的智能体。
+
+### 中继协议
+
+中继打开到所在机器服务器的 JSON API 连接，发送一个写明机器名的请求：
+
+```json
+{"id":"relay","method":"server.relay.register","params":{"machine":"cpu2"}}
+```
+
+服务器回答 `{"id":"relay","result":{"type":"ok"}}` 并保持连接打开。注册持续到连接关闭为止；届时仍在等待中继的请求会以 `relay_disconnected` 失败。服务器同一时间只接受一个中继：在第一个连接关闭之前，第二次注册会以 `relay_already_registered` 失败。`machine` 必须由 1 到 64 个 ASCII 字母、数字、`-`、`_` 或 `.` 组成（否则返回 `invalid_machine_name`），而且在中继能到达的机器之间必须唯一，因为它用于寻址。
+
+响应之后，双方每行写一个 JSON 对象。生成的 schema 把它们描述为 `to_relay` 和 `from_relay`。服务器写两种消息，每种都带一个不会重复使用的数字 `id`：
+
+```json
+{"type":"forward","id":7,"machine":"cpu1","request":{"id":"cli:agent:read","method":"agent.read","params":{"target":"reviewer","source":"recent","format":"text","strip_ansi":true}}}
+{"type":"list_agents","id":8}
+```
+
+`forward` 请中继把 `request`（目标已不再带机器名的 JSON API 请求）交给 `machine` 的服务器。那台机器上的中继在一条普通的 JSON API 连接上把 `request` 作为一个请求发给自己的服务器，并返回读回的那一行响应。`list_agents` 请求一个 `agent_list` 响应，其中包含每台机器的智能体，每个都带有它的 `machine`。
+
+中继必须对每条消息恰好回复一次，使用相同的 `id`，顺序不限：
+
+```json
+{"type":"answer","id":7,"response":{"id":"cli:agent:read","result":{"type":"pane_read","read":{"pane_id":"w2:p1","text":"...","...":"..."}}}}
+{"type":"answer","id":8,"response":{"result":{"type":"agent_list","agents":[{"machine":"cpu1","name":"reviewer","agent":"codex","agent_status":"idle","pane_id":"w2:p1","...":"..."}]}}}
+{"type":"refused","id":7,"reason":"offline","message":"cpu1 has been disconnected since 10:42"}
+```
+
+`answer` 携带响应（成功或错误），服务器把它换上客户端的 `id` 后返回给客户端；如果 `response` 不是带 `result` 或 `error` 的对象，则变为 `relay_invalid_answer`。`refused` 表示消息无法送达：`reason` 为 `unknown_machine` 或 `offline`，分别变为 `machine_unknown` 和 `machine_offline`，可选的 `message` 会附加到错误消息中。服务器能读出 `id` 但无法识别其格式的回复，也会以 `relay_invalid_answer` 结束对应的请求。只要发起请求的客户端保持连接，服务器就一直等待回复，因此放弃某台机器的中继必须用 `refused` 说明。客户端已经离开的请求，其回复会被丢弃。中继写出的一行最长可达 16 MiB。
 
 ## 事件订阅
 

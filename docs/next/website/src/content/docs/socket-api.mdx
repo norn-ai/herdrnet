@@ -97,7 +97,7 @@ Raw socket method names use dot notation:
 
 | Area | Methods |
 | --- | --- |
-| Server | `ping`, `server.stop`, `server.reload_config`, `server.agent_manifests`, `server.reload_agent_manifests` |
+| Server | `ping`, `server.stop`, `server.reload_config`, `server.agent_manifests`, `server.reload_agent_manifests`, `server.relay.register` |
 | Notification | `notification.show`, `notification.show_targeted` |
 | Client | `client.window_title.set`, `client.window_title.clear` |
 | Session | `session.snapshot` |
@@ -107,7 +107,7 @@ Raw socket method names use dot notation:
 | Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.graphics.info`, `pane.graphics.set`, `pane.graphics.clear`, `pane.graphics.stream`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_agent_reply`, `pane.report_agent_tool_call`, `pane.report_agent_request`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.set_remote_answers`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
-| Agent | `agent.list`, `agent.get`, `agent.replies`, `agent.tool_calls`, `agent.requests`, `agent.answer`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.call`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
+| Agent | `agent.list`, `agent.list_network`, `agent.get`, `agent.replies`, `agent.tool_calls`, `agent.requests`, `agent.answer`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.call`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.start_in_new_workspace`, `agent.view.set`, `agent.view.clear` |
 | Events | `events.subscribe`, `events.wait` |
 | Integrations | `integration.install`, `integration.uninstall` |
 | Plugins | `plugin.link`, `plugin.list`, `plugin.unlink`, `plugin.enable`, `plugin.disable`, `plugin.action.list`, `plugin.action.invoke`, `plugin.log.list`, `plugin.pane.open`, `plugin.pane.focus`, `plugin.pane.close` |
@@ -683,7 +683,7 @@ For request lines that reach JSON decoding, error responses also echo the reques
 or has no unambiguous top-level string `id`, the error response uses an empty `id`.
 Transport errors, such as invalid UTF-8, can close the connection without a response.
 
-Event subscriptions keep the connection open after the initial response.
+Event subscriptions and a relay registration keep the connection open after the initial response.
 
 ## Socket paths
 
@@ -1019,6 +1019,91 @@ Herdr delivers notices only to the calling agent that made the call and follows 
 `answer_requests: true` turns remote answers on for the target for the duration of the call, as `pane.set_remote_answers` does, so the permission requests and questions that the target's integration hooks report wait for the calling agent to answer them with `agent.answer`. Claude Code reports permission requests and questions, and Codex reports approvals. When the target has pending requests, the `blocked` notice states how many and gives the `herdr agent requests` and `herdr agent answer` commands. When the target blocks without reporting a request, for example at a trust-folder dialog or a Codex question, Herdr waits 2 seconds for one and then sends the notice that a person has to answer in the target's terminal. Without `answer_requests`, the call ignores requests, and a `blocked` notice always says that a person has to answer. When the call ends, remote answers return to their previous setting. The call turns them off only if it turned them on, which also ends the target's pending requests as `closed`. They stay on if they were already on when the call started, for example for a chat bridge, and the call leaves them alone if a client set them with `pane.set_remote_answers` during the call. Each change emits `pane.updated`.
 
 Calls and queued notices live in server memory. A live handoff carries them to the next server, which continues them; calls and notices whose panes did not survive the handoff are dropped, and queued notices wait until Herdr detects the calling agent again. Replies do not cross a handoff, so the next server counts a carried call's reply from its own reply counter, and a call whose turn had already ended waits the full 10 seconds for its reply again. A `finished` notice queued before the handoff can therefore point at a reply that is no longer retained; read the target with `agent.read` in that case. A cold server restart drops all calls and notices.
+
+## Agents on other machines
+
+Each machine runs its own Herdr server. A server can reach the agents of other machines through a relay: a separate process that registers with the server over the JSON API and carries requests between the servers of different machines. Herdr never connects out to anything itself; the relay connects in. Bridge's client is one relay, and any process that implements the protocol under [Relay protocol](#relay-protocol) can be one.
+
+### Machine-qualified targets
+
+A target written `<target>@<machine>` names an agent on the machine called `<machine>`, where `<target>` is what the method takes on that machine: an agent name or a pane ID. Agent names and pane IDs never contain `@`, so the last `@` separates the machine. These methods accept such a target:
+
+| Method | Field |
+| --- | --- |
+| `agent.get`, `agent.read`, `agent.replies`, `agent.requests`, `agent.answer`, `agent.prompt`, `agent.call` | `target` |
+| `agent.start_in_new_workspace` | `name` |
+| `pane.close` | `pane_id`, for closing the pane of an agent that was started on another machine |
+
+The server decides where such a request goes:
+
+- A target without `@<machine>` is handled by this server exactly as before.
+- A target whose machine is this server's machine, the name its relay registered, is handled by this server as if the suffix were absent.
+- A target on any other machine is handed to the relay without the suffix, and the response is whatever that machine's server answered, with this request's `id`. The relay itself never changes a response.
+
+`agent.call` with a target on another machine first checks that `caller_pane_id` is a pane of this server that runs a recognized agent, as a local call does (`pane_not_found`, `caller_not_agent`). The call that reaches the target's server names the calling agent in `remote_caller` instead of `caller_pane_id`, which only means something on the caller's server:
+
+```json
+{"id":"cli:agent:call","method":"agent.call","params":{"target":"reviewer","text":"Review the current diff","remote_caller":{"machine":"cpu2","pane_id":"w1:p1","agent":"claude"}}}
+```
+
+`machine` is the caller's machine, `pane_id` its pane there, and `agent` its agent kind. A server of this version does not register calls whose caller is on another machine: the target's server refuses such a call as an `invalid_request`.
+
+A request that cannot reach the other machine fails at once with one of these errors:
+
+| Code | Meaning |
+| --- | --- |
+| `relay_not_registered` | No relay is registered with this server, so no other machine can be reached. Without a relay, a server does not know its own machine name either, so any target with `@<machine>` gets this error. |
+| `machine_unknown` | The relay knows no machine of that name. |
+| `machine_offline` | The machine, or the relay's way to the other machines, is not connected now. Requests are not queued for later. |
+| `relay_disconnected` | The relay connection closed before the machine answered. |
+| `relay_invalid_answer` | The relay's reply is not a JSON API response. |
+
+The error message names the machine, and a `message` that the relay sent with its refusal is appended to it.
+
+### Starting an agent in a new workspace
+
+`agent.start_in_new_workspace` opens a new workspace in a directory and starts an agent in its shell. It exists for callers on other machines, which have no pane on the target machine to split, but works on any server:
+
+```json
+{"id":"req_start","method":"agent.start_in_new_workspace","params":{"name":"helper","kind":"codex","cwd":"/home/me/project","args":["-m","gpt-5.4"],"timeout_ms":30000}}
+```
+
+`name`, `kind`, `args`, and `timeout_ms` mean what they mean for `agent.start`; `name` also becomes the workspace's label. `cwd` must be the absolute path of an existing directory on the server's machine. The workspace opens without taking focus. The server then starts the agent the way `herdr agent start` does, including the retries while the new shell starts up, and responds once the agent is ready for prompts, with the same `agent_started` result as `agent.start`, whose `agent` carries the new `workspace_id` and `pane_id`.
+
+Checks that need no workspace come first and leave nothing behind: `unsupported_agent_kind`, `invalid_agent_name`, `agent_cwd_not_found` when `cwd` is not absolute or not a directory, and `agent_name_taken`. If `agent.start` refuses the start, for example with `invalid_agent_timeout` or `agent_pane_busy`, the workspace is closed again and its error is returned. If the agent was launched but does not become ready, for example `agent_not_ready` when it is blocked at a trust dialog, `agent_kind_mismatch`, `agent_start_failed`, or `timeout`, the workspace stays open so that a person can deal with the agent there, and the error carries its `workspace_id` and `pane_id`, which its message also names.
+
+### Listing the agents of every machine
+
+`agent.list_network` asks the relay for the agents of every machine it reaches, this server's machine included. Its params are empty, and it needs a relay (`relay_not_registered` otherwise). The response is an `agent_list` like that of `agent.list`, built by the relay, in which every agent also has a `machine` field. `agent.list` itself stays limited to this server's agents.
+
+### Relay protocol
+
+A relay opens a JSON API connection to its machine's server and sends one request that names the machine:
+
+```json
+{"id":"relay","method":"server.relay.register","params":{"machine":"cpu2"}}
+```
+
+The server answers `{"id":"relay","result":{"type":"ok"}}` and keeps the connection open. The registration lasts until the connection closes; requests still waiting for the relay then fail with `relay_disconnected`. A server takes one relay at a time: a second registration fails with `relay_already_registered` until the first connection closes. `machine` must be 1 to 64 ASCII letters, digits, `-`, `_`, or `.` (`invalid_machine_name` otherwise), and names must be unique among the machines the relay reaches, because they address them.
+
+After the response, both sides write one JSON object per line. The generated schema describes them as `to_relay` and `from_relay`. The server writes two kinds of message, each with a numeric `id` that is not reused:
+
+```json
+{"type":"forward","id":7,"machine":"cpu1","request":{"id":"cli:agent:read","method":"agent.read","params":{"target":"reviewer","source":"recent","format":"text","strip_ansi":true}}}
+{"type":"list_agents","id":8}
+```
+
+`forward` asks the relay to hand `request`, a JSON API request whose target no longer names the machine, to the server of `machine`. The relay on that machine sends `request` to its own server as one request on an ordinary JSON API connection and returns the single response line it reads back. `list_agents` asks for an `agent_list` response that holds the agents of every machine, each with its `machine`.
+
+The relay must reply to every message exactly once, with the same `id`, in any order:
+
+```json
+{"type":"answer","id":7,"response":{"id":"cli:agent:read","result":{"type":"pane_read","read":{"pane_id":"w2:p1","text":"...","...":"..."}}}}
+{"type":"answer","id":8,"response":{"result":{"type":"agent_list","agents":[{"machine":"cpu1","name":"reviewer","agent":"codex","agent_status":"idle","pane_id":"w2:p1","...":"..."}]}}}
+{"type":"refused","id":7,"reason":"offline","message":"cpu1 has been disconnected since 10:42"}
+```
+
+`answer` carries the response, success or error, which the server returns to its client with the client's `id`; a `response` that is not an object with `result` or `error` becomes `relay_invalid_answer`. `refused` says the message could not be delivered: `reason` is `unknown_machine` or `offline`, which become `machine_unknown` and `machine_offline`, and the optional `message` is added to the error message. A reply whose `id` the server can read but whose shape it cannot also ends that request with `relay_invalid_answer`. The server waits for a reply as long as the client that asked keeps its connection open, so a relay that gives up on a machine must say so with `refused`. Replies to requests whose client has gone are dropped. A line from the relay may be up to 16 MiB.
 
 ## Event subscriptions
 

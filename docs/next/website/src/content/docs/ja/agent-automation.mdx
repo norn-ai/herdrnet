@@ -149,6 +149,30 @@ herdr agent answer reviewer 8 --answers '{"Which database?":["sqlite"]}'
 
 呼び出しとキューにある通知は、`herdr update --handoff` などのライブハンドオフをまたいで保持されます。返信は保持されないため、ハンドオフ前の `finished` 通知が、もう存在しない返信を指すことがあります。その場合は `herdr agent read` でターゲットを読み取ってください。サーバーのコールドリスタートでは、返信と同じく呼び出しと通知も失われます。
 
+## 他のマシンのエージェント
+
+各マシンの Herdr サーバーがリレーでつながっていれば、エージェントは同じコマンドで他のマシンのエージェントに届きます。ターゲットにマシン名を付けて `<target>@<machine>` と書くだけです。マシン名はリレーのものを使います。マシン名がないターゲットや、マシン名がこのサーバー自身のマシンであるターゲットは、このサーバーで処理されます。
+
+```bash
+herdr agent list --network
+herdr agent read reviewer@cpu1
+herdr agent prompt reviewer@cpu1 "Summarize your progress" --wait
+herdr agent call reviewer@cpu1 "Review the current diff and list risky changes"
+```
+
+`agent list --network` は、接続されたすべてのマシンのエージェントをそれぞれの `machine` 付きで一覧します。`agent get`、`agent read`、`agent replies`、`agent requests`、`agent answer`、`agent prompt`、`agent call` はマシン名付きのターゲットを受け付けます。リクエストは他のマシンのサーバーに送られ、コマンドはその答えを表示します。
+
+他のマシンで助手を起動するには、マシン名付きの名前とそのマシン上のディレクトリを渡します:
+
+```bash
+herdr agent call --kind codex --name tester@cpu1 --cwd /home/me/project "Run the integration tests"
+herdr agent start tester@cpu1 --kind codex --cwd /home/me/project
+```
+
+他のマシンには分割できる呼び出し元のペインがないので、そのマシンのサーバーがそのディレクトリで `tester` というラベルの新しいワークスペースを開き、そこでエージェントを起動します。続いて `agent call --kind` がそれを呼び出します。エージェントの起動後に呼び出しが失敗した場合、エラーはそのペインを `PANE@MACHINE` と書きます。作業が終わったら `herdr pane close PANE@cpu1` で閉じてください。
+
+接続されていないマシンへのリクエストはすぐに `machine_offline` で、リレーが知らない名前へのリクエストは `machine_unknown` で失敗します。後で送るために溜められることはありません。リレーがなければ、マシン名付きのターゲットはすべて `relay_not_registered` で失敗します。同じマシンのエージェント同士の呼び出しはリレーを通りません。マシンをまたぐ呼び出しには、ターゲットのサーバーが他のマシンの呼び出し元を受け入れ、通知をリレー経由で返す必要があります。このバージョンのサーバーはそのような呼び出しを拒否します。リレープロトコルと正確なエラーは、ソケット API リファレンスの [他のマシンのエージェント](/ja/docs/socket-api/#他のマシンのエージェント) を参照してください。
+
 ## レシピ
 
 補助エージェントを起動して作業を渡し、その作業が落ち着くまで待ちます:

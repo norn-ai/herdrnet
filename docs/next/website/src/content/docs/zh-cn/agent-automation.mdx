@@ -149,6 +149,30 @@ herdr agent answer reviewer 8 --answers '{"Which database?":["sqlite"]}'
 
 调用及其排队中的通知会在实时交接（例如 `herdr update --handoff`）后保留。回复不会保留，因此交接之后，交接前的 `finished` 通知可能指向一条已经不存在的回复；这时请改用 `herdr agent read` 读取目标。服务器冷重启会丢弃调用和通知，就像它会丢弃回复一样。
 
+## 其他机器上的智能体
+
+各台机器的 Herdr 服务器通过中继连接起来之后，智能体用同样的命令访问其他机器上的智能体，只需在目标后写上机器名：`<target>@<machine>`。机器名由中继决定；不带机器名，或机器名是本服务器所在机器的目标，都留在本服务器上处理。
+
+```bash
+herdr agent list --network
+herdr agent read reviewer@cpu1
+herdr agent prompt reviewer@cpu1 "Summarize your progress" --wait
+herdr agent call reviewer@cpu1 "Review the current diff and list risky changes"
+```
+
+`agent list --network` 列出所有已连接机器上的智能体，每个都带有它的 `machine`。`agent get`、`agent read`、`agent replies`、`agent requests`、`agent answer`、`agent prompt` 和 `agent call` 接受带机器名的目标。请求会发到另一台机器的服务器，命令打印它的回答。
+
+要在另一台机器上启动一个助手，给出带机器名的名称和那台机器上的目录：
+
+```bash
+herdr agent call --kind codex --name tester@cpu1 --cwd /home/me/project "Run the integration tests"
+herdr agent start tester@cpu1 --kind codex --cwd /home/me/project
+```
+
+另一台机器上没有可以拆分的调用方窗格，因此它的服务器在该目录中打开一个标签为 `tester` 的新工作区，并在那里启动智能体。`agent call --kind` 随后调用它。如果智能体启动之后调用失败，错误会把它的窗格写作 `PANE@MACHINE`。工作完成后用 `herdr pane close PANE@cpu1` 关闭它。
+
+发往未连接机器的请求会立即以 `machine_offline` 失败，发往中继不认识的名称的请求以 `machine_unknown` 失败；请求不会排队等待稍后发送。没有中继时，所有带机器名的目标都以 `relay_not_registered` 失败。同一台机器上智能体之间的调用从不经过中继。跨机器的调用需要目标服务器接受另一台机器上的调用方，并把通知经中继送回；本版本的服务器会拒绝这样的调用。中继协议和具体错误见 socket API 参考中的[其他机器上的智能体](/zh-cn/docs/socket-api/#其他机器上的智能体)。
+
 ## 示例
 
 启动辅助智能体,分配工作,并等待该工作结束:

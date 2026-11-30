@@ -1230,6 +1230,81 @@
       "title": "EventEnvelope",
       "type": "object"
     },
+    "from_relay": {
+      "$defs": {
+        "RelayRefusal": {
+          "description": "Why the relay could not deliver a message.",
+          "oneOf": [
+            {
+              "const": "unknown_machine",
+              "description": "The relay knows no machine of that name.",
+              "type": "string"
+            },
+            {
+              "const": "offline",
+              "description": "The machine, or the relay's way to the other machines, is not\nconnected now.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "A message from the relay to the server.",
+      "oneOf": [
+        {
+          "description": "The reply to message `id`: a JSON API response, success or error,\nwhose own `id` the server replaces.",
+          "properties": {
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "response": true,
+            "type": {
+              "const": "answer",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "response"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Message `id` could not be delivered.",
+          "properties": {
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "message": {
+              "description": "Details for people, added to the error message.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reason": {
+              "$ref": "#/schemas/from_relay/$defs/RelayRefusal"
+            },
+            "type": {
+              "const": "refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ],
+      "title": "FromRelay"
+    },
     "request": {
       "$defs": {
         "AgentAnswerParams": {
@@ -4451,6 +4526,19 @@
           },
           "type": "object"
         },
+        "ServerRelayRegisterParams": {
+          "description": "Registers the connection's process as this server's relay, which carries\nrequests for agents on other machines; see `crate::api::schema::relay`.",
+          "properties": {
+            "machine": {
+              "description": "Name of this server's machine among the machines the relay reaches.\nA target written `<target>@<machine>` with this name is this\nserver's. Registration lasts until this API connection closes.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "machine"
+          ],
+          "type": "object"
+        },
         "ServerSshAgentRegisterParams": {
           "properties": {
             "socket_path": {
@@ -5334,6 +5422,22 @@
         {
           "properties": {
             "method": {
+              "const": "server.relay.register",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/ServerRelayRegisterParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "server.agent_manifests",
               "type": "string"
             },
@@ -5831,6 +5935,22 @@
           "properties": {
             "method": {
               "const": "agent.list",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.list_network",
               "type": "string"
             },
             "params": {
@@ -12057,6 +12177,57 @@
       ],
       "title": "SuccessResponse",
       "type": "object"
+    },
+    "to_relay": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "A message from the server to its relay.",
+      "oneOf": [
+        {
+          "description": "Hand `request`, a JSON API request, to the server of `machine` and\nreply with that server's response. The target in `request` no\nlonger names the machine.",
+          "properties": {
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "machine": {
+              "type": "string"
+            },
+            "request": true,
+            "type": {
+              "const": "forward",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "machine",
+            "request"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Reply with an `agent_list` response that holds the agents of every\nmachine the relay reaches, each with a `machine` field.",
+          "properties": {
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "list_agents",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "type": "object"
+        }
+      ],
+      "title": "ToRelay"
     }
   },
   "title": "Herdr API"

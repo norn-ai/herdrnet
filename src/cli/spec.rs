@@ -317,7 +317,11 @@ fn notification_command() -> Command {
 fn agent_command() -> Command {
     Command::new("agent")
         .about("Control and inspect agent panes")
-        .subcommand(Command::new("list").about("List agents"))
+        .subcommand(
+            Command::new("list").about("List agents").arg(flag("network").help(
+                "List the agents of every machine that this server's relay reaches, each with its machine",
+            )),
+        )
         .subcommand(id_command("get", "target", "Show an agent"))
         .subcommand(
             Command::new("replies")
@@ -425,7 +429,7 @@ fn agent_command() -> Command {
                     "herdr agent call <TARGET> <TEXT> [OPTIONS]\n       herdr agent call --kind <KIND> [OPTIONS] <TEXT> [-- [AGENT_ARG]...]",
                 )
                 .arg(Arg::new("target").value_name("TARGET").help(
-                    "Running agent that does the task: a unique name or its pane id; omitted with --kind",
+                    "Running agent that does the task: a unique name or its pane id, with @MACHINE for another machine; omitted with --kind",
                 ))
                 .arg(Arg::new("text").value_name("TEXT").help("The task"))
                 .arg(option("to", "PANE").help(
@@ -442,12 +446,12 @@ fn agent_command() -> Command {
                 .arg(
                     option("name", "NAME")
                         .requires("kind")
-                        .help("Name of the started agent (default: <KIND>-<N>)"),
+                        .help("Name of the started agent (default: <KIND>-<N>); NAME@MACHINE starts it on another machine"),
                 )
                 .arg(
                     path_option("cwd", "PATH")
                         .requires("kind")
-                        .help("Working directory of the started agent (default: the caller's)"),
+                        .help("Working directory of the started agent (default: the caller's; required with NAME@MACHINE)"),
                 )
                 .arg(
                     Arg::new("agent_args")
@@ -458,7 +462,7 @@ fn agent_command() -> Command {
                         .help("Arguments for the agent that --kind starts"),
                 )
                 .after_help(
-                    "The target must be idle or done. The command returns once the task reached the target's terminal and prints the call id. When the target's turn ends, when it waits for input, and when it goes away, Herdr submits a one-line [herdr] notice to the calling agent once that agent is idle; the notice names the command that reads the reply, such as herdr agent replies <TARGET> --after <SEQ>, and never contains the reply. The calling agent is the one in --to PANE, or else in HERDR_PANE_ID.\n\nWith --kind, Herdr splits the calling agent's pane to the right without moving focus, starts the agent there like herdr agent start, and calls it. If that agent does not start or the call fails, the error names the new pane, which stays open. The pane also stays open after the call; close it with herdr pane close <PANE> when done.",
+                    "The target must be idle or done. The command returns once the task reached the target's terminal and prints the call id. When the target's turn ends, when it waits for input, and when it goes away, Herdr submits a one-line [herdr] notice to the calling agent once that agent is idle; the notice names the command that reads the reply, such as herdr agent replies <TARGET> --after <SEQ>, and never contains the reply. The calling agent is the one in --to PANE, or else in HERDR_PANE_ID.\n\nWith --kind, Herdr splits the calling agent's pane to the right without moving focus, starts the agent there like herdr agent start, and calls it. If that agent does not start or the call fails, the error names the new pane, which stays open. The pane also stays open after the call; close it with herdr pane close <PANE> when done.\n\nWith --name NAME@MACHINE, the agent starts on that machine, reached through this server's relay, in a new workspace opened in --cwd there, and the error of a failed call names its pane as PANE@MACHINE. A TARGET@MACHINE target calls an agent on another machine the same way; a machine that is this server's own is handled here.",
                 ),
         )
         .subcommand(

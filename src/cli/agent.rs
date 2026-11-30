@@ -2,6 +2,7 @@ use crate::api::agent_start::{
     agent_kind_label, error_response as cli_agent_error, start_agent_in_pane, AgentStartEnd,
     AgentStartRequest, ApiRequests,
 };
+use crate::api::relay::split_machine;
 use crate::api::schema::{
     AgentAnswerParams, AgentCallParams, AgentPromptParams, AgentPromptWaitOptions, AgentReadParams,
     AgentRenameParams, AgentRepliesParams, AgentRequestAnswer, AgentRequestDecision,
@@ -440,14 +441,18 @@ fn parse_agent_start_args(args: &[String]) -> Result<AgentStartArgs, i32> {
 }
 
 fn agent_list(args: &[String]) -> std::io::Result<i32> {
-    if !args.is_empty() {
-        eprintln!("usage: herdr agent list");
-        return Ok(2);
-    }
+    let method = match args {
+        [] => Method::AgentList(EmptyParams::default()),
+        [flag] if flag == "--network" => Method::AgentListNetwork(EmptyParams::default()),
+        _ => {
+            eprintln!("usage: herdr agent list [--network]");
+            return Ok(2);
+        }
+    };
 
     super::print_response(&super::send_request(&Request {
         id: "cli:agent:list".into(),
-        method: Method::AgentList(EmptyParams::default()),
+        method,
     })?)
 }
 
@@ -916,7 +921,12 @@ fn agent_call(args: &[String]) -> std::io::Result<i32> {
         CalleeArgs::Existing(target) => {
             super::print_response(&super::send_request(&agent_call_request(&call, target))?)
         }
-        CalleeArgs::New(new) => call_new_agent(&call, new),
+        CalleeArgs::New(new) => match new.name.as_deref() {
+            Some(name) if split_machine(name).is_some() => {
+                call_new_agent_elsewhere(&call, new, name)
+            }
+            _ => call_new_agent(&call, new),
+        },
     }
 }
 
@@ -970,11 +980,21 @@ fn parse_agent_call_args(
             let [text] =
                 <[String; 1]>::try_from(positionals).map_err(|_| AGENT_CALL_USAGE.to_string())?;
             let kind = agent_kind_label(&kind)?;
-            if name
-                .as_deref()
-                .is_some_and(|name| !crate::app::valid_agent_name(name))
-            {
-                return Err(crate::app::INVALID_AGENT_NAME_MESSAGE.to_string());
+            if let Some(name) = name.as_deref() {
+                // NAME@MACHINE starts the agent on that machine.
+                let (agent_name, machine) = match split_machine(name) {
+                    Some((agent_name, machine)) => (agent_name, Some(machine)),
+                    None => (name, None),
+                };
+                if !crate::app::valid_agent_name(agent_name) {
+                    return Err(crate::app::INVALID_AGENT_NAME_MESSAGE.to_string());
+                }
+                if machine.is_some() && cwd.is_none() {
+                    return Err(
+                        "--name NAME@MACHINE starts the agent on another machine and needs --cwd PATH there"
+                            .into(),
+                    );
+                }
             }
             let new = NewCalleeArgs {
                 kind,
@@ -1032,23 +1052,11 @@ fn agent_call_request(call: &AgentCallArgs, target: &str) -> Request {
 /// fails next, and the error names it, so that a person can deal with the
 /// agent there and the caller can retry with it or close the pane.
 fn call_new_agent(call: &AgentCallArgs, new: &NewCalleeArgs) -> std::io::Result<i32> {
-    let caller = super::send_request(&Request {
-        id: "cli:agent:call:caller".into(),
-        method: Method::PaneGet(PaneTarget {
-            pane_id: call.caller_pane_id.clone(),
-        }),
-    })?;
-    if caller.get("error").is_some() {
-        return super::print_response(&caller);
-    }
+    let caller = match calling_agent_pane(call)? {
+        Ok(caller) => caller,
+        Err(refusal) => return super::print_response(&refusal),
+    };
     let caller = &caller["result"]["pane"];
-    if !pane_runs_known_agent(caller) {
-        return super::print_response(&cli_agent_error(
-            "cli:agent:call",
-            "caller_not_agent",
-            format!("caller pane {} does not run an agent", call.caller_pane_id),
-        ));
-    }
     let agents = super::send_request(&Request {
         id: "cli:agent:call:agents".into(),
         method: Method::AgentList(EmptyParams::default()),
@@ -1143,6 +1151,96 @@ fn call_new_agent(call: &AgentCallArgs, new: &NewCalleeArgs) -> std::io::Result<
             "agent_call_transport_failed",
             &pane_id,
             &name,
+        ),
+    }
+}
+
+/// The `pane get` response for the calling agent's pane, or the error to
+/// print when that pane does not run an agent that can call.
+fn calling_agent_pane(
+    call: &AgentCallArgs,
+) -> std::io::Result<Result<serde_json::Value, serde_json::Value>> {
+    let caller = super::send_request(&Request {
+        id: "cli:agent:call:caller".into(),
+        method: Method::PaneGet(PaneTarget {
+            pane_id: call.caller_pane_id.clone(),
+        }),
+    })?;
+    if caller.get("error").is_some() {
+        return Ok(Err(caller));
+    }
+    if !pane_runs_known_agent(&caller["result"]["pane"]) {
+        return Ok(Err(cli_agent_error(
+            "cli:agent:call",
+            "caller_not_agent",
+            format!("caller pane {} does not run an agent", call.caller_pane_id),
+        )));
+    }
+    Ok(Ok(caller))
+}
+
+/// Starts a new agent named `name`, written `NAME@MACHINE`, on that machine
+/// and calls it.
+///
+/// That machine has no pane of the caller to split, so its server opens a
+/// workspace in `--cwd` for the agent (`agent.start_in_new_workspace`). The
+/// caller is checked first, so a refused call starts nothing. Once the agent
+/// runs it stays whatever fails next, and the error names its pane with the
+/// machine, so that the caller can retry or close it with
+/// `herdr pane close PANE@MACHINE`.
+fn call_new_agent_elsewhere(
+    call: &AgentCallArgs,
+    new: &NewCalleeArgs,
+    name: &str,
+) -> std::io::Result<i32> {
+    if let Err(refusal) = calling_agent_pane(call)? {
+        return super::print_response(&refusal);
+    }
+    let Some(cwd) = new.cwd.clone() else {
+        return super::print_response(&cli_agent_error(
+            "cli:agent:call",
+            "invalid_request",
+            "a new agent on another machine needs --cwd",
+        ));
+    };
+    let started = super::send_request(&Request {
+        id: "cli:agent:start".into(),
+        method: Method::AgentStartInNewWorkspace(AgentStartInNewWorkspaceParams {
+            name: name.to_owned(),
+            kind: new.kind.clone(),
+            cwd,
+            args: new.agent_args.clone(),
+            timeout_ms: None,
+        }),
+    })?;
+    if started.get("error").is_some() {
+        return super::print_response(&started);
+    }
+    let pane_id = match (
+        started["result"]["agent"]["pane_id"].as_str(),
+        split_machine(name),
+    ) {
+        (Some(pane_id), Some((_, machine))) => format!("{pane_id}@{machine}"),
+        _ => {
+            return super::print_response(&cli_agent_error(
+                "cli:agent:start",
+                "agent_start_failed",
+                "agent start response did not include pane_id",
+            ))
+        }
+    };
+
+    match super::send_request(&agent_call_request(call, name)) {
+        Ok(response) if response.get("error").is_some() => {
+            super::print_response(&kept_pane_error(response, &pane_id, name))
+        }
+        Ok(response) => super::print_response(&response),
+        Err(err) => print_kept_pane_transport_error(
+            err,
+            "cli:agent:call",
+            "agent_call_transport_failed",
+            &pane_id,
+            name,
         ),
     }
 }
@@ -1307,7 +1405,7 @@ fn agent_read(args: &[String]) -> std::io::Result<i32> {
 
 fn print_agent_help() {
     eprintln!("herdr agent commands:");
-    eprintln!("  herdr agent list");
+    eprintln!("  herdr agent list [--network]");
     eprintln!("  herdr agent get <target>");
     eprintln!("  herdr agent replies <target> [--after SEQ]");
     eprintln!("  herdr agent tool-calls <target> [--after SEQ]");
@@ -1330,7 +1428,10 @@ fn print_agent_help() {
     eprintln!(
         "  herdr agent explain --file PATH --agent LABEL [--json|--format text|json] [--verbose]"
     );
-    eprintln!("  targets accept unique agent names and pane ids that currently host agents");
+    eprintln!("  targets accept unique agent names and pane ids that currently host agents;");
+    eprintln!(
+        "  TARGET@MACHINE names an agent on another machine, reached through this server's relay"
+    );
     eprintln!("  kinds: {}", super::spec::agent_kind_values().join("|"));
 }
 

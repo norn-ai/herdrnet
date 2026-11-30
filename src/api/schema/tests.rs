@@ -41,6 +41,8 @@ fn protocol_schema_document() -> serde_json::Value {
             "error_response": protocol_schema_entry::<ErrorResponse>("error_response"),
             "event": protocol_schema_entry::<EventEnvelope>("event"),
             "subscription_event": protocol_schema_entry::<SubscriptionEventEnvelope>("subscription_event"),
+            "to_relay": protocol_schema_entry::<ToRelay>("to_relay"),
+            "from_relay": protocol_schema_entry::<FromRelay>("from_relay"),
         },
     })
 }

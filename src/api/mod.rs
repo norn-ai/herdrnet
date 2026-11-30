@@ -2,6 +2,7 @@ mod agent_request_wait;
 pub(crate) mod agent_start;
 pub mod client;
 mod event_hub;
+pub(crate) mod relay;
 pub mod schema;
 mod server;
 mod status;

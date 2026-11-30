@@ -19,6 +19,16 @@ pub struct ServerSshAgentRegisterParams {
     pub socket_path: String,
 }
 
+/// Registers the connection's process as this server's relay, which carries
+/// requests for agents on other machines; see `crate::api::schema::relay`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ServerRelayRegisterParams {
+    /// Name of this server's machine among the machines the relay reaches.
+    /// A target written `<target>@<machine>` with this name is this
+    /// server's. Registration lasts until this API connection closes.
+    pub machine: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ServerCapabilities {
     pub live_handoff: bool,

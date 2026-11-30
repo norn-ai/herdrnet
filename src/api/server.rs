@@ -12,6 +12,7 @@ use std::fs;
 
 use crate::api::agent_request_wait::wait_for_agent_request;
 use crate::api::agent_start::ApiRequests;
+use crate::api::relay::{Relay, Route};
 use crate::api::schema::{
     ErrorBody, ErrorResponse, Method, Request, ResponseResult, ServerCapabilities, SuccessResponse,
 };
@@ -25,6 +26,7 @@ use crate::ipc::{
 };
 
 mod pane_graphics_stream;
+mod relay_connection;
 
 #[cfg(test)]
 mod subscription_socket_tests;
@@ -121,6 +123,7 @@ fn start_server_inner(
 
     let running = Arc::new(AtomicBool::new(true));
     let listener_running = Arc::clone(&running);
+    let relay = Relay::default();
     let thread = std::thread::spawn(move || {
         for stream in listener.incoming() {
             match stream {
@@ -130,6 +133,7 @@ fn start_server_inner(
                     let capabilities = capabilities.clone();
                     let server_stop = server_stop.clone();
                     let connection_running = Arc::clone(&listener_running);
+                    let relay = relay.clone();
                     #[cfg(unix)]
                     let ssh_agents = ssh_agents.clone();
                     std::thread::spawn(move || {
@@ -140,6 +144,7 @@ fn start_server_inner(
                             &connection_running,
                             capabilities,
                             server_stop.as_ref(),
+                            &relay,
                             #[cfg(unix)]
                             ssh_agents.as_ref(),
                         ) {
@@ -192,11 +197,15 @@ pub(super) fn handle_connection(
         running,
         capabilities,
         None,
+        &Relay::default(),
         #[cfg(unix)]
         None,
     )
 }
 
+// One parameter per piece of server state that a connection may need; a
+// struct for them would only be unpacked again right here.
+#[allow(clippy::too_many_arguments)]
 fn handle_connection_with_stop(
     mut stream: LocalStream,
     api_tx: &ApiRequestSender,
@@ -204,6 +213,7 @@ fn handle_connection_with_stop(
     running: &Arc<AtomicBool>,
     capabilities: Option<ServerCapabilities>,
     server_stop: Option<&Arc<AtomicBool>>,
+    relay: &Relay,
     #[cfg(unix)] ssh_agents: Option<&crate::platform::ssh_agent::SshAgentRegistry>,
 ) -> std::io::Result<()> {
     if let Err(err) = stream.set_send_timeout(Some(STREAM_WRITE_TIMEOUT)) {
@@ -254,7 +264,34 @@ fn handle_connection_with_stop(
     let changes_ui = request_changes_ui(&request);
     crate::logging::api_request_started(&request_id, method, changes_ui);
 
+    let Some(request) =
+        serve_through_relay(&mut stream, request, relay, api_tx, running, changes_ui)?
+    else {
+        return Ok(());
+    };
+
     match request.method {
+        Method::ServerRelayRegister(params) => {
+            let result = relay_connection::serve_registration(
+                stream,
+                request_id.clone(),
+                params,
+                relay,
+                running,
+            );
+            match &result {
+                Ok(()) => crate::logging::api_request_completed(
+                    &request_id,
+                    method,
+                    "stream_closed",
+                    changes_ui,
+                ),
+                Err(err) => {
+                    crate::logging::api_request_failed(&request_id, method, &err.to_string())
+                }
+            }
+            result
+        }
         #[cfg(unix)]
         Method::ServerSshAgentRegister(params) => {
             let lease = ssh_agents
@@ -413,6 +450,35 @@ fn handle_connection_with_stop(
     }
 }
 
+/// Serves a request whose target is on another machine through the relay,
+/// or returns the request when this server handles it.
+fn serve_through_relay(
+    stream: &mut LocalStream,
+    request: Request,
+    relay: &Relay,
+    api_tx: &ApiRequestSender,
+    running: &Arc<AtomicBool>,
+    changes_ui: bool,
+) -> std::io::Result<Option<Request>> {
+    let request_id = request.id.clone();
+    let method = api_method_name(&request.method);
+    let response = match crate::api::relay::route(request, relay.machine().as_deref()) {
+        Route::Here(request) => return Ok(Some(request)),
+        Route::Machine(forward) => {
+            relay_connection::forward(stream, &request_id, forward, relay, api_tx, running)?
+        }
+        Route::Network => {
+            relay_connection::list_network_agents(stream, &request_id, relay, running)?
+        }
+        Route::NoRelay { machine } => Some(relay_connection::no_relay_error(
+            &request_id,
+            machine.as_deref(),
+        )),
+    };
+    finish_wait_response(stream, response, &request_id, method, changes_ui)?;
+    Ok(None)
+}
+
 fn finish_wait_response(
     stream: &mut LocalStream,
     response: Option<String>,
@@ -533,6 +599,7 @@ pub(crate) fn api_method_name(method: &Method) -> &'static str {
         Method::ServerLiveHandoff(_) => "server.live_handoff",
         Method::ServerReloadConfig(_) => "server.reload_config",
         Method::ServerSshAgentRegister(_) => "server.ssh_agent.register",
+        Method::ServerRelayRegister(_) => "server.relay.register",
         Method::ServerAgentManifests(_) => "server.agent_manifests",
         Method::ServerReloadAgentManifests(_) => "server.reload_agent_manifests",
         Method::NotificationShow(_) => "notification.show",
@@ -565,6 +632,7 @@ pub(crate) fn api_method_name(method: &Method) -> &'static str {
         Method::TabMove(_) => "tab.move",
         Method::TabClose(_) => "tab.close",
         Method::AgentList(_) => "agent.list",
+        Method::AgentListNetwork(_) => "agent.list_network",
         Method::AgentGet(_) => "agent.get",
         Method::AgentRead(_) => "agent.read",
         Method::AgentExplain(_) => "agent.explain",
@@ -1185,6 +1253,7 @@ mod tests {
                 &Arc::new(AtomicBool::new(true)),
                 None,
                 None,
+                &Relay::default(),
                 Some(&worker_registry),
             )
             .unwrap();

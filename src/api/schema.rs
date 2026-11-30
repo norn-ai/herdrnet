@@ -7,6 +7,7 @@ pub mod events;
 pub mod integrations;
 pub mod panes;
 pub mod plugins;
+pub mod relay;
 pub mod response;
 pub mod server;
 pub mod session;
@@ -21,6 +22,7 @@ pub use events::*;
 pub use integrations::*;
 pub use panes::*;
 pub use plugins::*;
+pub use relay::*;
 pub use response::*;
 pub use server::*;
 pub use session::*;
@@ -55,6 +57,8 @@ pub enum Method {
     ServerReloadConfig(EmptyParams),
     #[serde(rename = "server.ssh_agent.register")]
     ServerSshAgentRegister(ServerSshAgentRegisterParams),
+    #[serde(rename = "server.relay.register")]
+    ServerRelayRegister(ServerRelayRegisterParams),
     #[serde(rename = "server.agent_manifests")]
     ServerAgentManifests(EmptyParams),
     #[serde(rename = "server.reload_agent_manifests")]
@@ -119,6 +123,8 @@ pub enum Method {
     TabClose(TabTarget),
     #[serde(rename = "agent.list")]
     AgentList(EmptyParams),
+    #[serde(rename = "agent.list_network")]
+    AgentListNetwork(EmptyParams),
     #[serde(rename = "agent.get")]
     AgentGet(AgentTarget),
     #[serde(rename = "agent.read")]

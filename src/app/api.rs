@@ -910,6 +910,13 @@ impl App {
                     "SSH agent registration requires a persistent local JSON API connection",
                 );
             }
+            Method::ServerRelayRegister(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "connection_local_only",
+                    "relay registration requires a persistent local JSON API connection",
+                );
+            }
             Method::ServerLiveHandoff(_) => {
                 let response = ErrorResponse {
                     id: request.id,
@@ -1072,6 +1079,13 @@ impl App {
             Method::TabMove(params) => return self.handle_tab_move(request.id, params),
             Method::TabClose(target) => return self.handle_tab_close(request.id, target),
             Method::AgentList(_) => return self.handle_agent_list(request.id),
+            Method::AgentListNetwork(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "invalid_request",
+                    "agent.list_network is handled by the api server",
+                );
+            }
             Method::AgentGet(target) => return self.handle_agent_get(request.id, target),
             Method::AgentFocus(target) => return self.handle_agent_focus(request.id, target),
             Method::AgentRename(params) => return self.handle_agent_rename(request.id, params),

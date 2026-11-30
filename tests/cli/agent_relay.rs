@@ -662,3 +662,86 @@ fn a_server_takes_one_relay_at_a_time() {
 
     server.stop();
 }
+
+/// Plays the relay between two servers the way the protocol describes it:
+/// each forwarded request goes to `destination` as one request on an
+/// ordinary API connection, and its single response line is the answer.
+/// Returns the relay after `count` forwards.
+fn carry_forwards(mut relay: FakeRelay, destination: PathBuf, count: usize) -> FakeRelay {
+    for _ in 0..count {
+        let message = relay.next_message();
+        assert_eq!(message["type"], "forward", "{message}");
+        let response = send_request(&destination, &message["request"].to_string());
+        relay.answer(&message, response);
+    }
+    relay
+}
+
+#[test]
+fn a_relay_carries_requests_to_the_server_of_another_machine() {
+    let cpu1 = CallServer::start();
+    let cpu2 = CallServer::start();
+    let project = cpu1.base.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let relay = FakeRelay::register(&cpu2.socket_path, "cpu2");
+    let carrier = {
+        let destination = cpu1.socket_path.clone();
+        thread::spawn(move || carry_forwards(relay, destination, 4))
+    };
+
+    let started = run_cli_json(
+        &cpu2.socket_path,
+        &[
+            "agent",
+            "start",
+            "helper@cpu1",
+            "--kind",
+            "pi",
+            "--cwd",
+            project.to_str().unwrap(),
+            "--timeout",
+            "8000",
+        ],
+    );
+    assert_eq!(
+        started["result"]["agent"]["interactive_ready"], true,
+        "{started}"
+    );
+    let pane = started["result"]["agent"]["pane_id"].as_str().unwrap();
+    let on_cpu1 = run_cli_json(&cpu1.socket_path, &["agent", "get", "helper"]);
+    assert_eq!(on_cpu1["result"]["agent"]["pane_id"], pane);
+    assert!(run_cli(&cpu2.socket_path, &["agent", "get", "helper"])
+        .status
+        .code()
+        .is_some_and(|code| code != 0));
+
+    let prompted = run_cli(
+        &cpu2.socket_path,
+        &["agent", "prompt", "helper@cpu1", "Hello from cpu2"],
+    );
+    assert!(prompted.status.success(), "{prompted:?}");
+    cpu1.wait_for_prompt("Hello from cpu2");
+
+    let read = run_cli(&cpu2.socket_path, &["agent", "read", "helper@cpu1"]);
+    assert!(read.status.success(), "{read:?}");
+
+    // The server of cpu1 does not take callers from other machines in this
+    // version, and refuses the call instead of taking the caller's pane id
+    // for one of its own.
+    let call = error_json(&run_cli_with_pane(
+        &cpu2,
+        &cpu2.caller,
+        &["agent", "call", "helper@cpu1", "Write the tests"],
+    ));
+    assert_eq!(call["error"]["code"], "invalid_request", "{call}");
+
+    carrier.join().unwrap();
+    cpu2.stop();
+    cpu1.stop();
+}
+
+fn run_cli_with_pane(server: &CallServer, pane: &str, args: &[&str]) -> std::process::Output {
+    spawn_cli(server, Some(pane), args)
+        .wait_with_output()
+        .unwrap()
+}

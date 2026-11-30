@@ -171,7 +171,13 @@ herdr agent start tester@cpu1 --kind codex --cwd /home/me/project
 
 另一台机器上没有可以拆分的调用方窗格，因此它的服务器在该目录中打开一个标签为 `tester` 的新工作区，并在那里启动智能体。`agent call --kind` 随后调用它。如果智能体启动之后调用失败，错误会把它的窗格写作 `PANE@MACHINE`。工作完成后用 `herdr pane close PANE@cpu1` 关闭它。
 
-发往未连接机器的请求会立即以 `machine_offline` 失败，发往中继不认识的名称的请求以 `machine_unknown` 失败；请求不会排队等待稍后发送。没有中继时，所有带机器名的目标都以 `relay_not_registered` 失败。同一台机器上智能体之间的调用从不经过中继。跨机器的调用需要目标服务器接受另一台机器上的调用方，并把通知经中继送回；本版本的服务器会拒绝这样的调用。中继协议和具体错误见 socket API 参考中的[其他机器上的智能体](/zh-cn/docs/socket-api/#其他机器上的智能体)。
+发往未连接机器的请求会立即以 `machine_offline` 失败，发往中继不认识的名称的请求以 `machine_unknown` 失败；请求不会排队等待稍后发送。没有中继时，所有带机器名的目标都以 `relay_not_registered` 失败。同一台机器上智能体之间的调用从不经过中继。当两台机器的服务器都有中继时，跨机器的调用与本地调用的工作方式相同：通知按同样的规则送到调用方智能体的窗格，并用带机器名的形式写出目标，所以通知中的命令在调用方所在的机器上可以直接使用：
+
+```text
+[herdr] call 3 finished: codex agent reviewer@cpu1 (pane w1:p2@cpu1) ended its turn with a reply. Read it with: herdr agent replies reviewer@cpu1 --after 12
+```
+
+暂时无法送到调用方机器的通知会被保留并反复发送，直到中继接手，因此偶尔会收到两次通知。中继协议和具体错误见 socket API 参考中的[其他机器上的智能体](/zh-cn/docs/socket-api/#其他机器上的智能体)。
 
 ## 示例
 

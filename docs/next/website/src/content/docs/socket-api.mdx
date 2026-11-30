@@ -107,7 +107,7 @@ Raw socket method names use dot notation:
 | Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.graphics.info`, `pane.graphics.set`, `pane.graphics.clear`, `pane.graphics.stream`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_agent_reply`, `pane.report_agent_tool_call`, `pane.report_agent_request`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.set_remote_answers`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
-| Agent | `agent.list`, `agent.list_network`, `agent.get`, `agent.replies`, `agent.tool_calls`, `agent.requests`, `agent.answer`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.call`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.start_in_new_workspace`, `agent.view.set`, `agent.view.clear` |
+| Agent | `agent.list`, `agent.list_network`, `agent.get`, `agent.replies`, `agent.tool_calls`, `agent.requests`, `agent.answer`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.call`, `agent.deliver_call_notice`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.start_in_new_workspace`, `agent.view.set`, `agent.view.clear` |
 | Events | `events.subscribe`, `events.wait` |
 | Integrations | `integration.install`, `integration.uninstall` |
 | Plugins | `plugin.link`, `plugin.list`, `plugin.unlink`, `plugin.enable`, `plugin.disable`, `plugin.action.list`, `plugin.action.invoke`, `plugin.log.list`, `plugin.pane.open`, `plugin.pane.focus`, `plugin.pane.close` |
@@ -982,7 +982,7 @@ Use `seq` when a hook may send updates out of order. For the same `source`, repo
 {"id":"req_call","method":"agent.call","params":{"target":"reviewer","text":"Review the current diff","caller_pane_id":"w1:p1","answer_requests":true}}
 ```
 
-`target` is the agent that does the task, written like an `agent.prompt` target: a unique live agent name or the pane ID that currently hosts the agent. `text` is the task and must not be empty. `caller_pane_id` is the pane of the calling agent, which receives the notices. A retired pane alias is accepted there, such as the launch-time `HERDR_PANE_ID` of an agent whose pane moved to another workspace. `answer_requests` is optional, defaults to `false`, and is described below.
+`target` is the agent that does the task, written like an `agent.prompt` target: a unique live agent name or the pane ID that currently hosts the agent. `text` is the task and must not be empty. `caller_pane_id` is the pane of the calling agent, which receives the notices. A retired pane alias is accepted there, such as the launch-time `HERDR_PANE_ID` of an agent whose pane moved to another workspace. A calling agent on another machine is named with `remote_caller` instead, as described under [Calls from other machines](#calls-from-other-machines); a call gives exactly one of the two (`invalid_request` otherwise). `answer_requests` is optional, defaults to `false`, and is described below.
 
 Herdr checks a call in this order and returns the first error that applies, without writing anything: `empty_agent_prompt` when `text` is empty; `pane_not_found` when `caller_pane_id` does not resolve; `caller_not_agent` when the caller pane does not run a recognized agent; `agent_not_found` or `agent_target_ambiguous` when `target` does not resolve to one agent; `caller_is_target` when the target runs in the caller pane; `agent_working` when the target is working on a turn or already has a call in progress, because a target takes one call at a time; and `agent_blocked` or `agent_not_ready` when the target is not `idle` or `done`, for example because it is blocked, its status is `unknown`, it is still starting, or it no longer owns the pane's foreground. Herdr then submits the text exactly as `agent.prompt` does and responds once the text and Enter reached the target's terminal, like `agent.prompt` without `wait`:
 
@@ -1046,7 +1046,7 @@ The server decides where such a request goes:
 {"id":"cli:agent:call","method":"agent.call","params":{"target":"reviewer","text":"Review the current diff","remote_caller":{"machine":"cpu2","pane_id":"w1:p1","agent":"claude"}}}
 ```
 
-`machine` is the caller's machine, `pane_id` its pane there, and `agent` its agent kind. A server of this version does not register calls whose caller is on another machine: the target's server refuses such a call as an `invalid_request`.
+`machine` is the caller's machine, `pane_id` its pane there, and `agent` its agent kind. The target's server registers the call as described under [Calls from other machines](#calls-from-other-machines), and its notices come back through the relays.
 
 A request that cannot reach the other machine fails at once with one of these errors:
 
@@ -1059,6 +1059,28 @@ A request that cannot reach the other machine fails at once with one of these er
 | `relay_invalid_answer` | The relay's reply is not a JSON API response. |
 
 The error message names the machine, and a `message` that the relay sent with its refusal is appended to it.
+
+### Calls from other machines
+
+The relay of the target's machine runs a forwarded call on an ordinary JSON API connection, so a server takes `agent.call` with `remote_caller` from any connection. Before the target checks of a local call, it checks the caller in this order: `remote_caller` needs a valid machine name, a non-empty `pane_id`, and a known agent kind (`invalid_remote_caller` otherwise); a relay must be registered, because the call's notices go back through it (`relay_not_registered`); and the machine must not be this server's own, whose agents are named with `caller_pane_id` (`invalid_remote_caller`). `caller_is_target` does not apply. A call whose target is on another machine must name its caller with `caller_pane_id` (`invalid_request` otherwise), so a call is forwarded at most once.
+
+The call then follows the target exactly as a local call does. Its notices are not typed into a pane of this server: each goes to the relay as a `notice` message (see [Relay protocol](#relay-protocol)). They have the six forms of a local call's notices, except that the target's name and pane ID carry this server's machine, as its relay named it when the call began:
+
+```text
+[herdr] call 3 finished: codex agent reviewer@cpu1 (pane w1:p2@cpu1) ended its turn with a reply. Read it with: herdr agent replies reviewer@cpu1 --after 12
+```
+
+The commands in a notice therefore work on the caller's machine, whose server hands them to this one. The `--after` value is this server's reply `seq`, which is what `agent.replies` on this server compares. This server does not learn when the calling agent leaves its machine: the call goes on, and the caller's server refuses its notices.
+
+On the caller's machine, the relay hands each notice to its server with `agent.deliver_call_notice` on an ordinary connection:
+
+```json
+{"id":"relay:notice","method":"agent.deliver_call_notice","params":{"pane_id":"w1:p1","agent":"claude","call_id":3,"text":"[herdr] call 3 finished: codex agent reviewer@cpu1 (pane w1:p2@cpu1) ended its turn with a reply. Read it with: herdr agent replies reviewer@cpu1 --after 12"}}
+```
+
+`pane_id` and `agent` are the calling agent's pane and agent kind, `call_id` is the call's id on the target's server, which the server logs, and `text` is the notice. The server queues the notice for that agent with the rules of a local call's notice: it waits until the agent has stayed `idle` or `done` for 3 seconds without a pending request of its own, it comes in order with the agent's other notices, one per idle period, and it is dropped if the agent exits or is replaced or its pane closes. A pane whose agent is not detected at the moment, for example right after a live handoff, takes the notice, which waits until the agent is detected again. The response is `{"type":"ok"}` once the notice is queued, not once it is submitted. An error means that the notice can never be delivered: `pane_not_found` when the pane does not exist, `caller_not_agent` when another agent runs in it, and `invalid_request` when `agent` is not a known agent kind or `text` is empty or contains a line break.
+
+A live handoff of the target's server carries its calls from other machines with its other calls, and the notices that no relay has accepted yet; the next server sends those to its relay.
 
 ### Starting an agent in a new workspace
 
@@ -1086,14 +1108,15 @@ A relay opens a JSON API connection to its machine's server and sends one reques
 
 The server answers `{"id":"relay","result":{"type":"ok"}}` and keeps the connection open. The registration lasts until the connection closes; requests still waiting for the relay then fail with `relay_disconnected`. A server takes one relay at a time: a second registration fails with `relay_already_registered` until the first connection closes. `machine` must be 1 to 64 ASCII letters, digits, `-`, `_`, or `.` (`invalid_machine_name` otherwise), and names must be unique among the machines the relay reaches, because they address them.
 
-After the response, both sides write one JSON object per line. The generated schema describes them as `to_relay` and `from_relay`. The server writes two kinds of message, each with a numeric `id` that is not reused:
+After the response, both sides write one JSON object per line. The generated schema describes them as `to_relay` and `from_relay`. The server writes three kinds of message, each with a numeric `id` that is not reused:
 
 ```json
 {"type":"forward","id":7,"machine":"cpu1","request":{"id":"cli:agent:read","method":"agent.read","params":{"target":"reviewer","source":"recent","format":"text","strip_ansi":true}}}
 {"type":"list_agents","id":8}
+{"type":"notice","id":9,"machine":"cpu2","pane_id":"w1:p1","agent":"claude","call_id":3,"text":"[herdr] call 3 finished: codex agent reviewer@cpu1 (pane w1:p2@cpu1) ended its turn with a reply. Read it with: herdr agent replies reviewer@cpu1 --after 12"}
 ```
 
-`forward` asks the relay to hand `request`, a JSON API request whose target no longer names the machine, to the server of `machine`. The relay on that machine sends `request` to its own server as one request on an ordinary JSON API connection and returns the single response line it reads back. `list_agents` asks for an `agent_list` response that holds the agents of every machine, each with its `machine`.
+`forward` asks the relay to hand `request`, a JSON API request whose target no longer names the machine, to the server of `machine`. The relay on that machine sends `request` to its own server as one request on an ordinary JSON API connection and returns the single response line it reads back. `list_agents` asks for an `agent_list` response that holds the agents of every machine, each with its `machine`. `notice` asks the relay to deliver a notice of a call from another machine to the calling agent: `machine`, `pane_id`, and `agent` are the caller's, from the call's `remote_caller`, and `call_id` and `text` are the notice. The relay on `machine` hands it to its server with `agent.deliver_call_notice`, passing `pane_id`, `agent`, `call_id`, and `text` (see [Calls from other machines](#calls-from-other-machines)).
 
 The relay must reply to every message exactly once, with the same `id`, in any order:
 
@@ -1104,6 +1127,23 @@ The relay must reply to every message exactly once, with the same `id`, in any o
 ```
 
 `answer` carries the response, success or error, which the server returns to its client with the client's `id`; a `response` that is not an object with `result` or `error` becomes `relay_invalid_answer`. `refused` says the message could not be delivered: `reason` is `unknown_machine` or `offline`, which become `machine_unknown` and `machine_offline`, and the optional `message` is added to the error message. A reply whose `id` the server can read but whose shape it cannot also ends that request with `relay_invalid_answer`. The server waits for a reply as long as the client that asked keeps its connection open, so a relay that gives up on a machine must say so with `refused`. Replies to requests whose client has gone are dropped. A line from the relay may be up to 16 MiB.
+
+A notice is replied to with `accepted` instead of `answer` once the relay has taken charge of it:
+
+```json
+{"type":"accepted","id":9}
+```
+
+The relay accepts a notice when the caller's server answered `agent.deliver_call_notice`, with success or with an error, since an error means that the notice can never be delivered, or when the relay keeps the notice to deliver it later, for example until the caller's machine reconnects. It refuses a notice with `offline` when it can do neither now, and with `unknown_machine` when it knows no machine of that name. A relay that cannot reach the caller's server, as opposed to getting an error response from it, keeps the notice or refuses it with `offline`. `accepted` in reply to `forward` or `list_agents` ends that request with `relay_invalid_answer`.
+
+The server keeps each notice until a relay accepts it:
+
+- A notice refused with `offline` goes to the relay again 10 seconds later, under a new `id`, as often as it is refused.
+- A notice refused with `unknown_machine` is dropped, with a line in the server log.
+- When the relay connection closes before the relay replied to a notice, the server sends the notice, under a new `id`, to the next relay that registers. A live handoff carries the notices that no relay accepted to the next server, which does the same.
+- A reply to a notice that the server cannot read counts as `offline`, and an `answer` counts as `accepted`.
+
+Delivery of notices is therefore at least once: a relay that delivered a notice but lost its connection before it replied gets the notice again, and the calling agent may receive it twice.
 
 ## Event subscriptions
 

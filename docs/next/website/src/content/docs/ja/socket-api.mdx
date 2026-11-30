@@ -103,7 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | ペイン | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_agent_reply`、`pane.report_agent_tool_call`、`pane.report_agent_request`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.set_remote_answers`、`pane.close`、`pane.wait_for_output` |
 | ポップアップ | `popup.close` |
 | レイアウト | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| エージェント | `agent.list`、`agent.list_network`、`agent.get`、`agent.replies`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.start_in_new_workspace` |
+| エージェント | `agent.list`、`agent.list_network`、`agent.get`、`agent.replies`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.start_in_new_workspace` |
 | イベント | `events.subscribe`、`events.wait` |
 | インテグレーション | `integration.install`、`integration.uninstall` |
 | プラグイン | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -638,7 +638,7 @@ workspace の get/list 応答は結果の `tokens` マップを公開し、ス�
 {"id":"req_call","method":"agent.call","params":{"target":"reviewer","text":"Review the current diff","caller_pane_id":"w1:p1","answer_requests":true}}
 ```
 
-`target` はタスクを行うエージェントで、`agent.prompt` のターゲットと同じく、一意なライブエージェント名、または現在そのエージェントをホストしているペイン ID で指定します。`text` はタスクで、空にはできません。`caller_pane_id` は呼び出し元エージェントのペインで、通知を受け取ります。ここではペインの古い別名も受け付けます。たとえば、ペインが別のワークスペースへ移動したエージェントが起動時に受け取った `HERDR_PANE_ID` です。`answer_requests` は省略可能で、デフォルトは `false` です。詳しくは後述します。
+`target` はタスクを行うエージェントで、`agent.prompt` のターゲットと同じく、一意なライブエージェント名、または現在そのエージェントをホストしているペイン ID で指定します。`text` はタスクで、空にはできません。`caller_pane_id` は呼び出し元エージェントのペインで、通知を受け取ります。ここではペインの古い別名も受け付けます。たとえば、ペインが別のワークスペースへ移動したエージェントが起動時に受け取った `HERDR_PANE_ID` です。他のマシンの呼び出し元エージェントは、代わりに `remote_caller` で指定します。詳しくは [他のマシンからの呼び出し](#他のマシンからの呼び出し) を参照してください。呼び出しではどちらか一方だけを指定します（そうでなければ `invalid_request`）。`answer_requests` は省略可能で、デフォルトは `false` です。詳しくは後述します。
 
 Herdr は次の順に呼び出しを検査し、最初に当てはまったエラーを何も書き込まずに返します。`text` が空なら `empty_agent_prompt`、`caller_pane_id` を解決できなければ `pane_not_found`、呼び出し元のペインで認識済みエージェントが動いていなければ `caller_not_agent`、`target` が 1 つのエージェントに解決されなければ `agent_not_found` または `agent_target_ambiguous`、ターゲットが呼び出し元のペインで動いていれば `caller_is_target`、ターゲットがターンの作業中か、すでに進行中の呼び出しを持っていれば `agent_working`（ターゲットが受けられる呼び出しは同時に 1 つだけです）、ターゲットが `idle` でも `done` でもなければ `agent_blocked` または `agent_not_ready` です。最後のものは、たとえば blocked である、状態が `unknown` である、まだ起動中である、ペインのフォアグラウンドをもう所有していない、といった場合です。そのうえで Herdr は `agent.prompt` とまったく同じようにテキストを送信し、テキストと Enter がターゲットのターミナルに届いた時点で、`wait` なしの `agent.prompt` と同様に応答します:
 
@@ -702,7 +702,7 @@ Herdr は通知を、呼び出しを行ったエージェントにだけ届け�
 {"id":"cli:agent:call","method":"agent.call","params":{"target":"reviewer","text":"Review the current diff","remote_caller":{"machine":"cpu2","pane_id":"w1:p1","agent":"claude"}}}
 ```
 
-`machine` は呼び出し元のマシン、`pane_id` はそこでのペイン、`agent` はエージェントの kind です。このバージョンのサーバーは、呼び出し元が他のマシンにある呼び出しを登録しません。ターゲットのサーバーはそのような呼び出しを `invalid_request` として拒否します。
+`machine` は呼び出し元のマシン、`pane_id` はそこでのペイン、`agent` はエージェントの kind です。ターゲットのサーバーは、[他のマシンからの呼び出し](#他のマシンからの呼び出し) に書かれているとおりにこの呼び出しを登録し、その通知はリレーを通って戻ります。
 
 他のマシンに届かないリクエストは、次のいずれかのエラーですぐに失敗します:
 
@@ -715,6 +715,28 @@ Herdr は通知を、呼び出しを行ったエージェントにだけ届け�
 | `relay_invalid_answer` | リレーの返信が JSON API のレスポンスではありません。 |
 
 エラーメッセージにはマシン名が入り、リレーが拒否と一緒に送った `message` が後ろに付きます。
+
+### 他のマシンからの呼び出し
+
+ターゲットのマシンのリレーは、転送された呼び出しを通常の JSON API 接続で実行するので、サーバーはどの接続からでも `remote_caller` 付きの `agent.call` を受け付けます。ローカルの呼び出しと同じターゲットの確認の前に、次の順で呼び出し元を確認します。`remote_caller` には有効なマシン名、空でない `pane_id`、既知のエージェント kind が必要です（そうでなければ `invalid_remote_caller`）。呼び出しの通知はリレーを通って戻るので、リレーが登録されている必要があります（`relay_not_registered`）。マシンはこのサーバー自身のマシンであってはなりません。自分のマシンのエージェントは `caller_pane_id` で指定します（`invalid_remote_caller`）。`caller_is_target` は適用されません。ターゲットが他のマシンにある呼び出しは、呼び出し元を `caller_pane_id` で指定しなければならず（そうでなければ `invalid_request`）、そのため呼び出しが転送されるのは多くても 1 回です。
+
+その後、呼び出しはローカルの呼び出しとまったく同じようにターゲットを追跡します。通知はこのサーバーのペインには入力されず、それぞれ `notice` メッセージとしてリレーに渡されます（[リレープロトコル](#リレープロトコル) を参照）。通知はローカルの呼び出しの通知と同じ 6 つの形式ですが、ターゲットの名前とペイン ID には、呼び出しの開始時にリレーが伝えたこのサーバーのマシン名が付きます:
+
+```text
+[herdr] call 3 finished: codex agent reviewer@cpu1 (pane w1:p2@cpu1) ended its turn with a reply. Read it with: herdr agent replies reviewer@cpu1 --after 12
+```
+
+このため、通知の中のコマンドは呼び出し元のマシンで動作し、そのマシンのサーバーがこのサーバーに渡します。`--after` の値はこのサーバーの返信の `seq` で、このサーバーの `agent.replies` が比較するものです。このサーバーは、呼び出し元エージェントが自分のマシンを離れたことを知りません。呼び出しは続き、呼び出し元のサーバーが通知を拒否します。
+
+呼び出し元のマシンでは、リレーが通常の接続で `agent.deliver_call_notice` を使い、各通知を自分のサーバーに渡します:
+
+```json
+{"id":"relay:notice","method":"agent.deliver_call_notice","params":{"pane_id":"w1:p1","agent":"claude","call_id":3,"text":"[herdr] call 3 finished: codex agent reviewer@cpu1 (pane w1:p2@cpu1) ended its turn with a reply. Read it with: herdr agent replies reviewer@cpu1 --after 12"}}
+```
+
+`pane_id` と `agent` は呼び出し元エージェントのペインとエージェント kind、`call_id` はターゲットのサーバーでの呼び出しの id でサーバーがログに記録し、`text` は通知です。サーバーは、ローカルの呼び出しの通知と同じ規則で、そのエージェント宛てに通知をキューに入れます。エージェントが、自分自身の保留中のリクエストなしに 3 秒間 `idle` または `done` のままになるまで待ち、そのエージェントの他の通知と順番どおりに、待機期間ごとに 1 つずつ届き、エージェントが終了するか置き換えられるか、ペインが閉じると破棄されます。たとえばライブハンドオフの直後のように、エージェントがいま検出されていないペインも通知を受け取り、通知はエージェントが再び検出されるまで待ちます。レスポンスの `{"type":"ok"}` は通知がキューに入ったことを示し、送信されたことを示すものではありません。エラーは、その通知が決して届けられないことを意味します。ペインが存在しなければ `pane_not_found`、別のエージェントが動いていれば `caller_not_agent`、`agent` が既知のエージェント kind でないか `text` が空または改行を含んでいれば `invalid_request` です。
+
+ターゲットのサーバーのライブハンドオフは、他のマシンからの呼び出しを他の呼び出しと一緒に、またどのリレーもまだ受け付けていない通知も引き継ぎます。次のサーバーはそれらを自分のリレーに送ります。
 
 ### 新しいワークスペースでエージェントを起動する
 
@@ -742,14 +764,15 @@ Herdr は通知を、呼び出しを行ったエージェントにだけ届け�
 
 サーバーは `{"id":"relay","result":{"type":"ok"}}` と答え、接続を開いたままにします。登録は接続が閉じるまで続き、そのときリレーを待っているリクエストは `relay_disconnected` で失敗します。サーバーが受け付けるリレーは同時に 1 つだけで、最初の接続が閉じるまで 2 つ目の登録は `relay_already_registered` で失敗します。`machine` は 1 から 64 文字の ASCII 英字、数字、`-`、`_`、`.` でなければならず（そうでなければ `invalid_machine_name`）、マシンの宛先になるので、リレーが届くマシンの間で一意でなければなりません。
 
-レスポンスの後は、双方が 1 行に 1 つの JSON オブジェクトを書きます。生成されたスキーマはこれらを `to_relay` と `from_relay` として記述します。サーバーが書くメッセージは 2 種類で、どちらにも再利用されない数値の `id` が付きます:
+レスポンスの後は、双方が 1 行に 1 つの JSON オブジェクトを書きます。生成されたスキーマはこれらを `to_relay` と `from_relay` として記述します。サーバーが書くメッセージは 3 種類で、どちらにも再利用されない数値の `id` が付きます:
 
 ```json
 {"type":"forward","id":7,"machine":"cpu1","request":{"id":"cli:agent:read","method":"agent.read","params":{"target":"reviewer","source":"recent","format":"text","strip_ansi":true}}}
 {"type":"list_agents","id":8}
+{"type":"notice","id":9,"machine":"cpu2","pane_id":"w1:p1","agent":"claude","call_id":3,"text":"[herdr] call 3 finished: codex agent reviewer@cpu1 (pane w1:p2@cpu1) ended its turn with a reply. Read it with: herdr agent replies reviewer@cpu1 --after 12"}
 ```
 
-`forward` は、`request`（ターゲットからマシン名を外した JSON API リクエスト）を `machine` のサーバーに渡すようリレーに求めます。そのマシンのリレーは、通常の JSON API 接続で `request` を 1 つのリクエストとして自分のサーバーに送り、読み返した 1 行のレスポンスを返します。`list_agents` は、すべてのマシンのエージェントをそれぞれの `machine` 付きで含む `agent_list` レスポンスを求めます。
+`forward` は、`request`（ターゲットからマシン名を外した JSON API リクエスト）を `machine` のサーバーに渡すようリレーに求めます。そのマシンのリレーは、通常の JSON API 接続で `request` を 1 つのリクエストとして自分のサーバーに送り、読み返した 1 行のレスポンスを返します。`list_agents` は、すべてのマシンのエージェントをそれぞれの `machine` 付きで含む `agent_list` レスポンスを求めます。`notice` は、他のマシンからの呼び出しの通知を呼び出し元エージェントに届けるようリレーに求めます。`machine`、`pane_id`、`agent` は呼び出しの `remote_caller` にある呼び出し元のもので、`call_id` と `text` が通知です。`machine` のリレーは、`pane_id`、`agent`、`call_id`、`text` を渡して `agent.deliver_call_notice` で自分のサーバーに渡します（[他のマシンからの呼び出し](#他のマシンからの呼び出し) を参照）。
 
 リレーはすべてのメッセージに、同じ `id` で、ちょうど 1 回返信しなければなりません。順序は問いません:
 
@@ -760,6 +783,23 @@ Herdr は通知を、呼び出しを行ったエージェントにだけ届け�
 ```
 
 `answer` はレスポンス（成功またはエラー）を運び、サーバーはそれをクライアントの `id` に付け替えてクライアントに返します。`response` が `result` か `error` を持つオブジェクトでなければ `relay_invalid_answer` になります。`refused` はメッセージを届けられなかったことを示します。`reason` は `unknown_machine` か `offline` で、それぞれ `machine_unknown` と `machine_offline` になり、任意の `message` はエラーメッセージに加えられます。サーバーが `id` は読めても形を読めない返信も、そのリクエストを `relay_invalid_answer` で終わらせます。サーバーは、リクエストしたクライアントが接続を開いている限り返信を待ち続けるので、あるマシンをあきらめるリレーは `refused` でそう伝えなければなりません。クライアントがすでに去ったリクエストへの返信は捨てられます。リレーが書く 1 行は最大 16 MiB です。
+
+通知には、リレーが通知を引き受けた時点で `answer` の代わりに `accepted` を返信します:
+
+```json
+{"type":"accepted","id":9}
+```
+
+リレーが通知を受け付けるのは、呼び出し元のサーバーが `agent.deliver_call_notice` に答えたとき（成功でもエラーでもよい。エラーはその通知が決して届けられないことを意味するため）、または、たとえば呼び出し元のマシンが再接続するまでなど、後で届けるためにリレーが通知を保持するときです。どちらもできないときは `offline` で通知を拒否し、その名前のマシンを知らないときは `unknown_machine` で拒否します。呼び出し元のサーバーからエラーレスポンスを受け取るのではなく、サーバーに届けられないリレーは、通知を保持するか `offline` で拒否します。`forward` や `list_agents` への `accepted` は、そのリクエストを `relay_invalid_answer` で終わらせます。
+
+サーバーは、リレーが受け付けるまで各通知を保持します:
+
+- `offline` で拒否された通知は、10 秒後に新しい `id` で再びリレーに送られ、拒否されるたびに繰り返されます。
+- `unknown_machine` で拒否された通知は、サーバーのログに 1 行残して破棄されます。
+- リレーが通知に返信する前にリレーの接続が閉じたときは、サーバーはその通知を新しい `id` で、次に登録するリレーに送ります。ライブハンドオフは、どのリレーも受け付けていない通知を次のサーバーに引き継ぎ、次のサーバーも同じことを行います。
+- サーバーが読めない通知への返信は `offline` として扱い、`answer` は `accepted` として扱います。
+
+したがって通知の配信は少なくとも 1 回です。通知を届けたものの返信する前に接続を失ったリレーには同じ通知が再び届くため、呼び出し元エージェントが同じ通知を 2 回受け取ることがあります。
 
 ## イベント購読
 

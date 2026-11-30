@@ -103,7 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | 窗格 | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_agent_reply`、`pane.report_agent_tool_call`、`pane.report_agent_request`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.set_remote_answers`、`pane.close`、`pane.wait_for_output` |
 | 弹窗 | `popup.close` |
 | 布局 | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| 智能体 | `agent.list`、`agent.list_network`、`agent.get`、`agent.replies`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.start_in_new_workspace` |
+| 智能体 | `agent.list`、`agent.list_network`、`agent.get`、`agent.replies`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.start_in_new_workspace` |
 | 事件 | `events.subscribe`、`events.wait` |
 | 集成 | `integration.install`、`integration.uninstall` |
 | 插件 | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -634,7 +634,7 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 {"id":"req_call","method":"agent.call","params":{"target":"reviewer","text":"Review the current diff","caller_pane_id":"w1:p1","answer_requests":true}}
 ```
 
-`target` 是执行任务的智能体，写法与 `agent.prompt` 的目标相同：唯一的实时智能体名称，或当前承载该智能体的窗格 ID。`text` 是任务内容，不能为空。`caller_pane_id` 是调用方智能体的窗格，由它接收通知。这里也接受窗格的旧别名，例如窗格被移动到另一个工作区后，智能体在启动时得到的 `HERDR_PANE_ID`。`answer_requests` 可选，默认为 `false`，见下文。
+`target` 是执行任务的智能体，写法与 `agent.prompt` 的目标相同：唯一的实时智能体名称，或当前承载该智能体的窗格 ID。`text` 是任务内容，不能为空。`caller_pane_id` 是调用方智能体的窗格，由它接收通知。这里也接受窗格的旧别名，例如窗格被移动到另一个工作区后，智能体在启动时得到的 `HERDR_PANE_ID`。另一台机器上的调用方智能体改用 `remote_caller` 指定，见[来自其他机器的调用](#来自其他机器的调用)；一次调用只能给出两者之一（否则返回 `invalid_request`）。`answer_requests` 可选，默认为 `false`，见下文。
 
 Herdr 按以下顺序检查调用，返回第一个适用的错误，且不会写入任何内容：`text` 为空时返回 `empty_agent_prompt`；`caller_pane_id` 无法解析时返回 `pane_not_found`；调用方窗格没有运行已识别的智能体时返回 `caller_not_agent`；`target` 无法解析为唯一智能体时返回 `agent_not_found` 或 `agent_target_ambiguous`；目标运行在调用方窗格中时返回 `caller_is_target`；目标正在处理某个轮次，或已有一个进行中的调用时返回 `agent_working`，因为每个目标同一时间只接受一个调用；目标既不是 `idle` 也不是 `done` 时返回 `agent_blocked` 或 `agent_not_ready`，例如目标处于 blocked、状态为 `unknown`、仍在启动，或已不再占用窗格前台。随后，Herdr 完全按照 `agent.prompt` 的方式提交文本，并在文本和 Enter 到达目标终端后响应，与不带 `wait` 的 `agent.prompt` 相同：
 
@@ -698,7 +698,7 @@ Herdr 只把通知投递给发起调用的智能体，并在其窗格移动时�
 {"id":"cli:agent:call","method":"agent.call","params":{"target":"reviewer","text":"Review the current diff","remote_caller":{"machine":"cpu2","pane_id":"w1:p1","agent":"claude"}}}
 ```
 
-`machine` 是调用方所在的机器，`pane_id` 是它在那里的窗格，`agent` 是它的智能体 kind。本版本的服务器不会登记调用方在另一台机器上的调用：目标服务器会以 `invalid_request` 拒绝这样的调用。
+`machine` 是调用方所在的机器，`pane_id` 是它在那里的窗格，`agent` 是它的智能体 kind。目标服务器按[来自其他机器的调用](#来自其他机器的调用)所述登记这个调用，它的通知经中继送回。
 
 无法到达另一台机器的请求会立即失败，返回下列错误之一：
 
@@ -711,6 +711,28 @@ Herdr 只把通知投递给发起调用的智能体，并在其窗格移动时�
 | `relay_invalid_answer` | 中继的回复不是 JSON API 响应。 |
 
 错误消息会写明机器名；中继随拒绝一起发送的 `message` 会附加在后面。
+
+### 来自其他机器的调用
+
+目标所在机器的中继在一条普通的 JSON API 连接上执行被转发的调用，因此服务器接受任何连接上带 `remote_caller` 的 `agent.call`。在做本地调用那样的目标检查之前，服务器先按下面的顺序检查调用方：`remote_caller` 需要有效的机器名、非空的 `pane_id` 和已知的智能体 kind（否则返回 `invalid_remote_caller`）；必须已注册中继，因为调用的通知要经它送回（`relay_not_registered`）；机器不能是本服务器自己所在的机器，那里的智能体用 `caller_pane_id` 指定（`invalid_remote_caller`）。`caller_is_target` 不适用。目标在另一台机器上的调用必须用 `caller_pane_id` 指定调用方（否则返回 `invalid_request`），所以一次调用最多被转发一次。
+
+之后，调用跟踪目标的方式与本地调用完全相同。它的通知不会输入到本服务器的窗格，而是每条都作为 `notice` 消息交给中继（见[中继协议](#中继协议)）。通知与本地调用的通知有相同的六种形式，区别是目标的名称和窗格 ID 带有本服务器的机器名，即调用开始时它的中继给出的名称：
+
+```text
+[herdr] call 3 finished: codex agent reviewer@cpu1 (pane w1:p2@cpu1) ended its turn with a reply. Read it with: herdr agent replies reviewer@cpu1 --after 12
+```
+
+因此通知中的命令可以在调用方所在的机器上使用，由那台机器的服务器转交给本服务器。`--after` 的值是本服务器的回复 `seq`，也就是本服务器上 `agent.replies` 比较的值。本服务器不知道调用方智能体何时离开了它的机器：调用会继续，由调用方的服务器拒绝它的通知。
+
+在调用方所在的机器上，中继通过一条普通连接，用 `agent.deliver_call_notice` 把每条通知交给自己的服务器：
+
+```json
+{"id":"relay:notice","method":"agent.deliver_call_notice","params":{"pane_id":"w1:p1","agent":"claude","call_id":3,"text":"[herdr] call 3 finished: codex agent reviewer@cpu1 (pane w1:p2@cpu1) ended its turn with a reply. Read it with: herdr agent replies reviewer@cpu1 --after 12"}}
+```
+
+`pane_id` 和 `agent` 是调用方智能体的窗格和智能体 kind，`call_id` 是该调用在目标服务器上的 id（服务器会把它写入日志），`text` 是通知。服务器按本地调用通知的规则，把通知排入该智能体的队列：它等到智能体连续 3 秒保持 `idle` 或 `done` 且没有自己的待处理请求时才发出，与该智能体的其他通知按顺序发出，每个空闲期一条，如果智能体退出、被替换或其窗格关闭，通知就会被丢弃。当前检测不到智能体的窗格，例如刚做完实时交接，也会接收通知，通知会一直等到再次检测到智能体。响应 `{"type":"ok"}` 表示通知已入队，而不是已提交。出现错误表示这条通知永远无法送达：窗格不存在时为 `pane_not_found`，窗格中运行的是另一个智能体时为 `caller_not_agent`，`agent` 不是已知的智能体 kind，或者 `text` 为空或含有换行时为 `invalid_request`。
+
+目标服务器的实时交接会把它收到的来自其他机器的调用与其他调用一起交给下一个服务器，也包括尚未被任何中继接受的通知；下一个服务器会把这些通知发给它的中继。
 
 ### 在新工作区中启动智能体
 
@@ -738,14 +760,15 @@ Herdr 只把通知投递给发起调用的智能体，并在其窗格移动时�
 
 服务器回答 `{"id":"relay","result":{"type":"ok"}}` 并保持连接打开。注册持续到连接关闭为止；届时仍在等待中继的请求会以 `relay_disconnected` 失败。服务器同一时间只接受一个中继：在第一个连接关闭之前，第二次注册会以 `relay_already_registered` 失败。`machine` 必须由 1 到 64 个 ASCII 字母、数字、`-`、`_` 或 `.` 组成（否则返回 `invalid_machine_name`），而且在中继能到达的机器之间必须唯一，因为它用于寻址。
 
-响应之后，双方每行写一个 JSON 对象。生成的 schema 把它们描述为 `to_relay` 和 `from_relay`。服务器写两种消息，每种都带一个不会重复使用的数字 `id`：
+响应之后，双方每行写一个 JSON 对象。生成的 schema 把它们描述为 `to_relay` 和 `from_relay`。服务器写三种消息，每种都带一个不会重复使用的数字 `id`：
 
 ```json
 {"type":"forward","id":7,"machine":"cpu1","request":{"id":"cli:agent:read","method":"agent.read","params":{"target":"reviewer","source":"recent","format":"text","strip_ansi":true}}}
 {"type":"list_agents","id":8}
+{"type":"notice","id":9,"machine":"cpu2","pane_id":"w1:p1","agent":"claude","call_id":3,"text":"[herdr] call 3 finished: codex agent reviewer@cpu1 (pane w1:p2@cpu1) ended its turn with a reply. Read it with: herdr agent replies reviewer@cpu1 --after 12"}
 ```
 
-`forward` 请中继把 `request`（目标已不再带机器名的 JSON API 请求）交给 `machine` 的服务器。那台机器上的中继在一条普通的 JSON API 连接上把 `request` 作为一个请求发给自己的服务器，并返回读回的那一行响应。`list_agents` 请求一个 `agent_list` 响应，其中包含每台机器的智能体，每个都带有它的 `machine`。
+`forward` 请中继把 `request`（目标已不再带机器名的 JSON API 请求）交给 `machine` 的服务器。那台机器上的中继在一条普通的 JSON API 连接上把 `request` 作为一个请求发给自己的服务器，并返回读回的那一行响应。`list_agents` 请求一个 `agent_list` 响应，其中包含每台机器的智能体，每个都带有它的 `machine`。`notice` 请中继把来自其他机器的调用的一条通知送给调用方智能体：`machine`、`pane_id` 和 `agent` 是调用方的，来自该调用的 `remote_caller`，`call_id` 和 `text` 是通知。`machine` 上的中继用 `agent.deliver_call_notice` 把它交给自己的服务器，传入 `pane_id`、`agent`、`call_id` 和 `text`（见[来自其他机器的调用](#来自其他机器的调用)）。
 
 中继必须对每条消息恰好回复一次，使用相同的 `id`，顺序不限：
 
@@ -756,6 +779,23 @@ Herdr 只把通知投递给发起调用的智能体，并在其窗格移动时�
 ```
 
 `answer` 携带响应（成功或错误），服务器把它换上客户端的 `id` 后返回给客户端；如果 `response` 不是带 `result` 或 `error` 的对象，则变为 `relay_invalid_answer`。`refused` 表示消息无法送达：`reason` 为 `unknown_machine` 或 `offline`，分别变为 `machine_unknown` 和 `machine_offline`，可选的 `message` 会附加到错误消息中。服务器能读出 `id` 但无法识别其格式的回复，也会以 `relay_invalid_answer` 结束对应的请求。只要发起请求的客户端保持连接，服务器就一直等待回复，因此放弃某台机器的中继必须用 `refused` 说明。客户端已经离开的请求，其回复会被丢弃。中继写出的一行最长可达 16 MiB。
+
+中继接手一条通知之后，用 `accepted` 而不是 `answer` 回复它：
+
+```json
+{"type":"accepted","id":9}
+```
+
+中继在以下情况接受通知：调用方的服务器回答了 `agent.deliver_call_notice`，无论成功还是返回错误（因为错误表示这条通知永远无法送达）；或者中继保留通知以便稍后送达，例如等调用方的机器重新连接。两者都做不到时，它用 `offline` 拒绝通知；不认识该名称的机器时，用 `unknown_machine` 拒绝。中继如果连不上调用方的服务器（与收到服务器返回的错误响应不同），要么保留通知，要么用 `offline` 拒绝。对 `forward` 或 `list_agents` 回复 `accepted`，会使该请求以 `relay_invalid_answer` 结束。
+
+服务器保留每条通知，直到有中继接受它：
+
+- 被 `offline` 拒绝的通知，10 秒后以新的 `id` 再次发给中继，每次被拒绝都重复这一步。
+- 被 `unknown_machine` 拒绝的通知会被丢弃，并在服务器日志中留下一行。
+- 中继连接在中继回复某条通知之前关闭时，服务器把该通知以新的 `id` 发给下一个注册的中继。实时交接会把没有中继接受的通知交给下一个服务器，由它做同样的处理。
+- 服务器无法识别的通知回复按 `offline` 处理，`answer` 按 `accepted` 处理。
+
+因此通知的送达是至少一次：中继送达了通知却在回复之前断开连接，会再次收到这条通知，调用方智能体可能收到两次。
 
 ## 事件订阅
 

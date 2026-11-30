@@ -173,7 +173,13 @@ herdr agent start tester@cpu1 --kind codex --cwd /home/me/project
 
 The other machine has no pane of the caller to split, so its server opens a new workspace labelled `tester` in that directory and starts the agent there. `agent call --kind` then calls it. If the call fails after the agent started, the error names its pane as `PANE@MACHINE`. Close it with `herdr pane close PANE@cpu1` when the work is done.
 
-A request for a machine that is not connected fails at once with `machine_offline`, and one for a name that the relay does not know with `machine_unknown`; nothing is queued for later. Without a relay, every machine-qualified target fails with `relay_not_registered`. Calls between agents on the same machine never involve the relay. A call across machines needs the target's server to accept a caller on another machine and send its notices back through the relay; a server of this version refuses such a call. See [Agents on other machines](/docs/socket-api/#agents-on-other-machines) in the socket API reference for the relay protocol and the exact errors.
+A request for a machine that is not connected fails at once with `machine_offline`, and one for a name that the relay does not know with `machine_unknown`; nothing is queued for later. Without a relay, every machine-qualified target fails with `relay_not_registered`. Calls between agents on the same machine never involve the relay. A call across machines works like a local one when both machines' servers have a relay: the notices arrive in the calling agent's pane, with the same rules, and name the target with its machine, so their commands work where the caller runs:
+
+```text
+[herdr] call 3 finished: codex agent reviewer@cpu1 (pane w1:p2@cpu1) ended its turn with a reply. Read it with: herdr agent replies reviewer@cpu1 --after 12
+```
+
+A notice that cannot reach the caller's machine at the moment is kept and sent again until the relay takes it, so on rare occasions a notice arrives twice. See [Agents on other machines](/docs/socket-api/#agents-on-other-machines) in the socket API reference for the relay protocol and the exact errors.
 
 ## Recipes
 

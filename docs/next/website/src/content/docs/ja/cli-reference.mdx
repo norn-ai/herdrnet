@@ -335,7 +335,7 @@ herdr agent explain --file PATH --agent LABEL [--json|--verbose]
 
 エージェントターゲットは、一意なライブエージェント名、または現在そのエージェントをホストしているペイン ID です。ターミナル ID とエージェント kind のラベルだけでは指定できません。`agent start` で起動するエージェントには名前が必須で、手動で起動したエージェントは名前なしのままペイン ID で指定します。
 
-`agent get`、`agent read`、`agent replies`、`agent requests`、`agent answer`、`agent prompt`、`agent call`、`pane close` は、`reviewer@cpu1` や `w2:p1@cpu1` のように `<target>@<machine>` と書いた他のマシンのターゲットも受け付けます。サーバーはそのようなリクエストを自分のリレー（各マシンのサーバーをつなぐプロセス）に渡し、他のマシンのサーバーが返した答えを表示します。マシン名がこのサーバー自身のマシンであるターゲットは、接尾辞がないものとしてここで処理し、接尾辞のないターゲットの動作は変わりません。リレーが登録されていなければ、マシン名付きのターゲットは `relay_not_registered` で失敗します。リレーが知らないマシンは `machine_unknown`、いま接続されていないマシンは `machine_offline` で失敗します。プロトコルは [他のマシンのエージェント](/ja/docs/socket-api/#他のマシンのエージェント) を参照してください。これは、コマンド全体を保存済みの SSH マシンで実行する `--machine` とは別の仕組みです。
+`agent get`、`agent read`、`agent replies`、`agent requests`、`agent answer`、`agent prompt`、`agent call`、`pane close` は、`reviewer@cpu1` や `w2:p1@cpu1` のように `<target>@<machine>` と書いた他のマシンのターゲットも受け付けます。サーバーはそのようなリクエストを自分のリレー（各マシンのサーバーをつなぐプロセス）に渡し、他のマシンのサーバーが返した答えを表示します。マシン名がこのサーバー自身のマシンであるターゲットは、接尾辞がないものとしてここで処理し、接尾辞のないターゲットの動作は変わりません。リレーが登録されていなければ、マシン名付きのターゲットは `relay_not_registered` で失敗します。リレーが知らないマシンは `machine_unknown`、いま接続されていないマシンは `machine_offline` で失敗します。他のマシンのエージェントへの `agent call` は、呼び出しの通知をここにいる呼び出し元エージェントに送り返し、通知はターゲットを `<target>@<machine>` と書くので、通知の中のコマンドはここで動作します。プロトコルは [他のマシンのエージェント](/ja/docs/socket-api/#他のマシンのエージェント) を参照してください。これは、コマンド全体を保存済みの SSH マシンで実行する `--machine` とは別の仕組みです。
 
 `agent list` はこのサーバーのエージェントを一覧します。`--network` を付けると、リレーが届くすべてのマシンのエージェントを、それぞれ `machine` フィールド付きで一覧します。
 

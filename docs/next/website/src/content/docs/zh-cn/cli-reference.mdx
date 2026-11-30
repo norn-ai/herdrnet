@@ -335,7 +335,7 @@ herdr agent explain --file PATH --agent LABEL [--json|--verbose]
 
 智能体目标只能是唯一的实时智能体名称,或当前承载该智能体的窗格 ID。终端 ID 和单独的智能体 kind 标签不能作为目标。通过 `agent start` 启动的智能体必须有名称;手动启动的智能体保持未命名,通过窗格 ID 寻址。
 
-`agent get`、`agent read`、`agent replies`、`agent requests`、`agent answer`、`agent prompt`、`agent call` 和 `pane close` 也接受另一台机器上的目标，写作 `<target>@<machine>`，例如 `reviewer@cpu1` 或 `w2:p1@cpu1`。服务器把这样的请求交给它的中继（连接各台机器服务器的进程），并打印另一台机器的服务器给出的回答。机器名是本服务器自己所在机器的目标在这里处理，如同没有后缀；不带后缀的目标行为不变。没有注册中继时，带机器名的目标以 `relay_not_registered` 失败；中继不认识的机器以 `machine_unknown` 失败，当前未连接的机器以 `machine_offline` 失败。协议见[其他机器上的智能体](/zh-cn/docs/socket-api/#其他机器上的智能体)。这与 `--machine` 不同，后者是在已保存的 SSH 机器上运行整条命令。
+`agent get`、`agent read`、`agent replies`、`agent requests`、`agent answer`、`agent prompt`、`agent call` 和 `pane close` 也接受另一台机器上的目标，写作 `<target>@<machine>`，例如 `reviewer@cpu1` 或 `w2:p1@cpu1`。服务器把这样的请求交给它的中继（连接各台机器服务器的进程），并打印另一台机器的服务器给出的回答。机器名是本服务器自己所在机器的目标在这里处理，如同没有后缀；不带后缀的目标行为不变。没有注册中继时，带机器名的目标以 `relay_not_registered` 失败；中继不认识的机器以 `machine_unknown` 失败，当前未连接的机器以 `machine_offline` 失败。对另一台机器上智能体的 `agent call` 会把调用的通知送回这里的调用方智能体，通知把目标写成 `<target>@<machine>`，所以通知中的命令在这里可以使用。协议见[其他机器上的智能体](/zh-cn/docs/socket-api/#其他机器上的智能体)。这与 `--machine` 不同，后者是在已保存的 SSH 机器上运行整条命令。
 
 `agent list` 列出本服务器的智能体。加上 `--network` 时，它列出中继能到达的每台机器上的智能体，每个都带有 `machine` 字段。
 

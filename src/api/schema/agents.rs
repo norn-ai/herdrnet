@@ -319,6 +319,23 @@ pub struct AgentStartParams {
     pub timeout_ms: Option<u64>,
 }
 
+/// Opens a new workspace in `cwd` and starts an agent in its shell, the way
+/// `agent.start` does in an existing pane, then answers once the agent is
+/// ready for prompts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentStartInNewWorkspaceParams {
+    /// Name of the new agent; it also labels the workspace.
+    pub name: String,
+    pub kind: String,
+    /// Absolute path of an existing directory on the server's machine.
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Startup timeout in milliseconds. Values must be greater than 3000 and at most 300000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentPromptParams {
     pub target: String,

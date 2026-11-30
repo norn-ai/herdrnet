@@ -2,25 +2,25 @@ use super::harness::*;
 
 /// A real server with a fake `pi` on its PATH and a calling agent: a shell
 /// pane that reports itself as an idle `pi` agent.
-struct CallServer {
+pub(super) struct CallServer {
     herdr: SpawnedHerdr,
-    base: PathBuf,
-    socket_path: PathBuf,
-    caller: String,
+    pub(super) base: PathBuf,
+    pub(super) socket_path: PathBuf,
+    pub(super) caller: String,
     caller_dir: PathBuf,
     /// Arguments, one per line, of every fake `pi` launch.
-    pi_args: PathBuf,
+    pub(super) pi_args: PathBuf,
     /// Working directory of every fake `pi` launch.
-    pi_cwds: PathBuf,
+    pub(super) pi_cwds: PathBuf,
     /// Prompts that fake `pi` agents received.
-    pi_prompts: PathBuf,
+    pub(super) pi_prompts: PathBuf,
     /// While this file exists, fake `pi` agents stay blocked at startup, the
     /// way Codex stops at its "Trust this folder?" dialog.
-    block_startup: PathBuf,
+    pub(super) block_startup: PathBuf,
 }
 
 impl CallServer {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         use std::os::unix::fs::PermissionsExt;
 
         let base = unique_test_dir();
@@ -109,7 +109,7 @@ impl CallServer {
     }
 
     /// Starts a fake `pi` named `name` in a new workspace and returns its pane.
-    fn start_callee(&self, name: &str) -> String {
+    pub(super) fn start_callee(&self, name: &str) -> String {
         let created = run_cli_json(
             &self.socket_path,
             &[
@@ -143,7 +143,7 @@ impl CallServer {
     }
 
     /// A plain shell pane in a new workspace, which runs no agent.
-    fn shell_pane(&self) -> String {
+    pub(super) fn shell_pane(&self) -> String {
         let created = run_cli_json(
             &self.socket_path,
             &[
@@ -162,19 +162,19 @@ impl CallServer {
 
     /// Runs `herdr agent call ARGS` with `HERDR_PANE_ID` set to `pane_env`,
     /// or unset.
-    fn call(&self, pane_env: Option<&str>, args: &[&str]) -> std::process::Output {
+    pub(super) fn call(&self, pane_env: Option<&str>, args: &[&str]) -> std::process::Output {
         run_agent_call(&self.socket_path, pane_env, args)
     }
 
-    fn pane(&self, pane_id: &str) -> serde_json::Value {
+    pub(super) fn pane(&self, pane_id: &str) -> serde_json::Value {
         run_cli_json(&self.socket_path, &["pane", "get", pane_id])["result"]["pane"].clone()
     }
 
-    fn topology(&self) -> Vec<serde_json::Value> {
+    pub(super) fn topology(&self) -> Vec<serde_json::Value> {
         pane_topology_snapshot(&run_cli_json(&self.socket_path, &["pane", "list"]))
     }
 
-    fn wait_for_prompt(&self, prompt: &str) {
+    pub(super) fn wait_for_prompt(&self, prompt: &str) {
         assert!(
             wait_until(Duration::from_secs(5), Duration::from_millis(25), || {
                 fs::read_to_string(&self.pi_prompts)
@@ -185,7 +185,7 @@ impl CallServer {
         );
     }
 
-    fn stop(self) {
+    pub(super) fn stop(self) {
         cleanup_spawned_herdr(self.herdr, self.base);
     }
 }
@@ -208,7 +208,7 @@ fn run_agent_call(
     command.output().unwrap()
 }
 
-fn success_json(output: &std::process::Output) -> serde_json::Value {
+pub(super) fn success_json(output: &std::process::Output) -> serde_json::Value {
     assert!(
         output.status.success(),
         "agent call failed: {:?}\nstderr: {}\nstdout: {}",
@@ -219,7 +219,7 @@ fn success_json(output: &std::process::Output) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn error_json(output: &std::process::Output) -> serde_json::Value {
+pub(super) fn error_json(output: &std::process::Output) -> serde_json::Value {
     assert_eq!(
         output.status.code(),
         Some(1),

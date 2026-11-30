@@ -53,6 +53,7 @@ pub(crate) fn request_changes_ui(request: &Request) -> bool {
             | Method::AgentViewClear(_)
             | Method::AgentFocus(_)
             | Method::AgentStart(_)
+            | Method::AgentStartInNewWorkspace(_)
             | Method::AgentPrompt(_)
             | Method::AgentCall(_)
             | Method::AgentSendKeys(_)

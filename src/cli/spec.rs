@@ -500,9 +500,9 @@ fn agent_command() -> Command {
         )
         .subcommand(
             Command::new("start")
-                .about("Start a supported interactive agent in an existing pane")
+                .about("Start a supported interactive agent in an existing pane or a new workspace")
                 .override_usage(
-                    "herdr agent start <NAME> --kind <KIND> --pane <ID> [OPTIONS] [-- [AGENT_ARG]...]",
+                    "herdr agent start <NAME> --kind <KIND> --pane <ID> [OPTIONS] [-- [AGENT_ARG]...]\n       herdr agent start <NAME> --kind <KIND> --cwd <PATH> [OPTIONS] [-- [AGENT_ARG]...]",
                 )
                 .arg(required("name", "NAME"))
                 .arg(
@@ -511,10 +511,14 @@ fn agent_command() -> Command {
                         .value_parser(agent_kind_values())
                         .help("Supported agent kind and canonical executable"),
                 )
-                .arg(
-                    option("pane", "ID")
-                        .required(true)
-                        .help("Existing pane at an interactive shell prompt"),
+                .arg(option("pane", "ID").help("Existing pane at an interactive shell prompt"))
+                .arg(path_option("cwd", "PATH").help(
+                    "Open a new workspace in this directory and start the agent there",
+                ))
+                .group(
+                    ArgGroup::new("place")
+                        .args(["pane", "cwd"])
+                        .required(true),
                 )
                 .arg(
                     option("timeout", "MS")
@@ -527,7 +531,7 @@ fn agent_command() -> Command {
                         .last(true),
                 )
                 .after_help(
-                    "The pane must be at its interactive shell prompt. Success means the expected agent was detected in the same terminal and is ready for input.\n\nnext: herdr agent prompt <TARGET> <TEXT> --wait",
+                    "The pane must be at its interactive shell prompt. Success means the expected agent was detected in the same terminal and is ready for input.\n\nWith --cwd, the server opens a new workspace labelled <NAME> in that directory, which must exist, without moving focus, and starts the agent in its shell. If the agent is launched but does not become ready, the error names the workspace, which stays open.\n\nnext: herdr agent prompt <TARGET> <TEXT> --wait",
                 ),
         )
         .subcommand(
@@ -1504,7 +1508,11 @@ mod tests {
                 .map(str::to_string)
         );
         assert!(has_option(agent_start, "pane"));
-        for legacy in ["cwd", "workspace", "tab", "split", "focus", "env", "argv"] {
+        assert_eq!(
+            option_arg(agent_start, "cwd").get_value_hint(),
+            clap::ValueHint::AnyPath
+        );
+        for legacy in ["workspace", "tab", "split", "focus", "env", "argv"] {
             assert!(!has_option(agent_start, legacy), "legacy option --{legacy}");
         }
         assert!(agent_start

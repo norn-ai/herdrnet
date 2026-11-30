@@ -11,6 +11,7 @@ use tracing::{debug, error, info, warn};
 use std::fs;
 
 use crate::api::agent_request_wait::wait_for_agent_request;
+use crate::api::agent_start::ApiRequests;
 use crate::api::schema::{
     ErrorBody, ErrorResponse, Method, Request, ResponseResult, ServerCapabilities, SuccessResponse,
 };
@@ -378,6 +379,10 @@ fn handle_connection_with_stop(
                 wait_for_agent_request(request_id.clone(), params, &mut stream, api_tx, running)?;
             finish_wait_response(&mut stream, response, &request_id, method, changes_ui)
         }
+        Method::AgentStartInNewWorkspace(params) => {
+            let response = start_agent_in_new_workspace(&request_id, &params, api_tx);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
         method_body => {
             let (response_write_tx, response_write_rx) = std::sync::mpsc::channel();
             let response = handle_request(
@@ -435,6 +440,40 @@ fn finish_wait_response(
         Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
     }
     result
+}
+
+/// Sends the requests of an operation that the API server runs in several
+/// steps, such as `agent.start_in_new_workspace`, to the app.
+struct AppRequests<'a> {
+    api_tx: &'a ApiRequestSender,
+}
+
+impl ApiRequests for AppRequests<'_> {
+    fn send(&mut self, request: &Request) -> std::io::Result<serde_json::Value> {
+        let response =
+            dispatch_to_app_with_timeout(request.clone(), self.api_tx, Some(APP_RESPONSE_TIMEOUT));
+        serde_json::from_str(&response).map_err(io::Error::other)
+    }
+
+    fn poll(&mut self, request: &Request) -> std::io::Result<serde_json::Value> {
+        self.send(request)
+    }
+}
+
+fn start_agent_in_new_workspace(
+    request_id: &str,
+    params: &crate::api::schema::AgentStartInNewWorkspaceParams,
+    api_tx: &ApiRequestSender,
+) -> String {
+    let mut app = AppRequests { api_tx };
+    match crate::api::agent_start::start_agent_in_new_workspace(&mut app, request_id, params) {
+        Ok(response) => response.to_string(),
+        Err(err) => error_response_json(
+            request_id.to_owned(),
+            "server_unavailable",
+            format!("agent start failed: {err}"),
+        ),
+    }
 }
 
 fn handle_request(
@@ -539,6 +578,7 @@ pub(crate) fn api_method_name(method: &Method) -> &'static str {
         Method::AgentViewClear(_) => "agent.view.clear",
         Method::AgentFocus(_) => "agent.focus",
         Method::AgentStart(_) => "agent.start",
+        Method::AgentStartInNewWorkspace(_) => "agent.start_in_new_workspace",
         Method::AgentPrompt(_) => "agent.prompt",
         Method::AgentCall(_) => "agent.call",
         Method::AgentWait(_) => "agent.wait",

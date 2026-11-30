@@ -5,9 +5,9 @@ use crate::api::agent_start::{
 use crate::api::schema::{
     AgentAnswerParams, AgentCallParams, AgentPromptParams, AgentPromptWaitOptions, AgentReadParams,
     AgentRenameParams, AgentRepliesParams, AgentRequestAnswer, AgentRequestDecision,
-    AgentSendKeysParams, AgentTarget, AgentToolCallsParams, AgentWaitParams, EmptyParams,
-    ErrorBody, ErrorResponse, Method, PaneRightClickTarget, PaneSplitParams, PaneTarget,
-    ReadFormat, ReadSource, Request, SplitDirection,
+    AgentSendKeysParams, AgentStartInNewWorkspaceParams, AgentTarget, AgentToolCallsParams,
+    AgentWaitParams, EmptyParams, ErrorBody, ErrorResponse, Method, PaneRightClickTarget,
+    PaneSplitParams, PaneTarget, ReadFormat, ReadSource, Request, SplitDirection,
 };
 
 /// Sends the requests of `herdr agent start` and similar multi-step commands
@@ -307,9 +307,18 @@ fn matched_rule_region_preview<'a>(
 }
 
 fn agent_start(args: &[String]) -> std::io::Result<i32> {
-    let request = match parse_agent_start_args(args) {
-        Ok(request) => request,
+    let start = match parse_agent_start_args(args) {
+        Ok(start) => start,
         Err(exit_code) => return Ok(exit_code),
+    };
+    let request = match start {
+        AgentStartArgs::InPane(request) => request,
+        AgentStartArgs::InNewWorkspace(params) => {
+            return super::print_response(&super::send_request(&Request {
+                id: "cli:agent:start".into(),
+                method: Method::AgentStartInNewWorkspace(params),
+            })?);
+        }
     };
     match start_agent_in_pane(&mut CliApi, "cli:agent:start", &request)? {
         AgentStartEnd::Ready(response)
@@ -321,11 +330,22 @@ fn agent_start(args: &[String]) -> std::io::Result<i32> {
     }
 }
 
+const AGENT_START_USAGE: &str = "usage: herdr agent start <name> --kind KIND (--pane ID | --cwd PATH) [--timeout MS] [-- <agent-args...>]";
+
+/// What `herdr agent start` starts.
+enum AgentStartArgs {
+    /// An agent in an existing shell pane, which the CLI starts and waits for.
+    InPane(AgentStartRequest),
+    /// An agent in a new workspace, which the server opens, starts, and
+    /// waits for.
+    InNewWorkspace(AgentStartInNewWorkspaceParams),
+}
+
 /// Parses `herdr agent start`; the error is the exit code of a usage error
 /// that was already printed.
-fn parse_agent_start_args(args: &[String]) -> Result<AgentStartRequest, i32> {
+fn parse_agent_start_args(args: &[String]) -> Result<AgentStartArgs, i32> {
     let Some(name) = args.first() else {
-        eprintln!("usage: herdr agent start <name> --kind KIND --pane ID [--timeout MS] [-- <agent-args...>]");
+        eprintln!("{AGENT_START_USAGE}");
         return Err(2);
     };
     let separator = args
@@ -334,6 +354,7 @@ fn parse_agent_start_args(args: &[String]) -> Result<AgentStartRequest, i32> {
         .unwrap_or(args.len());
     let mut kind = None;
     let mut pane_id = None;
+    let mut cwd = None;
     let mut timeout_ms = None;
     let mut index = 1;
     while index < separator {
@@ -354,6 +375,14 @@ fn parse_agent_start_args(args: &[String]) -> Result<AgentStartRequest, i32> {
                 pane_id = Some(super::normalize_pane_id(value));
                 index += 2;
             }
+            "--cwd" => {
+                let Some(value) = args.get(index + 1).filter(|_| index + 1 < separator) else {
+                    eprintln!("missing value for --cwd");
+                    return Err(2);
+                };
+                cwd = Some(value.clone());
+                index += 2;
+            }
             "--timeout" => {
                 let Some(value) = args.get(index + 1).filter(|_| index + 1 < separator) else {
                     eprintln!("missing value for --timeout");
@@ -372,10 +401,6 @@ fn parse_agent_start_args(args: &[String]) -> Result<AgentStartRequest, i32> {
         eprintln!("missing required --kind");
         return Err(2);
     };
-    let Some(pane_id) = pane_id else {
-        eprintln!("missing required --pane");
-        return Err(2);
-    };
     let kind = agent_kind_label(&kind).map_err(|message| {
         eprintln!("{message}");
         2
@@ -385,13 +410,33 @@ fn parse_agent_start_args(args: &[String]) -> Result<AgentStartRequest, i32> {
     } else {
         Vec::new()
     };
-    Ok(AgentStartRequest {
-        name: name.clone(),
-        kind,
-        pane_id,
-        agent_args,
-        timeout_ms,
-    })
+    match (pane_id, cwd) {
+        (Some(pane_id), None) => Ok(AgentStartArgs::InPane(AgentStartRequest {
+            name: name.clone(),
+            kind,
+            pane_id,
+            agent_args,
+            timeout_ms,
+        })),
+        (None, Some(cwd)) => Ok(AgentStartArgs::InNewWorkspace(
+            AgentStartInNewWorkspaceParams {
+                name: name.clone(),
+                kind,
+                cwd,
+                args: agent_args,
+                timeout_ms,
+            },
+        )),
+        (Some(_), Some(_)) => {
+            eprintln!("use either --pane or --cwd");
+            Err(2)
+        }
+        (None, None) => {
+            eprintln!("missing required --pane or --cwd");
+            eprintln!("{AGENT_START_USAGE}");
+            Err(2)
+        }
+    }
 }
 
 fn agent_list(args: &[String]) -> std::io::Result<i32> {
@@ -1279,7 +1324,7 @@ fn print_agent_help() {
     eprintln!("  herdr agent wait <target> [--until STATUS]... [--timeout MS]");
     eprintln!("  herdr agent attach <target> [--takeover]");
     eprintln!(
-        "  herdr agent start <name> --kind KIND --pane ID [--timeout MS] [-- <agent-args...>]"
+        "  herdr agent start <name> --kind KIND (--pane ID | --cwd PATH) [--timeout MS] [-- <agent-args...>]"
     );
     eprintln!("  herdr agent explain <target> [--json|--format text|json] [--verbose]");
     eprintln!(

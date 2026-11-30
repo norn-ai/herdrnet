@@ -1080,6 +1080,13 @@ impl App {
                 return self.handle_agent_view_clear(request.id, params);
             }
             Method::AgentStart(params) => return self.handle_agent_start(request.id, params),
+            Method::AgentStartInNewWorkspace(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "invalid_request",
+                    "agent.start_in_new_workspace is handled by the api server",
+                );
+            }
             Method::AgentPrompt(_) => {
                 return responses::encode_error(
                     request.id,

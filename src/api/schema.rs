@@ -145,6 +145,8 @@ pub enum Method {
     AgentFocus(AgentTarget),
     #[serde(rename = "agent.start")]
     AgentStart(AgentStartParams),
+    #[serde(rename = "agent.start_in_new_workspace")]
+    AgentStartInNewWorkspace(AgentStartInNewWorkspaceParams),
     #[serde(rename = "agent.prompt")]
     AgentPrompt(AgentPromptParams),
     #[serde(rename = "agent.call")]

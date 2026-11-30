@@ -3,14 +3,18 @@
 //!
 //! `agent.start` only types the launch command into the pane; whether the
 //! agent then comes up is learned by asking again. The CLI runs these steps
-//! against its server for `herdr agent start`.
+//! against its server for `herdr agent start`, and the server runs them
+//! itself for `agent.start_in_new_workspace`.
 
+use std::collections::HashMap;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::api::schema::{
-    AgentStartParams, AgentTarget, Method, PaneProcessInfoParams, PaneTarget, Request,
+    AgentStartInNewWorkspaceParams, AgentStartParams, AgentTarget, EmptyParams, Method,
+    PaneProcessInfoParams, PaneTarget, Request, WorkspaceCloseParams, WorkspaceCreateParams,
 };
 
 const AGENT_START_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -169,6 +173,171 @@ pub(crate) fn start_agent_in_pane(
         Ok(Err(error)) => AgentStartEnd::NotReady(error),
         Err(err) => AgentStartEnd::WaitFailed(err),
     })
+}
+
+/// Opens a workspace in `params.cwd`, starts the agent in its shell, and
+/// returns the response once the agent is ready for prompts.
+///
+/// What can be checked before the workspace exists is checked first, and a
+/// start that `agent.start` refuses closes the workspace again, so a refused
+/// request leaves nothing behind. When the agent was launched but did not
+/// become ready, the workspace stays open and the error names it, so that a
+/// person can deal with the agent there, as `herdr agent call --kind` keeps
+/// its new pane.
+pub(crate) fn start_agent_in_new_workspace(
+    api: &mut impl ApiRequests,
+    request_id: &str,
+    params: &AgentStartInNewWorkspaceParams,
+) -> std::io::Result<Value> {
+    let kind = match agent_kind_label(&params.kind) {
+        Ok(kind) => kind,
+        Err(_) => {
+            return Ok(error_response(
+                request_id,
+                "unsupported_agent_kind",
+                format!("unsupported interactive agent kind {}", params.kind),
+            ))
+        }
+    };
+    if let Some(refusal) = refuse_new_workspace_start(api, request_id, params)? {
+        return Ok(refusal);
+    }
+
+    let created = api.send(&Request {
+        id: format!("{request_id}:workspace"),
+        method: Method::WorkspaceCreate(WorkspaceCreateParams {
+            source_workspace_id: None,
+            cwd: Some(params.cwd.clone()),
+            focus: false,
+            label: Some(params.name.clone()),
+            env: HashMap::new(),
+        }),
+    })?;
+    if created.get("error").is_some() {
+        return Ok(with_id(created, request_id));
+    }
+    let workspace_id = created["result"]["workspace"]["workspace_id"].as_str();
+    let pane_id = created["result"]["root_pane"]["pane_id"].as_str();
+    let (Some(workspace_id), Some(pane_id)) = (workspace_id, pane_id) else {
+        return Ok(error_response(
+            request_id,
+            "workspace_create_failed",
+            "workspace create response did not include the workspace and its pane",
+        ));
+    };
+
+    let start = AgentStartRequest {
+        name: params.name.clone(),
+        kind,
+        pane_id: pane_id.to_owned(),
+        agent_args: params.args.clone(),
+        timeout_ms: params.timeout_ms,
+    };
+    let response = match start_agent_in_pane(api, request_id, &start)? {
+        AgentStartEnd::Ready(response) => response,
+        AgentStartEnd::Refused(response) => {
+            close_workspace(api, request_id, workspace_id)?;
+            response
+        }
+        AgentStartEnd::NotReady(response) => kept_workspace_error(response, workspace_id, pane_id),
+        AgentStartEnd::WaitFailed(err) => return Err(err),
+    };
+    Ok(with_id(response, request_id))
+}
+
+/// The error response for a new-workspace start that cannot succeed, found
+/// before any workspace exists, or `None` when the start may go ahead.
+fn refuse_new_workspace_start(
+    api: &mut impl ApiRequests,
+    request_id: &str,
+    params: &AgentStartInNewWorkspaceParams,
+) -> std::io::Result<Option<Value>> {
+    if !crate::app::valid_agent_name(&params.name) {
+        return Ok(Some(error_response(
+            request_id,
+            "invalid_agent_name",
+            crate::app::INVALID_AGENT_NAME_MESSAGE,
+        )));
+    }
+    // The server's machine is the one that runs the agent, so the directory
+    // must exist here.
+    let cwd = Path::new(&params.cwd);
+    if !cwd.is_absolute() {
+        return Ok(Some(error_response(
+            request_id,
+            "agent_cwd_not_found",
+            format!("directory {} is not an absolute path", params.cwd),
+        )));
+    }
+    if !cwd.is_dir() {
+        return Ok(Some(error_response(
+            request_id,
+            "agent_cwd_not_found",
+            format!("directory {} does not exist on this machine", params.cwd),
+        )));
+    }
+    let agents = api.send(&Request {
+        id: format!("{request_id}:agents"),
+        method: Method::AgentList(EmptyParams::default()),
+    })?;
+    if agents.get("error").is_some() {
+        return Ok(Some(with_id(agents, request_id)));
+    }
+    let taken = agents["result"]["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|agent| agent["name"].as_str() == Some(params.name.as_str()));
+    if taken {
+        return Ok(Some(error_response(
+            request_id,
+            "agent_name_taken",
+            format!("agent name {} is already used", params.name),
+        )));
+    }
+    Ok(None)
+}
+
+fn close_workspace(
+    api: &mut impl ApiRequests,
+    request_id: &str,
+    workspace_id: &str,
+) -> std::io::Result<()> {
+    let closed = api.send(&Request {
+        id: format!("{request_id}:close"),
+        method: Method::WorkspaceClose(WorkspaceCloseParams {
+            workspace_id: workspace_id.to_owned(),
+            close_group: false,
+        }),
+    })?;
+    if closed.get("error").is_some() {
+        tracing::warn!(%workspace_id, response = %closed, "could not close the workspace of a refused agent start");
+    }
+    Ok(())
+}
+
+/// Adds the workspace and pane that a failed new-workspace start keeps to
+/// the error `response`.
+fn kept_workspace_error(mut response: Value, workspace_id: &str, pane_id: &str) -> Value {
+    if let Some(error) = response.get_mut("error").and_then(Value::as_object_mut) {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let message =
+            format!("{message}; the new workspace {workspace_id} (pane {pane_id}) stays open");
+        error.insert("message".into(), message.into());
+        error.insert("workspace_id".into(), workspace_id.into());
+        error.insert("pane_id".into(), pane_id.into());
+    }
+    response
+}
+
+fn with_id(mut response: Value, request_id: &str) -> Value {
+    if let Some(object) = response.as_object_mut() {
+        object.insert("id".into(), request_id.into());
+    }
+    response
 }
 
 /// Polls the agent named `name` until it is ready for prompts, or until it

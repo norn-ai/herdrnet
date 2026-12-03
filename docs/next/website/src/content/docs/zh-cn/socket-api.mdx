@@ -103,7 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | 窗格 | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_agent_reply`、`pane.report_agent_tool_call`、`pane.report_agent_request`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.set_remote_answers`、`pane.close`、`pane.wait_for_output` |
 | 弹窗 | `popup.close` |
 | 布局 | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| 智能体 | `agent.list`、`agent.list_network`、`agent.get`、`agent.replies`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.start_in_new_workspace` |
+| 智能体 | `agent.list`、`agent.list_network`、`agent.get`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.start_in_new_workspace` |
 | 事件 | `events.subscribe`、`events.wait` |
 | 集成 | `integration.install`、`integration.uninstall` |
 | 插件 | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -626,6 +626,41 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 钩子可能乱序发送更新时,使用 `seq`。对同一 `source`,序号小于等于最后接受序号的上报会被 API 接受,但被窗格状态忽略。每个窗格或工作区在其生命周期内最多接受来自 32 个不同来源的带序号令牌上报;清除或过期不会释放这些来源名额。
 
+## 智能体对话历史
+
+`agent.history` 返回 Claude Code、Codex 和 Antigravity CLI 智能体当前会话最近的对话。它不像 `agent.replies` 那样保存在服务器内存里：服务器在单独的线程上读取智能体自己的对话记录文件的末尾，所以读取期间服务器仍在处理其他请求。文件按 Herdr 为 pane 记下的会话 id（`agent.get` 中的 `agent_session`），在运行服务器的用户的主目录下、该智能体的默认数据目录里查找，因此 `/clear` 之后换了新的会话 id 会读新文件，而自定义了数据目录（`CLAUDE_CONFIG_DIR`、`CODEX_HOME`）的智能体找不到。
+
+```json
+{"id":"req_7","method":"agent.history","params":{"target":"w1:p1","limit":2}}
+```
+
+`target` 的解析方式与 `agent.get` 相同，也可以用下文带机器名的形式。`limit` 可选，取 1 到 100，默认 10。
+
+```json
+{
+  "id": "req_7",
+  "result": {
+    "type": "agent_history",
+    "agent": { "pane_id": "w1:p1", "agent": "claude", "...": "..." },
+    "history": {
+      "kind": "claude",
+      "session_id": "0c5e9b66-72a5-4c53-8d1a-52d129be308d",
+      "last_activity_at": "2026-12-03T09:21:44Z",
+      "entries": [
+        { "from": "owner", "at": "2026-12-03T09:20:01.512Z", "text": "Fix the login redirect." },
+        { "from": "agent", "at": "2026-12-03T09:21:44.870Z", "text": "Fixed it. See **src/auth.rs**." }
+      ]
+    }
+  }
+}
+```
+
+`kind` 为 `claude`、`codex` 或 `agy`。`last_activity_at` 是记录文件最后一次写入的时间（UTC）。`entries` 从旧到新排列。`from` 为 `owner` 表示智能体收到的输入，无论是直接输入的、智能体忙时排队的，还是由其他工具转入的；为 `agent` 表示一个轮次的最终回复。工具调用和结果、注入的文本或系统文本、压缩摘要（压缩发生在同一个文件内）、子智能体的记录和中间的说明都不是 entries。`at` 是记录自带的时间戳，记录里没有时省略。
+
+每条 `text` 最多 1000 个字符。被截断的文本以 `... [cut N more characters]` 结尾，并带 `truncated: true`；Antigravity CLI 的输入以一大段固定前言开头，改为截掉开头，文本以 `[cut N earlier characters] ...` 开头。服务器最多从文件末尾读取 8 MiB。在找够 `limit` 条之前达到该上限时，返回已找到的条目并带 `incomplete: true`；完整读完的较短对话没有 `incomplete` 字段。
+
+错误：`invalid_agent_history_limit`、`agent_history_unsupported`（智能体不是 Claude Code、Codex 或 Antigravity CLI）、`no_agent_session`（Herdr 没有该 pane 的会话 id）、`agent_transcript_not_found`、`agent_history_failed`（文件读取失败），以及 `agent.get` 的目标错误。
+
 ## 智能体调用
 
 `agent.call` 让一个智能体把任务交给另一个智能体，自己继续工作。Herdr 把任务提交给目标，并在两个智能体之间登记一个调用。调用方智能体不必一直保持等待，而是在目标的轮次结束时、目标每次等待输入时以及目标离开时收到通知。对应的 CLI 封装是 `herdr agent call`；使用流程见[智能体调用](/zh-cn/docs/agent-automation/#智能体调用)。
@@ -682,7 +717,7 @@ Herdr 只把通知投递给发起调用的智能体，并在其窗格移动时�
 
 | 方法 | 字段 |
 | --- | --- |
-| `agent.get`、`agent.read`、`agent.replies`、`agent.requests`、`agent.answer`、`agent.prompt`、`agent.call` | `target` |
+| `agent.get`、`agent.read`、`agent.replies`、`agent.history`、`agent.requests`、`agent.answer`、`agent.prompt`、`agent.call` | `target` |
 | `agent.start_in_new_workspace` | `name` |
 | `pane.close` | `pane_id`，用于关闭在另一台机器上启动的智能体的窗格 |
 

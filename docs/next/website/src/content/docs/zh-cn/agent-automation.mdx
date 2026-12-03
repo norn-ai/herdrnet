@@ -160,7 +160,7 @@ herdr agent prompt reviewer@cpu1 "Summarize your progress" --wait
 herdr agent call reviewer@cpu1 "Review the current diff and list risky changes"
 ```
 
-`agent list --network` 列出所有已连接机器上的智能体，每个都带有它的 `machine`。`agent get`、`agent read`、`agent replies`、`agent requests`、`agent answer`、`agent prompt` 和 `agent call` 接受带机器名的目标。请求会发到另一台机器的服务器，命令打印它的回答。
+`agent list --network` 列出所有已连接机器上的智能体，每个都带有它的 `machine`。`agent get`、`agent read`、`agent replies`、`agent history`、`agent requests`、`agent answer`、`agent prompt` 和 `agent call` 接受带机器名的目标。请求会发到另一台机器的服务器，命令打印它的回答。
 
 要在另一台机器上启动一个助手，给出带机器名的名称和那台机器上的目录：
 

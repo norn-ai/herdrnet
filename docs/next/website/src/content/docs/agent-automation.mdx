@@ -162,7 +162,7 @@ herdr agent prompt reviewer@cpu1 "Summarize your progress" --wait
 herdr agent call reviewer@cpu1 "Review the current diff and list risky changes"
 ```
 
-`agent list --network` lists the agents of every connected machine, each with its `machine`. `agent get`, `agent read`, `agent replies`, `agent requests`, `agent answer`, `agent prompt`, and `agent call` take a machine-qualified target. The request goes to the other machine's server, and the command prints its answer.
+`agent list --network` lists the agents of every connected machine, each with its `machine`. `agent get`, `agent read`, `agent replies`, `agent history`, `agent requests`, `agent answer`, `agent prompt`, and `agent call` take a machine-qualified target. The request goes to the other machine's server, and the command prints its answer.
 
 To start a helper on another machine, give its name with the machine and a directory there:
 

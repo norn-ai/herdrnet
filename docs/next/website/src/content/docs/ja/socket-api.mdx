@@ -103,7 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | ペイン | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_agent_reply`、`pane.report_agent_tool_call`、`pane.report_agent_request`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.set_remote_answers`、`pane.close`、`pane.wait_for_output` |
 | ポップアップ | `popup.close` |
 | レイアウト | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| エージェント | `agent.list`、`agent.list_network`、`agent.get`、`agent.replies`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.start_in_new_workspace` |
+| エージェント | `agent.list`、`agent.list_network`、`agent.get`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.start_in_new_workspace` |
 | イベント | `events.subscribe`、`events.wait` |
 | インテグレーション | `integration.install`、`integration.uninstall` |
 | プラグイン | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -630,6 +630,41 @@ workspace の get/list 応答は結果の `tokens` マップを公開し、ス�
 
 フックが順不同で更新を送る可能性がある場合は `seq` を使ってください。同じ `source` について、最後に受理されたシーケンス以下のシーケンス番号を持つ報告は、API には受理されますがペイン状態には無視されます。ペインまたはワークスペースが存続する間、シーケンス付きトークン報告を送れる異なるソースは最大 32 個です。クリアや失効でもそのソース枠は解放されません。
 
+## エージェントの会話履歴
+
+`agent.history` は、Claude Code、Codex、Antigravity CLI のエージェントについて、現在のセッションの最近の会話を返します。`agent.replies` と違ってサーバーのメモリには保持されません。サーバーは別のスレッドでエージェント自身のトランスクリプトファイルの末尾を読むので、その間も他のリクエストの処理は止まりません。ファイルは、Herdr が pane に記録したセッション ID（`agent.get` の `agent_session`）から、サーバーを実行しているユーザーのホームにあるエージェントの既定のデータディレクトリで探します。そのため `/clear` 後の新しいセッション ID では新しいファイルを読み、独自のデータディレクトリ（`CLAUDE_CONFIG_DIR`、`CODEX_HOME`）を使うエージェントは見つかりません。
+
+```json
+{"id":"req_7","method":"agent.history","params":{"target":"w1:p1","limit":2}}
+```
+
+`target` は `agent.get` と同じように解決され、後述のマシン名付きの形式も使えます。`limit` は省略可能で、1 から 100、既定は 10 です。
+
+```json
+{
+  "id": "req_7",
+  "result": {
+    "type": "agent_history",
+    "agent": { "pane_id": "w1:p1", "agent": "claude", "...": "..." },
+    "history": {
+      "kind": "claude",
+      "session_id": "0c5e9b66-72a5-4c53-8d1a-52d129be308d",
+      "last_activity_at": "2026-12-03T09:21:44Z",
+      "entries": [
+        { "from": "owner", "at": "2026-12-03T09:20:01.512Z", "text": "Fix the login redirect." },
+        { "from": "agent", "at": "2026-12-03T09:21:44.870Z", "text": "Fixed it. See **src/auth.rs**." }
+      ]
+    }
+  }
+}
+```
+
+`kind` は `claude`、`codex`、`agy` のいずれかです。`last_activity_at` はトランスクリプトファイルが最後に書き込まれた時刻（UTC）です。`entries` は古い順です。`from` は、エージェントが受け取った入力（直接入力、エージェントが処理中にキューされたもの、他のツールから中継されたもの）なら `owner`、ターンの最終返信なら `agent` です。ツール呼び出しと結果、注入されたテキストやシステムテキスト、圧縮の要約（圧縮は同じファイルの中で行われます）、サブエージェントの記録、途中の説明は entries に含まれません。`at` は記録自身のタイムスタンプで、記録に無ければ省略されます。
+
+各 `text` は 1000 文字で切られます。切られたテキストは `... [cut N more characters]` で終わり、`truncated: true` になります。長い固定の前置きで始まる Antigravity CLI の入力は、代わりに先頭が切られ、`[cut N earlier characters] ...` で始まります。サーバーはファイルの末尾から最大 8 MiB だけを読みます。`limit` 件に達する前にその上限に達した場合は、見つかった分を `incomplete: true` 付きで返します。最後まで読み切った短い会話には `incomplete` フィールドはありません。
+
+エラー: `invalid_agent_history_limit`、`agent_history_unsupported`（Claude Code、Codex、Antigravity CLI ではないエージェント）、`no_agent_session`（Herdr がその pane のセッション ID を持っていない）、`agent_transcript_not_found`、`agent_history_failed`（ファイルを読めなかった）、および `agent.get` のターゲットエラー。
+
 ## エージェント呼び出し
 
 `agent.call` を使うと、あるエージェントが別のエージェントにタスクを渡し、自分の作業を続けられます。Herdr はタスクをターゲットに送信し、2 つのエージェントの間に呼び出しを登録します。呼び出し元のエージェントは待機を開いたままにする代わりに、ターゲットのターンが終わったとき、ターゲットが入力を待つたび、ターゲットがいなくなったときに通知を受け取ります。CLI ラッパーは `herdr agent call` です。作業の流れは [エージェント呼び出し](/ja/docs/agent-automation/#エージェント呼び出し) を参照してください。
@@ -686,7 +721,7 @@ Herdr は通知を、呼び出しを行ったエージェントにだけ届け�
 
 | メソッド | フィールド |
 | --- | --- |
-| `agent.get`、`agent.read`、`agent.replies`、`agent.requests`、`agent.answer`、`agent.prompt`、`agent.call` | `target` |
+| `agent.get`、`agent.read`、`agent.replies`、`agent.history`、`agent.requests`、`agent.answer`、`agent.prompt`、`agent.call` | `target` |
 | `agent.start_in_new_workspace` | `name` |
 | `pane.close` | `pane_id`。他のマシンで起動したエージェントのペインを閉じるときに使います |
 

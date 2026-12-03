@@ -313,6 +313,7 @@ herdr pane report-metadata <pane_id> \
 herdr agent list [--network]
 herdr agent get <target>
 herdr agent replies <target> [--after SEQ]
+herdr agent history <target> [--limit N]
 herdr agent tool-calls <target> [--after SEQ]
 herdr agent requests <target>
 herdr agent answer <target> <request_id> --decision allow|allow_always|deny [--message TEXT]
@@ -335,7 +336,7 @@ herdr agent explain --file PATH --agent LABEL [--json|--verbose]
 
 智能体目标只能是唯一的实时智能体名称,或当前承载该智能体的窗格 ID。终端 ID 和单独的智能体 kind 标签不能作为目标。通过 `agent start` 启动的智能体必须有名称;手动启动的智能体保持未命名,通过窗格 ID 寻址。
 
-`agent get`、`agent read`、`agent replies`、`agent requests`、`agent answer`、`agent prompt`、`agent call` 和 `pane close` 也接受另一台机器上的目标，写作 `<target>@<machine>`，例如 `reviewer@cpu1` 或 `w2:p1@cpu1`。服务器把这样的请求交给它的中继（连接各台机器服务器的进程），并打印另一台机器的服务器给出的回答。机器名是本服务器自己所在机器的目标在这里处理，如同没有后缀；不带后缀的目标行为不变。没有注册中继时，带机器名的目标以 `relay_not_registered` 失败；中继不认识的机器以 `machine_unknown` 失败，当前未连接的机器以 `machine_offline` 失败。对另一台机器上智能体的 `agent call` 会把调用的通知送回这里的调用方智能体，通知把目标写成 `<target>@<machine>`，所以通知中的命令在这里可以使用。协议见[其他机器上的智能体](/zh-cn/docs/socket-api/#其他机器上的智能体)。这与 `--machine` 不同，后者是在已保存的 SSH 机器上运行整条命令。
+`agent get`、`agent read`、`agent replies`、`agent history`、`agent requests`、`agent answer`、`agent prompt`、`agent call` 和 `pane close` 也接受另一台机器上的目标，写作 `<target>@<machine>`，例如 `reviewer@cpu1` 或 `w2:p1@cpu1`。服务器把这样的请求交给它的中继（连接各台机器服务器的进程），并打印另一台机器的服务器给出的回答。机器名是本服务器自己所在机器的目标在这里处理，如同没有后缀；不带后缀的目标行为不变。没有注册中继时，带机器名的目标以 `relay_not_registered` 失败；中继不认识的机器以 `machine_unknown` 失败，当前未连接的机器以 `machine_offline` 失败。对另一台机器上智能体的 `agent call` 会把调用的通知送回这里的调用方智能体，通知把目标写成 `<target>@<machine>`，所以通知中的命令在这里可以使用。协议见[其他机器上的智能体](/zh-cn/docs/socket-api/#其他机器上的智能体)。这与 `--machine` 不同，后者是在已保存的 SSH 机器上运行整条命令。
 
 `agent list` 列出本服务器的智能体。加上 `--network` 时，它列出中继能到达的每台机器上的智能体，每个都带有 `machine` 字段。
 
@@ -348,6 +349,8 @@ herdr agent explain --file PATH --agent LABEL [--json|--verbose]
 `agent prompt` 遵循当前的 bracketed paste 模式，即使智能体处于 working，也会将文本和延迟的 Enter 作为一次有序提交写入。不带 `--wait` 时，成功只确认写入完成，不代表轮次已经开始。在 Windows 上，Codex 在 Enter 前会收到粘贴边界，因此提交不依赖提示大小；调用方的超时包含提交时间。如果智能体已经是 `blocked`,它不会发送输入,而是返回 `agent_blocked`。使用 `--wait` 时,从其他非 working 状态接受的提示必须在提交后的最多五秒内产生可观察的 `working` 或 `blocked` 状态，否则 Herdr 返回 `agent_prompt_stalled`；如果调用方的超时先到期，则返回普通的 `timeout` 错误。这可防止无关的 `idle`、`done` 或会话变化错误地完成等待。观察到活动后，它会等待请求的第一个稳定状态。它不会跟踪单独的轮次。如果智能体已经处于 working，当前轮次的完成可能满足等待。`--until` 用于缩小匹配状态，不带 `--wait` 时会被拒绝。独立的 `agent wait` 在当前状态匹配时立即返回。两者默认匹配 `idle`、`done` 或 `blocked`；需要 `unknown` 时请明确使用 `--until unknown`。
 
 `idle` 和 `done` 都表示可以接受输入。CLI/API 使用服务器的已查看状态：`done` 表示尚未标记为已查看的 idle；显式 `pane focus` / `agent focus` 会标记目标，读取不会。每个 TUI 客户端独立记录它已显示的完成状态，因此其 Done 标记可能与 CLI 或其他客户端不同。`blocked` 表示 Herdr 识别到审批或提问界面。`unknown` 表示智能体存在但无法可靠分类,不代表工作成功。
+
+`agent history` 以 JSON 按从旧到新的顺序打印智能体当前会话最近的对话，支持 Claude Code、Codex 和 Antigravity CLI 智能体；其他智能体会以 `agent_history_unsupported` 失败，Herdr 没有记录会话 id 的 pane 会以 `no_agent_session` 失败。它读取智能体自己的对话记录文件的末尾：按 Herdr 为 pane 记下的会话 id，在运行服务器的用户的主目录下、该智能体的默认数据目录（`~/.claude/projects`、`~/.codex/sessions`、`~/.gemini/antigravity-cli/brain`）里查找，所以 Herdr 重启后也能用，`/clear` 之后换了新的会话 id 也会读新文件。找不到文件时以 `agent_transcript_not_found` 失败；用 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 等自定义了数据目录的智能体找不到。结果包含智能体类型、会话 id、`last_activity_at`（记录文件最后一次写入的时间）和 `entries`，每条为 `{from, at, text}`。`from` 为 `owner` 表示智能体收到的输入（直接输入的、排队的或由其他工具转入的，Herdr 不区分这些），为 `agent` 表示最终回复。工具调用和结果、注入的文本或系统文本、压缩摘要和中间的说明都不包含。默认返回最近 10 条，`--limit N` 可取 1 到 100。每条文本最多 1000 个字符，被截断时末尾带有说明截掉多少的标记（`truncated: true`）；Antigravity CLI 的输入以一大段固定前言开头，改为截掉开头。Herdr 最多从文件末尾读取 8 MiB；在找够条数之前达到该上限时，返回已找到的条目并带 `incomplete: true`。
 
 `agent call` 把一项任务交给另一个智能体，之后由 Herdr 告诉调用方智能体任务的结果。调用方智能体是 `--to PANE` 所指窗格中的智能体；未指定时，是运行该命令的窗格（`HERDR_PANE_ID`）中的智能体。两者都没有时，命令按用法错误处理。使用 `--machine` 时不会使用 `HERDR_PANE_ID`，因此请传入 `--to`。目标必须处于 `idle` 或 `done`，并且不能运行在调用方窗格中；每个目标同一时间只接受一个调用，正在处理某个轮次或另一个调用的目标会返回 `agent_working`。Herdr 以与 `agent prompt` 相同的方式提交文本，文本到达目标终端后命令即返回。输出是 `agent.call` 的响应，调用 ID 位于 `.result.call_id`，目标位于 `.result.agent`。当目标的轮次结束、目标等待输入以及目标离开时，服务器会在调用方智能体变为 idle 后，向它提交一行以 `[herdr] call <id>` 开头的通知。通知写明目标、状态和下一步要运行的命令，例如读取回复的 `herdr agent replies <target> --after <seq>`；它从不包含回复或请求的内容。`--answer-requests` 会在调用期间为目标打开远程应答（remote answers），调用方即可用 `agent requests` 和 `agent answer` 回答目标的权限请求和提问。CLI 只负责发起调用，通知由服务器投递。通知状态和完整行为见[智能体调用](/zh-cn/docs/agent-automation/#智能体调用)。
 

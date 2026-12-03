@@ -107,7 +107,7 @@ Raw socket method names use dot notation:
 | Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.graphics.info`, `pane.graphics.set`, `pane.graphics.clear`, `pane.graphics.stream`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_agent_reply`, `pane.report_agent_tool_call`, `pane.report_agent_request`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.set_remote_answers`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
-| Agent | `agent.list`, `agent.list_network`, `agent.get`, `agent.replies`, `agent.tool_calls`, `agent.requests`, `agent.answer`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.call`, `agent.deliver_call_notice`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.start_in_new_workspace`, `agent.view.set`, `agent.view.clear` |
+| Agent | `agent.list`, `agent.list_network`, `agent.get`, `agent.replies`, `agent.history`, `agent.tool_calls`, `agent.requests`, `agent.answer`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.call`, `agent.deliver_call_notice`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.start_in_new_workspace`, `agent.view.set`, `agent.view.clear` |
 | Events | `events.subscribe`, `events.wait` |
 | Integrations | `integration.install`, `integration.uninstall` |
 | Plugins | `plugin.link`, `plugin.list`, `plugin.unlink`, `plugin.enable`, `plugin.disable`, `plugin.action.list`, `plugin.action.invoke`, `plugin.log.list`, `plugin.pane.open`, `plugin.pane.focus`, `plugin.pane.close` |
@@ -974,6 +974,41 @@ Use `ttl_ms` for short-lived metadata. It must be between `1` and `86400000` mil
 
 Use `seq` when a hook may send updates out of order. For the same `source`, reports with a sequence number less than or equal to the last accepted sequence are accepted by the API but ignored by the pane state. A pane or workspace accepts sequenced token reports from at most 32 distinct sources during its lifetime; clearing or expiry does not release those source slots.
 
+## Agent conversation history
+
+`agent.history` returns the recent conversation of the agent's current session for Claude Code, Codex, and Antigravity CLI agents. Unlike `agent.replies`, it is not kept in server memory: the server reads the end of the agent's own transcript file on a separate thread, so the server keeps handling other requests meanwhile. The file is found from the session id that Herdr recorded for the pane (`agent_session` in `agent.get`) under the agent's default data directory in the home of the user the server runs as, so a new session id after `/clear` reads the new file, and agents with a custom data directory (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) are not found.
+
+```json
+{"id":"req_7","method":"agent.history","params":{"target":"w1:p1","limit":2}}
+```
+
+`target` resolves like `agent.get`, including the machine-qualified form below. `limit` is optional: 1 to 100, default 10.
+
+```json
+{
+  "id": "req_7",
+  "result": {
+    "type": "agent_history",
+    "agent": { "pane_id": "w1:p1", "agent": "claude", "...": "..." },
+    "history": {
+      "kind": "claude",
+      "session_id": "0c5e9b66-72a5-4c53-8d1a-52d129be308d",
+      "last_activity_at": "2026-12-03T09:21:44Z",
+      "entries": [
+        { "from": "owner", "at": "2026-12-03T09:20:01.512Z", "text": "Fix the login redirect." },
+        { "from": "agent", "at": "2026-12-03T09:21:44.870Z", "text": "Fixed it. See **src/auth.rs**." }
+      ]
+    }
+  }
+}
+```
+
+`kind` is `claude`, `codex`, or `agy`. `last_activity_at` is when the transcript file was last written, in UTC. `entries` are oldest first. `from` is `owner` for an input the agent received, whether typed, queued while the agent was busy, or relayed by another tool, and `agent` for a final reply of a turn. Tool calls and results, injected or system text, compaction summaries (compaction happens inside the same file), subagent records, and intermediate commentary are not entries. `at` is the record's own timestamp and is omitted when the record has none.
+
+Each `text` is cut to 1000 characters. A cut text ends with `... [cut N more characters]` and has `truncated: true`; for Antigravity CLI inputs, whose text starts with a long fixed preamble, the start is cut instead and begins with `[cut N earlier characters] ...`. The server reads at most 8 MiB from the end of the file. When it reaches that bound before it has `limit` entries, it returns the entries found and `incomplete: true`; a shorter conversation that was read completely has no `incomplete` field.
+
+Errors: `invalid_agent_history_limit`, `agent_history_unsupported` (the agent is not Claude Code, Codex, or Antigravity CLI), `no_agent_session` (Herdr has no session id for the pane), `agent_transcript_not_found`, `agent_history_failed` (the file could not be read), and the target errors of `agent.get`.
+
 ## Agent calls
 
 `agent.call` lets one agent hand a task to another and go on with its own work. Herdr submits the task to the target and registers a call between the two agents. Instead of keeping a wait open, the calling agent receives a notice when the target's turn ends, each time the target waits for input, and when the target goes away. The CLI wrapper is `herdr agent call`; see [Agent calls](/docs/agent-automation/#agent-calls) for the workflow.
@@ -1030,7 +1065,7 @@ A target written `<target>@<machine>` names an agent on the machine called `<mac
 
 | Method | Field |
 | --- | --- |
-| `agent.get`, `agent.read`, `agent.replies`, `agent.requests`, `agent.answer`, `agent.prompt`, `agent.call` | `target` |
+| `agent.get`, `agent.read`, `agent.replies`, `agent.history`, `agent.requests`, `agent.answer`, `agent.prompt`, `agent.call` | `target` |
 | `agent.start_in_new_workspace` | `name` |
 | `pane.close` | `pane_id`, for closing the pane of an agent that was started on another machine |
 

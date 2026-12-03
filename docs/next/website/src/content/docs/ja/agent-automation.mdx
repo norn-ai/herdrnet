@@ -160,7 +160,7 @@ herdr agent prompt reviewer@cpu1 "Summarize your progress" --wait
 herdr agent call reviewer@cpu1 "Review the current diff and list risky changes"
 ```
 
-`agent list --network` は、接続されたすべてのマシンのエージェントをそれぞれの `machine` 付きで一覧します。`agent get`、`agent read`、`agent replies`、`agent requests`、`agent answer`、`agent prompt`、`agent call` はマシン名付きのターゲットを受け付けます。リクエストは他のマシンのサーバーに送られ、コマンドはその答えを表示します。
+`agent list --network` は、接続されたすべてのマシンのエージェントをそれぞれの `machine` 付きで一覧します。`agent get`、`agent read`、`agent replies`、`agent history`、`agent requests`、`agent answer`、`agent prompt`、`agent call` はマシン名付きのターゲットを受け付けます。リクエストは他のマシンのサーバーに送られ、コマンドはその答えを表示します。
 
 他のマシンで助手を起動するには、マシン名付きの名前とそのマシン上のディレクトリを渡します:
 

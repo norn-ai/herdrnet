@@ -50,15 +50,40 @@ fn owner_entry(record: &Value) -> Option<RawEntry> {
             return None;
         }
     }
-    let text = record["message"]["content"].as_str()?;
-    if text.trim().is_empty() || starts_with_injected_prefix(text) {
+    let text = owner_text(&record["message"]["content"])?;
+    if text.trim().is_empty() || starts_with_injected_prefix(&text) {
         return None;
     }
     Some(RawEntry {
         from: AgentHistoryFrom::Owner,
         at: timestamp(record),
-        text: text.to_string(),
+        text,
     })
+}
+
+/// The content is a string, or a list of blocks when the input carries an
+/// image. A list with a tool result is not an input.
+fn owner_text(content: &Value) -> Option<String> {
+    if let Some(text) = content.as_str() {
+        return Some(text.to_string());
+    }
+    let blocks = content.as_array()?;
+    if blocks
+        .iter()
+        .any(|block| block["type"].as_str() == Some("tool_result"))
+    {
+        return None;
+    }
+    Some(text_of_blocks(blocks))
+}
+
+fn text_of_blocks(blocks: &[Value]) -> String {
+    blocks
+        .iter()
+        .filter(|block| block["type"].as_str() == Some("text"))
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn starts_with_injected_prefix(text: &str) -> bool {
@@ -74,13 +99,7 @@ fn agent_entry(record: &Value) -> Option<RawEntry> {
     if message["stop_reason"].as_str() != Some("end_turn") {
         return None;
     }
-    let text = message["content"]
-        .as_array()?
-        .iter()
-        .filter(|block| block["type"].as_str() == Some("text"))
-        .filter_map(|block| block["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let text = text_of_blocks(message["content"].as_array()?);
     if text.trim().is_empty() {
         return None;
     }

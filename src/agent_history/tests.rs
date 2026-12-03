@@ -189,6 +189,33 @@ fn claude_leaves_out_records_that_are_not_conversation() {
 }
 
 #[test]
+fn claude_reads_a_typed_input_that_carries_a_pasted_image() {
+    let home = TempHome::new("claude-image");
+    let with_image = json!({"type": "user", "promptSource": "typed", "timestamp": "2026-12-03T01:00:00Z",
+        "origin": {"kind": "human"},
+        "message": {"role": "user", "content": [
+            {"type": "text", "text": "[Image #3] 解答下疑问"},
+            {"type": "image", "source": {"type": "base64", "data": "AAAA"}}]}});
+    let with_tool_result = json!({"type": "user", "promptSource": "typed", "timestamp": "t",
+        "message": {"role": "user", "content": [
+            {"type": "text", "text": "not an input"},
+            {"type": "tool_result", "content": "ok"}]}});
+    let image_only = json!({"type": "user", "promptSource": "typed", "timestamp": "t",
+        "message": {"role": "user", "content": [{"type": "image", "source": {}}]}});
+    home.write_jsonl(
+        &claude_path(SESSION),
+        &[with_image, with_tool_result, image_only],
+    );
+
+    let history = read(&home, TranscriptKind::Claude, SESSION, &options(10));
+
+    assert_eq!(
+        history.entries,
+        vec![owner("[Image #3] 解答下疑问", "2026-12-03T01:00:00Z")]
+    );
+}
+
+#[test]
 fn claude_compaction_in_the_same_file_does_not_hide_later_conversation() {
     let home = TempHome::new("claude-compact");
     let mut summary = claude_user("long summary", "typed", "2026-12-03T02:00:02Z");

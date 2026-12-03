@@ -133,6 +133,8 @@ pub enum Method {
     AgentExplain(AgentTarget),
     #[serde(rename = "agent.replies")]
     AgentReplies(AgentRepliesParams),
+    #[serde(rename = "agent.history")]
+    AgentHistory(AgentHistoryParams),
     #[serde(rename = "agent.tool_calls")]
     AgentToolCalls(AgentToolCallsParams),
     #[serde(rename = "agent.requests")]

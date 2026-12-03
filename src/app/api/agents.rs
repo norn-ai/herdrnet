@@ -2,14 +2,62 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
+use crate::agent_history::{self, ReadOptions, TranscriptKind};
+use crate::agent_resume::AgentSessionRefKind;
 use crate::api::schema::{
-    AgentInfo, AgentPromptParams, AgentRenameParams, AgentRepliesParams, AgentReplyInfo,
-    AgentSendKeysParams, AgentStartParams, AgentTarget, AgentToolCallInfo, AgentToolCallsParams,
-    ErrorBody, PaneReadResult, ResponseResult,
+    AgentHistoryParams, AgentInfo, AgentPromptParams, AgentRenameParams, AgentRepliesParams,
+    AgentReplyInfo, AgentSendKeysParams, AgentStartParams, AgentTarget, AgentToolCallInfo,
+    AgentToolCallsParams, ErrorBody, PaneReadResult, ResponseResult,
 };
 use crate::app::App;
 
 /// An agent target resolved to the pane and terminal that host the agent.
+/// What a blocking transcript read needs, taken from app state so that the
+/// read itself does not touch it.
+struct AgentHistoryPlan {
+    agent: AgentInfo,
+    home: std::path::PathBuf,
+    kind: TranscriptKind,
+    session_id: String,
+    options: ReadOptions,
+}
+
+impl AgentHistoryPlan {
+    fn run(self, id: String) -> String {
+        match agent_history::read_history(&self.home, self.kind, &self.session_id, &self.options) {
+            Ok(history) => encode_success(
+                id,
+                ResponseResult::AgentHistory {
+                    agent: self.agent,
+                    history,
+                },
+            ),
+            Err(agent_history::HistoryError::TranscriptNotFound) => encode_error(
+                id,
+                "agent_transcript_not_found",
+                format!(
+                    "no {} transcript for session {} was found under the home directory of the user running herdr",
+                    self.kind.label(),
+                    self.session_id
+                ),
+            ),
+            Err(agent_history::HistoryError::InvalidSessionId) => encode_error(
+                id,
+                "no_agent_session",
+                "the recorded session id cannot name a transcript file",
+            ),
+            Err(agent_history::HistoryError::Io(err)) => {
+                tracing::warn!(error = %err, kind = self.kind.label(), "failed to read agent transcript");
+                encode_error(
+                    id,
+                    "agent_history_failed",
+                    format!("failed to read the transcript: {err}"),
+                )
+            }
+        }
+    }
+}
+
 pub(super) struct ResolvedAgent {
     pub(super) ws_idx: usize,
     pub(super) pane_id: crate::layout::PaneId,
@@ -121,6 +169,93 @@ impl App {
         )
     }
 
+    /// Reads the recent conversation of the agent's current session from its
+    /// transcript file. The file is read on a separate thread, so the app
+    /// keeps handling events; `respond_to` gets the response when it is done.
+    pub(crate) fn start_agent_history(
+        &mut self,
+        id: String,
+        params: AgentHistoryParams,
+        home: Option<std::path::PathBuf>,
+        respond_to: std::sync::mpsc::Sender<String>,
+    ) {
+        match self.plan_agent_history(&id, &params, home) {
+            Ok(plan) => {
+                std::thread::spawn(move || {
+                    let _ = respond_to.send(plan.run(id));
+                });
+            }
+            Err(response) => {
+                let _ = respond_to.send(response);
+            }
+        }
+    }
+
+    fn plan_agent_history(
+        &mut self,
+        id: &str,
+        params: &AgentHistoryParams,
+        home: Option<std::path::PathBuf>,
+    ) -> Result<AgentHistoryPlan, String> {
+        let limit = match params.limit {
+            None => agent_history::DEFAULT_LIMIT,
+            Some(limit) if (1..=agent_history::MAX_LIMIT as u32).contains(&limit) => limit as usize,
+            Some(_) => {
+                return Err(encode_error(
+                    id.to_string(),
+                    "invalid_agent_history_limit",
+                    format!("limit must be between 1 and {}", agent_history::MAX_LIMIT),
+                ));
+            }
+        };
+        let resolved = self
+            .resolve_agent(&params.target)
+            .map_err(|err| encode_error_body(id.to_string(), err))?;
+        let agent = resolved.agent;
+
+        let session = agent.agent_session.as_ref();
+        let label = session
+            .map(|session| session.agent.as_str())
+            .or(agent.agent.as_deref())
+            .unwrap_or_default();
+        let Some(kind) = TranscriptKind::from_agent_label(label) else {
+            return Err(encode_error(
+                id.to_string(),
+                "agent_history_unsupported",
+                format!(
+                    "agent history is only available for claude, codex and agy agents, not {}",
+                    if label.is_empty() { "this pane" } else { label }
+                ),
+            ));
+        };
+        let session_id = session
+            .filter(|session| session.kind == AgentSessionRefKind::Id)
+            .map(|session| session.value.clone());
+        let Some(session_id) = session_id else {
+            return Err(encode_error(
+                id.to_string(),
+                "no_agent_session",
+                format!(
+                    "herdr has no session id for the {label} agent in this pane; it is recorded when the agent's integration reports it"
+                ),
+            ));
+        };
+        let Some(home) = home else {
+            return Err(encode_error(
+                id.to_string(),
+                "agent_transcript_not_found",
+                "the home directory of the user running herdr is unknown",
+            ));
+        };
+        Ok(AgentHistoryPlan {
+            agent,
+            home,
+            kind,
+            session_id,
+            options: ReadOptions::with_limit(limit),
+        })
+    }
+
     pub(super) fn handle_agent_tool_calls(
         &mut self,
         id: String,
@@ -195,6 +330,15 @@ impl App {
             crate::api::schema::Method::AgentPrompt(params) => params,
             crate::api::schema::Method::AgentCall(params) => {
                 self.start_agent_call(request.id, params, respond_to);
+                return true;
+            }
+            crate::api::schema::Method::AgentHistory(params) => {
+                self.start_agent_history(
+                    request.id,
+                    params,
+                    crate::worktree::home_dir(),
+                    respond_to,
+                );
                 return true;
             }
             _ => return false,
@@ -1350,5 +1494,162 @@ mod tests {
                 Some("shell-pane")
             );
         }
+    }
+
+    fn history_home(name: &str) -> std::path::PathBuf {
+        let home = std::env::temp_dir().join(format!(
+            "herdr-agent-history-app-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    fn report_session(app: &mut App, pane_id: &str, source: &str, agent: &str, session_id: &str) {
+        let response = api_request(
+            app,
+            crate::api::schema::Method::PaneReportAgentSession(
+                crate::api::schema::PaneReportAgentSessionParams {
+                    pane_id: pane_id.into(),
+                    source: source.into(),
+                    agent: agent.into(),
+                    seq: None,
+                    agent_session_id: Some(session_id.into()),
+                    agent_session_path: None,
+                    session_start_source: None,
+                },
+            ),
+        );
+        assert_eq!(response["result"]["type"], "ok", "{response}");
+    }
+
+    fn agent_history(
+        app: &mut App,
+        home: Option<std::path::PathBuf>,
+        target: &str,
+        limit: Option<u32>,
+    ) -> serde_json::Value {
+        let (respond_to, response_rx) = std::sync::mpsc::channel();
+        app.start_agent_history(
+            "req".into(),
+            crate::api::schema::AgentHistoryParams {
+                target: target.into(),
+                limit,
+            },
+            home,
+            respond_to,
+        );
+        let response = response_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("agent history responds");
+        serde_json::from_str(&response).unwrap()
+    }
+
+    #[test]
+    fn agent_history_reads_the_transcript_of_the_recorded_session() {
+        let (mut app, pane_id) = claude_app();
+        let session = "0c5e9b66-72a5-4c53-8d1a-52d129be308d";
+        report_session(&mut app, &pane_id, "herdr:claude", "claude", session);
+        let home = history_home("reads");
+        let transcript = home.join(format!(".claude/projects/-work/{session}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"user","promptSource":"typed","timestamp":"2026-12-03T01:00:00Z","message":{"content":"hello"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-03T01:00:01Z","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"hi"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let response = agent_history(&mut app, Some(home.clone()), &pane_id, None);
+
+        assert_eq!(response["result"]["type"], "agent_history", "{response}");
+        assert_eq!(response["result"]["agent"]["pane_id"], pane_id.as_str());
+        let history = &response["result"]["history"];
+        assert_eq!(history["kind"], "claude");
+        assert_eq!(history["session_id"], session);
+        assert_eq!(
+            history["entries"],
+            serde_json::json!([
+                {"from": "owner", "at": "2026-12-03T01:00:00Z", "text": "hello"},
+                {"from": "agent", "at": "2026-12-03T01:00:01Z", "text": "hi"},
+            ])
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn agent_history_errors_say_what_is_missing() {
+        let (mut app, pane_id) = claude_app();
+        let home = history_home("errors");
+
+        let no_session = agent_history(&mut app, Some(home.clone()), &pane_id, None);
+        assert_eq!(
+            no_session["error"]["code"], "no_agent_session",
+            "{no_session}"
+        );
+
+        report_session(
+            &mut app,
+            &pane_id,
+            "herdr:claude",
+            "claude",
+            "missing-session",
+        );
+        let no_file = agent_history(&mut app, Some(home.clone()), &pane_id, None);
+        assert_eq!(
+            no_file["error"]["code"], "agent_transcript_not_found",
+            "{no_file}"
+        );
+
+        let no_home = agent_history(&mut app, None, &pane_id, None);
+        assert_eq!(
+            no_home["error"]["code"], "agent_transcript_not_found",
+            "{no_home}"
+        );
+
+        for limit in [0, 101] {
+            let bad_limit = agent_history(&mut app, Some(home.clone()), &pane_id, Some(limit));
+            assert_eq!(
+                bad_limit["error"]["code"], "invalid_agent_history_limit",
+                "{bad_limit}"
+            );
+        }
+
+        let unknown = agent_history(&mut app, Some(home.clone()), "no-such-agent", None);
+        assert!(unknown["error"]["code"].is_string(), "{unknown}");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn agent_history_refuses_agents_it_cannot_read() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Pi), AgentState::Idle);
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+        report_session(&mut app, &public_pane_id, "herdr:pi", "pi", "some-session");
+        let home = history_home("unsupported");
+
+        let response = agent_history(&mut app, Some(home.clone()), &public_pane_id, None);
+
+        assert_eq!(
+            response["error"]["code"], "agent_history_unsupported",
+            "{response}"
+        );
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

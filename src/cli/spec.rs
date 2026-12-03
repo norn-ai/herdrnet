@@ -334,6 +334,16 @@ fn agent_command() -> Command {
                 ),
         )
         .subcommand(
+            Command::new("history")
+                .about("Show the recent conversation of an agent's current session")
+                .override_usage("herdr agent history <TARGET> [OPTIONS]")
+                .arg(required("target", "TARGET"))
+                .arg(option("limit", "N").help("How many entries to show, 1 to 100 (default 10)"))
+                .after_help(
+                    "Supported for Claude Code, Codex, and Antigravity CLI agents. Herdr reads the end of the agent's own transcript file for the session id it has recorded for the pane, so the history survives a Herdr restart and does not include earlier sessions. Entries are listed oldest first, each from the owner (the inputs the agent received, typed, queued, or relayed by another tool) or from the agent (its final replies). Tool calls, injected text, and compaction summaries are left out. Each text is cut to 1000 characters and says so. A TARGET@MACHINE target reads the history of an agent on another machine.",
+                ),
+        )
+        .subcommand(
             Command::new("tool-calls")
                 .about("Show the start and end events of an agent's recent tool calls")
                 .override_usage("herdr agent tool-calls <TARGET> [OPTIONS]")
@@ -1370,6 +1380,24 @@ mod tests {
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("Usage: herdr agent replies"), "{output}");
         assert!(output.contains("--after"), "{output}");
+    }
+
+    #[test]
+    fn spec_describes_agent_history() {
+        let cmd = super::command();
+        let history = command_path(&cmd, &["agent", "history"]);
+        assert!(history.get_about().is_some());
+        assert!(has_option(history, "limit"));
+        assert!(history
+            .get_arguments()
+            .any(|arg| arg.get_id() == "target" && arg.is_required_set()));
+
+        let args = ["herdr", "agent", "history", "--help"].map(String::from);
+        let mut output = Vec::new();
+        assert!(super::write_requested_help(&args, &mut output, || {}).unwrap());
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("Usage: herdr agent history"), "{output}");
+        assert!(output.contains("--limit"), "{output}");
     }
 
     #[test]

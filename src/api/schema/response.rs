@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::agents::{
-    AgentInfo, AgentReplyInfo, AgentRequestAnswer, AgentRequestEndReason, AgentRequestInfo,
-    AgentToolCallInfo,
+    AgentHistoryInfo, AgentInfo, AgentReplyInfo, AgentRequestAnswer, AgentRequestEndReason,
+    AgentRequestInfo, AgentToolCallInfo,
 };
 use super::common::{ClientWindowTitleReason, NotificationShowReason};
 use super::events::EventEnvelope;
@@ -117,6 +117,10 @@ pub enum ResponseResult {
     AgentReplies {
         agent: AgentInfo,
         replies: Vec<AgentReplyInfo>,
+    },
+    AgentHistory {
+        agent: AgentInfo,
+        history: AgentHistoryInfo,
     },
     AgentToolCalls {
         agent: AgentInfo,

@@ -33,6 +33,54 @@ pub struct AgentReplyInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentHistoryParams {
+    pub target: String,
+    /// How many entries to return, newest last. Defaults to 10; at most 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Who wrote an entry of an agent's conversation history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentHistoryFrom {
+    /// An input the agent received: typed, queued, or relayed by another tool.
+    Owner,
+    /// A final reply of the agent.
+    Agent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentHistoryEntry {
+    pub from: AgentHistoryFrom,
+    /// Timestamp of the record as the agent wrote it, usually RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    pub text: String,
+    /// The text was cut; the text itself says how much.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub truncated: bool,
+}
+
+/// The recent conversation of an agent's current session, read from the
+/// agent's own transcript file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentHistoryInfo {
+    /// `claude`, `codex` or `agy`.
+    pub kind: String,
+    pub session_id: String,
+    /// When the transcript file was last written, RFC 3339 in UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<String>,
+    /// Oldest first.
+    pub entries: Vec<AgentHistoryEntry>,
+    /// The read bound was reached before `limit` entries were found, so
+    /// older entries may exist.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentToolCallsParams {
     pub target: String,
     /// Return only tool call events with a greater seq.

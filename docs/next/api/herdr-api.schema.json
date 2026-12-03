@@ -1443,6 +1443,26 @@
           ],
           "type": "object"
         },
+        "AgentHistoryParams": {
+          "properties": {
+            "limit": {
+              "description": "How many entries to return, newest last. Defaults to 10; at most 100.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "type": "object"
+        },
         "AgentPromptParams": {
           "properties": {
             "target": {
@@ -6115,6 +6135,22 @@
         {
           "properties": {
             "method": {
+              "const": "agent.history",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentHistoryParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "agent.tool_calls",
               "type": "string"
             },
@@ -7555,6 +7591,83 @@
     },
     "success_response": {
       "$defs": {
+        "AgentHistoryEntry": {
+          "properties": {
+            "at": {
+              "description": "Timestamp of the record as the agent wrote it, usually RFC 3339.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "from": {
+              "$ref": "#/schemas/success_response/$defs/AgentHistoryFrom"
+            },
+            "text": {
+              "type": "string"
+            },
+            "truncated": {
+              "description": "The text was cut; the text itself says how much.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "from",
+            "text"
+          ],
+          "type": "object"
+        },
+        "AgentHistoryFrom": {
+          "description": "Who wrote an entry of an agent's conversation history.",
+          "oneOf": [
+            {
+              "const": "owner",
+              "description": "An input the agent received: typed, queued, or relayed by another tool.",
+              "type": "string"
+            },
+            {
+              "const": "agent",
+              "description": "A final reply of the agent.",
+              "type": "string"
+            }
+          ]
+        },
+        "AgentHistoryInfo": {
+          "description": "The recent conversation of an agent's current session, read from the\nagent's own transcript file.",
+          "properties": {
+            "entries": {
+              "description": "Oldest first.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/AgentHistoryEntry"
+              },
+              "type": "array"
+            },
+            "incomplete": {
+              "description": "The read bound was reached before `limit` entries were found, so\nolder entries may exist.",
+              "type": "boolean"
+            },
+            "kind": {
+              "description": "`claude`, `codex` or `agy`.",
+              "type": "string"
+            },
+            "last_activity_at": {
+              "description": "When the transcript file was last written, RFC 3339 in UTC.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "session_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session_id",
+            "entries"
+          ],
+          "type": "object"
+        },
         "AgentInfo": {
           "properties": {
             "agent": {
@@ -10813,6 +10926,26 @@
                 "type",
                 "agent",
                 "replies"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "agent": {
+                  "$ref": "#/schemas/success_response/$defs/AgentInfo"
+                },
+                "history": {
+                  "$ref": "#/schemas/success_response/$defs/AgentHistoryInfo"
+                },
+                "type": {
+                  "const": "agent_history",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "agent",
+                "history"
               ],
               "type": "object"
             },

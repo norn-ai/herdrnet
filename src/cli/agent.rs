@@ -4,11 +4,12 @@ use crate::api::agent_start::{
 };
 use crate::api::relay::split_machine;
 use crate::api::schema::{
-    AgentAnswerParams, AgentCallParams, AgentPromptParams, AgentPromptWaitOptions, AgentReadParams,
-    AgentRenameParams, AgentRepliesParams, AgentRequestAnswer, AgentRequestDecision,
-    AgentSendKeysParams, AgentStartInNewWorkspaceParams, AgentTarget, AgentToolCallsParams,
-    AgentWaitParams, EmptyParams, ErrorBody, ErrorResponse, Method, PaneRightClickTarget,
-    PaneSplitParams, PaneTarget, ReadFormat, ReadSource, Request, SplitDirection,
+    AgentAnswerParams, AgentCallParams, AgentHistoryParams, AgentPromptParams,
+    AgentPromptWaitOptions, AgentReadParams, AgentRenameParams, AgentRepliesParams,
+    AgentRequestAnswer, AgentRequestDecision, AgentSendKeysParams, AgentStartInNewWorkspaceParams,
+    AgentTarget, AgentToolCallsParams, AgentWaitParams, EmptyParams, ErrorBody, ErrorResponse,
+    Method, PaneRightClickTarget, PaneSplitParams, PaneTarget, ReadFormat, ReadSource, Request,
+    SplitDirection,
 };
 
 /// Sends the requests of `herdr agent start` and similar multi-step commands
@@ -35,6 +36,7 @@ pub(super) fn run_agent_command(args: &[String]) -> std::io::Result<i32> {
         "list" => agent_list(&args[1..]),
         "get" => agent_get(&args[1..]),
         "replies" => agent_replies(&args[1..]),
+        "history" => agent_history(&args[1..]),
         "tool-calls" => agent_tool_calls(&args[1..]),
         "requests" => agent_requests(&args[1..]),
         "answer" => agent_answer(&args[1..]),
@@ -487,6 +489,53 @@ fn agent_replies(args: &[String]) -> std::io::Result<i32> {
     super::print_response(&super::send_request(&Request {
         id: "cli:agent:replies".into(),
         method: Method::AgentReplies(AgentRepliesParams { target, after_seq }),
+    })?)
+}
+
+fn agent_history(args: &[String]) -> std::io::Result<i32> {
+    let usage = "usage: herdr agent history <target> [--limit N]";
+    let args = super::expand_equals_args(args, &["--limit"]);
+    let mut target = None;
+    let mut limit = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--limit" => {
+                let Some(value) = args.get(index + 1) else {
+                    eprintln!("missing value for --limit");
+                    return Ok(2);
+                };
+                match value.parse::<u32>() {
+                    Ok(value) => limit = Some(value),
+                    Err(_) => {
+                        eprintln!("invalid value for --limit: {value}");
+                        return Ok(2);
+                    }
+                }
+                index += 2;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("unknown option: {other}");
+                return Ok(2);
+            }
+            value if target.is_none() => {
+                target = Some(value.to_string());
+                index += 1;
+            }
+            _ => {
+                eprintln!("{usage}");
+                return Ok(2);
+            }
+        }
+    }
+    let Some(target) = target else {
+        eprintln!("{usage}");
+        return Ok(2);
+    };
+
+    super::print_response(&super::send_request(&Request {
+        id: "cli:agent:history".into(),
+        method: Method::AgentHistory(AgentHistoryParams { target, limit }),
     })?)
 }
 
@@ -1409,6 +1458,7 @@ fn print_agent_help() {
     eprintln!("  herdr agent list [--network]");
     eprintln!("  herdr agent get <target>");
     eprintln!("  herdr agent replies <target> [--after SEQ]");
+    eprintln!("  herdr agent history <target> [--limit N]");
     eprintln!("  herdr agent tool-calls <target> [--after SEQ]");
     eprintln!("  herdr agent requests <target>");
     eprintln!("  herdr agent answer <target> <request_id> --decision allow|allow_always|deny [--message TEXT]");

@@ -60,6 +60,36 @@ fn agent_replies_rejects_invalid_arguments_before_contacting_the_server() {
 }
 
 #[test]
+fn agent_history_rejects_invalid_arguments_before_contacting_the_server() {
+    let socket_path = Path::new("/tmp/herdr-cli-agent-history-no-server.sock");
+
+    for (args, expected) in [
+        (vec!["agent", "history"], "usage: herdr agent history"),
+        (
+            vec!["agent", "history", "w1:p1", "--limit", "nope"],
+            "invalid value for --limit: nope",
+        ),
+        (
+            vec!["agent", "history", "w1:p1", "--limit"],
+            "missing value for --limit",
+        ),
+        (
+            vec!["agent", "history", "w1:p1", "--after", "1"],
+            "unknown option: --after",
+        ),
+        (
+            vec!["agent", "history", "w1:p1", "extra"],
+            "usage: herdr agent history",
+        ),
+    ] {
+        let output = run_cli(socket_path, &args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
 fn agent_request_commands_reject_invalid_arguments_before_contacting_the_server() {
     let socket_path = Path::new("/tmp/herdr-cli-agent-requests-no-server.sock");
 

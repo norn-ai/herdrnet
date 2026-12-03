@@ -112,6 +112,7 @@ fn machine_qualified_target(method: &mut Method) -> Option<&mut String> {
         Method::AgentGet(params) | Method::AgentRequests(params) => Some(&mut params.target),
         Method::AgentRead(params) => Some(&mut params.target),
         Method::AgentReplies(params) => Some(&mut params.target),
+        Method::AgentHistory(params) => Some(&mut params.target),
         Method::AgentAnswer(params) => Some(&mut params.target),
         Method::AgentPrompt(params) => Some(&mut params.target),
         Method::AgentCall(params) => Some(&mut params.target),
@@ -478,8 +479,8 @@ impl Drop for PendingReply {
 mod tests {
     use super::*;
     use crate::api::schema::{
-        AgentCallParams, AgentReadParams, AgentTarget, EmptyParams, PaneTarget, ReadFormat,
-        ReadSource,
+        AgentCallParams, AgentHistoryParams, AgentReadParams, AgentTarget, EmptyParams, PaneTarget,
+        ReadFormat, ReadSource,
     };
 
     fn get(target: &str) -> Request {
@@ -553,6 +554,17 @@ mod tests {
         assert!(matches!(
             route(read("reviewer@cpu1"), Some("cpu2")),
             Route::Machine(Forward { request, .. }) if request == read("reviewer")
+        ));
+        let history = |target: &str| Request {
+            id: "history".into(),
+            method: Method::AgentHistory(AgentHistoryParams {
+                target: target.into(),
+                limit: Some(3),
+            }),
+        };
+        assert!(matches!(
+            route(history("reviewer@cpu1"), Some("cpu2")),
+            Route::Machine(Forward { request, .. }) if request == history("reviewer")
         ));
         let close = |pane_id: &str| Request {
             id: "close".into(),

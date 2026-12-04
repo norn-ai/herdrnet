@@ -11,13 +11,28 @@ use tracing::info;
 use crate::api::schema::PaneTarget;
 use crate::detect::AgentState;
 use crate::layout::PaneId;
-use crate::pane::PaneState;
+use crate::terminal::TerminalState;
 use crate::wall_clock::{self, UnixMillis, MILLIS_PER_DAY};
 
 use super::App;
 
 /// How often the sweep runs: a few times an hour, never per render.
 pub(crate) const HIDDEN_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// How soon the sweep runs again when it left panes to close.
+pub(crate) const HIDDEN_IDLE_SWEEP_RETRY: Duration = Duration::from_secs(60);
+
+/// Closing a pane can wait for its process to hang up, so one sweep closes
+/// only a few and does not stall the server loop.
+const MAX_CLOSES_PER_SWEEP: usize = 2;
+
+/// What one sweep did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct IdleSweep {
+    pub closed: usize,
+    /// Panes that are due to close were left for the next sweep.
+    pub more_waiting: bool,
+}
 
 impl App {
     /// Runs the sweep when its deadline has passed and schedules the next one.
@@ -29,8 +44,29 @@ impl App {
         if !due {
             return false;
         }
-        self.next_hidden_idle_sweep = Some(now + HIDDEN_IDLE_SWEEP_INTERVAL);
-        self.close_idle_hidden_panes(wall_clock::now_unix_ms()) > 0
+        self.hand_user_input_to_the_next_session_save();
+        // Wall-clock time on purpose: the limit is days and must survive restarts.
+        let sweep = self.close_idle_hidden_panes(wall_clock::now_unix_ms(), MAX_CLOSES_PER_SWEEP);
+        let wait = if sweep.more_waiting {
+            HIDDEN_IDLE_SWEEP_RETRY
+        } else {
+            HIDDEN_IDLE_SWEEP_INTERVAL
+        };
+        self.next_hidden_idle_sweep = Some(now + wait);
+        sweep.closed > 0
+    }
+
+    /// Input updates its pane's activity time in the runtime, where no save can
+    /// be requested without work for every key. Marking the session here, once
+    /// per sweep tick, lets the time reach disk before a crash costs it.
+    fn hand_user_input_to_the_next_session_save(&mut self) {
+        let mut any_input = false;
+        for runtime in self.terminal_runtimes.values() {
+            any_input |= runtime.take_unsaved_user_input();
+        }
+        if any_input {
+            self.state.mark_session_dirty();
+        }
     }
 
     /// When the loop must wake up to sweep. There is nothing to wait for while
@@ -45,19 +81,25 @@ impl App {
             .flatten()
     }
 
-    /// Closes every pane in a hidden workspace that is not working, not
-    /// blocked, not the callee of a live call, and has had no activity for
-    /// the configured number of days up to `now_ms`. Returns how many panes
-    /// were closed.
-    pub(crate) fn close_idle_hidden_panes(&mut self, now_ms: UnixMillis) -> usize {
+    /// Closes up to `limit` panes in hidden workspaces that are at rest and
+    /// have had no activity for the configured number of days up to `now_ms`.
+    pub(crate) fn close_idle_hidden_panes(
+        &mut self,
+        now_ms: UnixMillis,
+        limit: usize,
+    ) -> IdleSweep {
         let days = self.state.hidden_idle_close_days;
         if days == 0 {
-            return 0;
+            return IdleSweep {
+                closed: 0,
+                more_waiting: false,
+            };
         }
         let idle_since = now_ms - i64::from(days) * MILLIS_PER_DAY;
         let candidates = self.hidden_panes_without_activity_since(idle_since);
+        let more_waiting = candidates.len() > limit;
         let mut closed = 0;
-        for pane_id in candidates {
+        for pane_id in candidates.into_iter().take(limit) {
             if self.close_idle_hidden_pane(pane_id) {
                 closed += 1;
             }
@@ -65,33 +107,61 @@ impl App {
         if closed > 0 {
             info!(closed, days, "closed hidden agents that stayed idle");
         }
-        closed
+        IdleSweep {
+            closed,
+            more_waiting,
+        }
     }
 
     fn hidden_panes_without_activity_since(&self, idle_since: UnixMillis) -> Vec<PaneId> {
         let first_hidden = self.state.visible_workspace_count();
-        self.state.workspaces[first_hidden..]
-            .iter()
-            .flat_map(|workspace| workspace.tabs.iter())
-            .flat_map(|tab| tab.panes.iter())
-            .filter(|(pane_id, pane)| {
-                self.pane_is_at_rest(**pane_id, pane) && self.last_activity_ms(pane) <= idle_since
-            })
-            .map(|(pane_id, _)| *pane_id)
-            .collect()
+        let mut candidates = Vec::new();
+        for (ws_idx, workspace) in self.state.workspaces.iter().enumerate().skip(first_hidden) {
+            for tab in &workspace.tabs {
+                for (&pane_id, pane) in &tab.panes {
+                    let last_activity = self.last_activity_ms(pane);
+                    if last_activity <= idle_since
+                        && self.pane_is_at_rest(pane_id, pane)
+                        && !self.close_would_take_a_worktree_group(ws_idx, pane_id)
+                    {
+                        candidates.push(pane_id);
+                    }
+                }
+            }
+        }
+        candidates
     }
 
-    /// Whether the pane can be closed without losing work in progress.
-    fn pane_is_at_rest(&self, pane_id: PaneId, pane: &PaneState) -> bool {
+    /// Whether the pane can be closed without losing work in progress. An
+    /// agent that reports Unknown may be waiting for a signal Herdr lost, for
+    /// example after a live handoff, so only a known idle agent or a pane
+    /// without any agent counts.
+    fn pane_is_at_rest(&self, pane_id: PaneId, pane: &crate::pane::PaneState) -> bool {
         let Some(terminal) = self.state.terminals.get(&pane.attached_terminal_id) else {
             return false;
         };
-        let working = matches!(terminal.state, AgentState::Working | AgentState::Blocked);
-        !working && self.state.agent_call_of_callee(pane_id).is_none()
+        if self.state.agent_call_of_callee(pane_id).is_some() {
+            return false;
+        }
+        match terminal.state {
+            AgentState::Idle => true,
+            AgentState::Unknown => terminal_has_no_agent(terminal),
+            AgentState::Working | AgentState::Blocked => false,
+        }
+    }
+
+    /// Closing the last pane of a worktree parent closes the linked
+    /// workspaces too when closing needs no confirmation. The sweep must not
+    /// close anything but the pane it chose.
+    fn close_would_take_a_worktree_group(&self, ws_idx: usize, pane_id: PaneId) -> bool {
+        self.state.close_pane_would_close_workspace(ws_idx, pane_id)
+            && self
+                .state
+                .workspace_close_would_close_worktree_group(ws_idx)
     }
 
     /// The later of the pane's own activity time and its last input.
-    fn last_activity_ms(&self, pane: &PaneState) -> UnixMillis {
+    fn last_activity_ms(&self, pane: &crate::pane::PaneState) -> UnixMillis {
         let last_input = self
             .terminal_runtimes
             .get(&pane.attached_terminal_id)
@@ -100,18 +170,21 @@ impl App {
     }
 
     fn close_idle_hidden_pane(&mut self, pane_id: PaneId) -> bool {
-        let Some(public_id) = self
-            .find_pane(pane_id)
-            .and_then(|(ws_idx, _)| self.public_pane_id(ws_idx, pane_id))
-        else {
+        let Some((ws_idx, public_id)) = self.find_pane(pane_id).and_then(|(ws_idx, _)| {
+            self.public_pane_id(ws_idx, pane_id)
+                .map(|public_id| (ws_idx, public_id))
+        }) else {
             return false;
         };
-        match self.close_pane(
-            public_id.clone(),
-            &PaneTarget {
-                pane_id: public_id.clone(),
-            },
-        ) {
+        // Closing other panes in this sweep may have made this one the last.
+        if self.close_would_take_a_worktree_group(ws_idx, pane_id) {
+            info!(pane = %public_id, "kept the last idle pane of a worktree group");
+            return false;
+        }
+        let target = PaneTarget {
+            pane_id: public_id.clone(),
+        };
+        match self.close_pane(public_id.clone(), &target) {
             Ok(()) => true,
             Err(response) => {
                 info!(pane = %public_id, %response, "skipped closing an idle hidden pane");
@@ -119,6 +192,14 @@ impl App {
             }
         }
     }
+}
+
+/// A shell, or a pane whose agent has exited: nothing was ever detected in it.
+fn terminal_has_no_agent(terminal: &TerminalState) -> bool {
+    terminal.detected_agent.is_none()
+        && terminal.effective_agent_label().is_none()
+        && terminal.agent_name.is_none()
+        && terminal.managed_agent_kind().is_none()
 }
 
 #[cfg(test)]
@@ -197,7 +278,30 @@ mod tests {
         fixture
     }
 
+    /// Runs a sweep that may close any number of panes; returns how many it closed.
+    fn close_all(app: &mut App, now_ms: UnixMillis) -> usize {
+        app.close_idle_hidden_panes(now_ms, usize::MAX).closed
+    }
+
+    /// Makes the pane look like a plain shell: no agent was ever detected.
+    fn make_plain_shell(f: &mut Fixture, pane_id: PaneId) {
+        let terminal = f.terminal_mut(pane_id);
+        terminal.detected_agent = None;
+        terminal.state = AgentState::Unknown;
+    }
+
     impl Fixture {
+        fn terminal_mut(&mut self, pane_id: PaneId) -> &mut crate::terminal::TerminalState {
+            let terminal_id = self
+                .app
+                .find_pane(pane_id)
+                .unwrap()
+                .1
+                .attached_terminal_id
+                .clone();
+            self.app.state.terminals.get_mut(&terminal_id).unwrap()
+        }
+
         fn report_state(&mut self, pane_id: PaneId, state: AgentState) {
             self.app.handle_internal_event(AppEvent::StateChanged {
                 pane_id,
@@ -233,7 +337,7 @@ mod tests {
     fn an_idle_pane_in_a_hidden_workspace_is_closed_after_the_configured_days() {
         let mut f = fixture();
 
-        let closed = f.app.close_idle_hidden_panes(days_after_start(3));
+        let closed = close_all(&mut f.app, days_after_start(3));
 
         assert_eq!(
             closed, 2,
@@ -247,7 +351,7 @@ mod tests {
     fn a_pane_that_is_younger_than_the_configured_days_stays() {
         let mut f = fixture();
 
-        let closed = f.app.close_idle_hidden_panes(days_after_start(3) - 1);
+        let closed = close_all(&mut f.app, days_after_start(3) - 1);
 
         assert_eq!(closed, 0);
         assert!(f.is_open(f.idle));
@@ -258,15 +362,15 @@ mod tests {
         let mut f = fixture();
         f.app.state.hidden_idle_close_days = 10;
 
-        assert_eq!(f.app.close_idle_hidden_panes(days_after_start(9)), 0);
-        assert_eq!(f.app.close_idle_hidden_panes(days_after_start(10)), 2);
+        assert_eq!(close_all(&mut f.app, days_after_start(9)), 0);
+        assert_eq!(close_all(&mut f.app, days_after_start(10)), 2);
     }
 
     #[test]
     fn working_and_blocked_panes_stay_however_old_they_are() {
         let mut f = fixture();
 
-        f.app.close_idle_hidden_panes(days_after_start(300));
+        close_all(&mut f.app, days_after_start(300));
 
         assert!(f.is_open(f.working));
         assert!(f.is_open(f.blocked));
@@ -278,7 +382,7 @@ mod tests {
         let mut f = fixture();
         f.call_the_callee();
 
-        f.app.close_idle_hidden_panes(days_after_start(300));
+        close_all(&mut f.app, days_after_start(300));
 
         assert!(f.is_open(f.callee));
         assert!(!f.is_open(f.idle));
@@ -288,7 +392,7 @@ mod tests {
     fn a_pane_in_a_visible_workspace_is_never_closed() {
         let mut f = fixture();
 
-        f.app.close_idle_hidden_panes(days_after_start(300));
+        close_all(&mut f.app, days_after_start(300));
 
         assert!(f.is_open(f.visible_pane));
     }
@@ -298,7 +402,7 @@ mod tests {
         let mut f = fixture();
         f.app.state.hidden_idle_close_days = 0;
 
-        assert_eq!(f.app.close_idle_hidden_panes(days_after_start(10_000)), 0);
+        assert_eq!(close_all(&mut f.app, days_after_start(10_000)), 0);
         assert!(f.is_open(f.idle));
     }
 
@@ -309,10 +413,10 @@ mod tests {
         f.report_state(f.idle, AgentState::Working);
         f.report_state(f.idle, AgentState::Idle);
 
-        f.app.close_idle_hidden_panes(days_after_start(3));
+        close_all(&mut f.app, days_after_start(3));
         assert!(f.is_open(f.idle));
 
-        f.app.close_idle_hidden_panes(days_after_start(5));
+        close_all(&mut f.app, days_after_start(5));
         assert!(!f.is_open(f.idle));
     }
 
@@ -339,10 +443,10 @@ mod tests {
             .try_send_bytes(Bytes::from_static(b"hello"))
             .unwrap();
 
-        f.app.close_idle_hidden_panes(days_after_start(3));
+        close_all(&mut f.app, days_after_start(3));
         assert!(f.is_open(f.idle));
 
-        f.app.close_idle_hidden_panes(days_after_start(5));
+        close_all(&mut f.app, days_after_start(5));
         assert!(!f.is_open(f.idle));
     }
 
@@ -354,7 +458,7 @@ mod tests {
         f.report_state(f.working, AgentState::Idle);
         f.report_state(f.blocked, AgentState::Idle);
 
-        let closed = f.app.close_idle_hidden_panes(days_after_start(1));
+        let closed = close_all(&mut f.app, days_after_start(1));
 
         assert_eq!(closed, 4);
         assert_eq!(f.app.state.workspaces.len(), 1);
@@ -380,7 +484,7 @@ mod tests {
         f.app.state.hidden_idle_close_days = 1;
         let before = f.app.state.workspaces.len();
 
-        f.app.close_idle_hidden_panes(days_after_start(1));
+        close_all(&mut f.app, days_after_start(1));
 
         assert_eq!(f.app.state.workspaces.len(), before);
         let remaining = f.app.state.workspaces[hidden].tabs[0].panes.len();
@@ -407,7 +511,7 @@ mod tests {
         let mut f = fixture();
         let before = f.app.event_hub.current_sequence();
 
-        f.app.close_idle_hidden_panes(days_after_start(3));
+        close_all(&mut f.app, days_after_start(3));
 
         let closed_events = f
             .app
@@ -469,6 +573,178 @@ mod tests {
             f.app
                 .next_headless_loop_deadline_with_git_refresh(now, false, false),
             f.app.next_hidden_idle_sweep
+        );
+    }
+
+    fn linked_visible_workspace_for_the_parent_worktree(f: &mut Fixture) -> usize {
+        let mut linked = Workspace::test_new("linked");
+        linked.worktree_space = Some(worktree_space(true));
+        f.app.state.workspaces.insert(0, linked);
+        f.app.state.ensure_test_terminals();
+        let hidden = f.app.state.workspaces.len() - 1;
+        f.app.state.workspaces[hidden].worktree_space = Some(worktree_space(false));
+        f.report_state(f.working, AgentState::Idle);
+        f.report_state(f.blocked, AgentState::Idle);
+        f.app.state.hidden_idle_close_days = 1;
+        hidden
+    }
+
+    #[test]
+    fn the_last_pane_of_a_worktree_parent_never_takes_its_linked_workspaces_along() {
+        for confirm_close in [true, false] {
+            let mut f = fixture();
+            let hidden = linked_visible_workspace_for_the_parent_worktree(&mut f);
+            f.app.state.confirm_close = confirm_close;
+            let linked_pane = f.app.state.workspaces[0].tabs[0].root_pane;
+            f.report_state(linked_pane, AgentState::Working);
+
+            close_all(&mut f.app, days_after_start(1));
+
+            let message = format!("confirm_close = {confirm_close}");
+            assert_eq!(f.app.state.workspaces.len(), 3, "{message}");
+            assert!(f.is_open(linked_pane), "{message}");
+            assert_eq!(
+                f.app.state.workspaces[hidden].tabs[0].panes.len(),
+                1,
+                "the last pane of the parent stays: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_agent_whose_state_is_unknown_is_not_closed_but_a_plain_shell_is() {
+        let mut f = fixture();
+        // After a live handoff an agent can report nothing until its next signal.
+        f.terminal_mut(f.idle).state = AgentState::Unknown;
+        f.terminal_mut(f.idle).agent_name = Some("helper".into());
+        let callee = f.callee;
+        make_plain_shell(&mut f, callee);
+
+        close_all(&mut f.app, days_after_start(3));
+
+        assert!(f.is_open(f.idle), "an agent in Unknown state stays");
+        assert!(!f.is_open(f.callee), "a shell without an agent is closed");
+    }
+
+    #[test]
+    fn an_agent_that_is_still_detected_but_reports_unknown_is_not_closed() {
+        let mut f = fixture();
+        f.terminal_mut(f.idle).state = AgentState::Unknown;
+
+        close_all(&mut f.app, days_after_start(3));
+
+        assert!(f.is_open(f.idle));
+    }
+
+    #[tokio::test]
+    async fn input_reaches_the_next_session_save_through_the_sweep_tick() {
+        let mut f = fixture();
+        let terminal_id = f
+            .app
+            .find_pane(f.idle)
+            .unwrap()
+            .1
+            .attached_terminal_id
+            .clone();
+        let (runtime, _input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        f.app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        let due = f.app.next_hidden_idle_sweep.unwrap();
+        f.app.state.session_dirty = false;
+
+        f.app.run_hidden_idle_sweep_if_due(due);
+        assert!(!f.app.state.session_dirty, "no input, nothing to save");
+
+        let runtime = f.app.terminal_runtimes.get(&terminal_id).unwrap();
+        runtime.try_send_bytes(Bytes::from_static(b"x")).unwrap();
+        let due = f.app.next_hidden_idle_sweep.unwrap();
+        f.app.run_hidden_idle_sweep_if_due(due);
+        assert!(f.app.state.session_dirty);
+
+        f.app.state.session_dirty = false;
+        let due = f.app.next_hidden_idle_sweep.unwrap();
+        f.app.run_hidden_idle_sweep_if_due(due);
+        assert!(
+            !f.app.state.session_dirty,
+            "the input was already handed to a save"
+        );
+    }
+
+    #[tokio::test]
+    async fn text_that_herdr_types_by_itself_is_not_activity() {
+        let mut f = fixture();
+        let terminal_id = f
+            .app
+            .find_pane(f.idle)
+            .unwrap()
+            .1
+            .attached_terminal_id
+            .clone();
+        let (runtime, _input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        f.app.terminal_runtimes.insert(terminal_id, runtime);
+
+        wall_clock::set_for_test(days_after_start(2));
+        let terminal_id = f
+            .app
+            .find_pane(f.idle)
+            .unwrap()
+            .1
+            .attached_terminal_id
+            .clone();
+        let runtime = f.app.terminal_runtimes.get(&terminal_id).unwrap();
+        runtime
+            .try_send_herdr_bytes(Bytes::from_static(b"codex resume\r"))
+            .unwrap();
+
+        assert_eq!(runtime.last_user_input_ms(), None);
+        assert_eq!(close_all(&mut f.app, days_after_start(3)), 2);
+    }
+
+    fn add_idle_hidden_panes(f: &mut Fixture, count: usize) {
+        for _ in 0..count {
+            let pane = f.app.state.workspaces[1].test_split(Direction::Horizontal);
+            f.app.state.ensure_test_terminals();
+            f.report_state(pane, AgentState::Idle);
+        }
+    }
+
+    #[test]
+    fn one_sweep_closes_only_a_few_panes_and_reports_that_more_wait() {
+        let mut f = fixture();
+        add_idle_hidden_panes(&mut f, 3);
+
+        let first = f.app.close_idle_hidden_panes(days_after_start(3), 2);
+        assert_eq!((first.closed, first.more_waiting), (2, true));
+
+        let second = f.app.close_idle_hidden_panes(days_after_start(3), 2);
+        assert_eq!((second.closed, second.more_waiting), (2, true));
+
+        let third = f.app.close_idle_hidden_panes(days_after_start(3), 2);
+        assert_eq!((third.closed, third.more_waiting), (1, false));
+    }
+
+    #[test]
+    fn the_scheduled_sweep_comes_back_soon_while_panes_wait_to_be_closed() {
+        let mut f = fixture();
+        add_idle_hidden_panes(&mut f, 3);
+        wall_clock::set_for_test(days_after_start(3));
+        let due = f.app.next_hidden_idle_sweep.unwrap();
+
+        f.app.run_hidden_idle_sweep_if_due(due);
+
+        assert_eq!(
+            f.app.next_hidden_idle_sweep,
+            Some(due + HIDDEN_IDLE_SWEEP_RETRY)
+        );
+        let due = f.app.next_hidden_idle_sweep.unwrap();
+        f.app.run_hidden_idle_sweep_if_due(due);
+        f.app
+            .run_hidden_idle_sweep_if_due(f.app.next_hidden_idle_sweep.unwrap());
+        assert_eq!(
+            f.app
+                .next_hidden_idle_sweep
+                .map(|next| next > due + HIDDEN_IDLE_SWEEP_RETRY),
+            Some(true),
+            "once nothing waits the regular interval applies"
         );
     }
 }

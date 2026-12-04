@@ -1354,6 +1354,8 @@ pub struct PaneRuntime {
     pending_release: Arc<Mutex<Option<PendingAgentRelease>>>,
     /// When user input last reached the pane, in unix milliseconds. Zero means never.
     last_user_input_ms: AtomicI64,
+    /// User input arrived since the last time the session was marked for saving.
+    user_input_unsaved: AtomicBool,
     preserve_processes_on_drop: bool,
     // Task handles for deterministic shutdown
     compression: TerminalCompressionTask,
@@ -2512,6 +2514,7 @@ impl PaneRuntime {
             detect_reset_notify,
             pending_release,
             last_user_input_ms: AtomicI64::new(0),
+            user_input_unsaved: AtomicBool::new(false),
             preserve_processes_on_drop: true,
             compression,
             detect_handle: Some(detect_handle),
@@ -3108,6 +3111,7 @@ impl PaneRuntime {
             detect_reset_notify,
             pending_release,
             last_user_input_ms: AtomicI64::new(0),
+            user_input_unsaved: AtomicBool::new(false),
             preserve_processes_on_drop: false,
             compression,
             detect_handle,
@@ -3477,17 +3481,34 @@ impl PaneRuntime {
             .encode_terminal_key(key, self.keyboard_protocol())
     }
 
+    /// Sends input from a person or an API caller. It counts as activity.
     pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
-        let sent = self.io.try_send_bytes(bytes);
+        let sent = self.try_send_herdr_bytes(bytes);
         if sent.is_ok() {
             self.record_user_input();
         }
         sent
     }
 
+    /// Sends bytes that Herdr types by itself, such as a resume command. It is
+    /// not activity.
+    pub fn try_send_herdr_bytes(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.io.try_send_bytes(bytes)
+    }
+
     fn record_user_input(&self) {
         self.last_user_input_ms
             .store(crate::wall_clock::now_unix_ms(), Ordering::Release);
+        self.user_input_unsaved.store(true, Ordering::Release);
+    }
+
+    /// Whether user input arrived since the last call. Used to hand the new
+    /// activity time to a session save without touching the session per key.
+    pub fn take_unsaved_user_input(&self) -> bool {
+        self.user_input_unsaved.swap(false, Ordering::AcqRel)
     }
 
     /// When user input last reached this pane, if it ever did.
@@ -3840,6 +3861,7 @@ impl PaneRuntime {
                 detect_reset_notify: Arc::new(Notify::new()),
                 pending_release: Arc::new(Mutex::new(None)),
                 last_user_input_ms: AtomicI64::new(0),
+                user_input_unsaved: AtomicBool::new(false),
                 preserve_processes_on_drop: true,
                 compression,
                 detect_handle: Some(tokio::spawn(async {}).abort_handle()),
@@ -5056,6 +5078,7 @@ mod tests {
             detect_reset_notify: Arc::new(Notify::new()),
             pending_release: Arc::new(Mutex::new(None)),
             last_user_input_ms: AtomicI64::new(0),
+            user_input_unsaved: AtomicBool::new(false),
             preserve_processes_on_drop: true,
             compression,
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
@@ -5096,6 +5119,7 @@ mod tests {
             detect_reset_notify: Arc::new(Notify::new()),
             pending_release: Arc::new(Mutex::new(None)),
             last_user_input_ms: AtomicI64::new(0),
+            user_input_unsaved: AtomicBool::new(false),
             preserve_processes_on_drop: true,
             compression,
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),

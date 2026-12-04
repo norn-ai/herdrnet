@@ -466,6 +466,17 @@ impl TerminalRuntime {
         self.0.last_user_input_ms()
     }
 
+    pub fn take_unsaved_user_input(&self) -> bool {
+        self.0.take_unsaved_user_input()
+    }
+
+    pub fn try_send_herdr_bytes(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.0.try_send_herdr_bytes(bytes)
+    }
+
     pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         self.0.try_send_bytes(bytes)
     }

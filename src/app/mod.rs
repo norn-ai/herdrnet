@@ -19,6 +19,7 @@ pub(crate) use api_helpers::limit_snapshot_lines;
 mod creation;
 mod custom_commands;
 mod git_refresh;
+mod hidden_idle;
 mod ids;
 pub(crate) mod pane_graphics;
 mod popup;
@@ -140,6 +141,8 @@ pub struct App {
     agent_request_waiters: std::collections::BTreeMap<u64, api::AgentRequestWaiter>,
     pub(crate) next_auto_update_check: Option<Instant>,
     pub(crate) next_agent_manifest_update_check: Option<Instant>,
+    /// When the next sweep for idle agents in hidden workspaces runs.
+    pub(crate) next_hidden_idle_sweep: Option<Instant>,
     pub(crate) update_version_check_enabled: bool,
     pub(crate) update_manifest_check_enabled: bool,
     pub(crate) loaded_host_cursor: crate::config::HostCursorModeConfig,
@@ -466,6 +469,7 @@ impl App {
             should_quit: false,
             request_client_config_reload: false,
             worktree_directory,
+            hidden_idle_close_days: config.hidden_idle_close_days(),
             latest_release_notes,
             product_announcement: startup_product_announcement.map(|announcement| {
                 state::ProductAnnouncementState {
@@ -610,6 +614,7 @@ impl App {
                 .then_some(Instant::now() + AUTO_UPDATE_CHECK_INTERVAL),
             next_agent_manifest_update_check: manifest_check_enabled
                 .then_some(Instant::now() + AUTO_UPDATE_CHECK_INTERVAL),
+            next_hidden_idle_sweep: Some(Instant::now() + hidden_idle::HIDDEN_IDLE_SWEEP_INTERVAL),
             update_version_check_enabled: config.update.version_check,
             update_manifest_check_enabled: config.update.manifest_check,
             loaded_host_cursor: config.ui.host_cursor,
@@ -953,6 +958,14 @@ impl App {
             self.state.default_shell = config.terminal.default_shell.clone();
             self.state.shell_mode = config.terminal.shell_mode;
             self.state.new_terminal_cwd = config.terminal.new_cwd.clone();
+        }
+
+        if !invalid_section("session") {
+            if let Some(diagnostic) = config.invalid_hidden_idle_close_days_diagnostic() {
+                diagnostics.push(format!("{diagnostic}; keeping current [session] settings"));
+            } else {
+                self.state.hidden_idle_close_days = config.hidden_idle_close_days();
+            }
         }
 
         if !invalid_section("worktrees") {
@@ -1756,6 +1769,33 @@ mod tests {
         assert_eq!(toast.kind, crate::app::state::ToastKind::UpdateInstalled);
         assert_eq!(toast.title, "reloaded config");
         assert_eq!(toast.context, "using config.toml");
+
+        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn reload_config_applies_hidden_idle_close_days_and_keeps_the_old_value_when_out_of_range() {
+        let _guard = config_env_lock().lock().unwrap();
+        let path = temp_config_path("reload-config-hidden-idle-close-days");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
+        let mut app = test_app();
+        assert_eq!(app.state.hidden_idle_close_days, 3);
+
+        std::fs::write(&path, "[session]\nhidden_idle_close_days = 7\n").unwrap();
+        let report = app.reload_config();
+        assert_eq!(report.status, crate::config::ConfigReloadStatus::Applied);
+        assert_eq!(app.state.hidden_idle_close_days, 7);
+
+        std::fs::write(&path, "[session]\nhidden_idle_close_days = 366\n").unwrap();
+        let report = app.reload_config();
+        assert_eq!(report.status, crate::config::ConfigReloadStatus::Partial);
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.contains("hidden_idle_close_days")));
+        assert_eq!(app.state.hidden_idle_close_days, 7);
 
         std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

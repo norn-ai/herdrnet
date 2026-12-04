@@ -60,6 +60,7 @@ mod terminal_notify;
 mod terminal_theme;
 mod ui;
 mod update;
+mod wall_clock;
 mod workspace;
 mod worktree;
 
@@ -394,6 +395,12 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Resume supported AI-agent panes into their native conversation sessions after
 # a Herdr server restart. Requires official integrations that report session refs.
 # resume_agents_on_restore = true
+#
+# Close a pane in a hidden workspace after this many days without activity
+# (a state change, input sent to it, or being shown). Panes whose agent is
+# working, blocked, unknown or answering a call are kept. 0 never closes them.
+# Allowed: 0 to 365.
+# hidden_idle_close_days = 3
 
 [remote]
 # Whether herdr manages the ssh config used for `herdr --remote`.

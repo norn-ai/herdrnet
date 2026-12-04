@@ -503,6 +503,9 @@ impl AppState {
         let destination = self.workspace_insert_index(hidden, self.workspaces.len());
         self.workspaces.insert(destination, workspace);
         self.restore_workspace_positions(active.as_deref(), selected.as_deref());
+        if !hidden {
+            self.record_workspace_shown(&workspace_id);
+        }
         if hidden {
             if active.as_deref() == Some(&workspace_id) {
                 self.active = self.nearest_visible_workspace(index);
@@ -524,6 +527,22 @@ impl AppState {
         self.keep_workspace_focus_visible();
         self.mark_session_dirty();
         destination
+    }
+
+    /// Showing a workspace is activity for every pane in it, so that a workspace
+    /// that was just looked at is not closed as idle when it is hidden again.
+    fn record_workspace_shown(&mut self, workspace_id: &str) {
+        let now_ms = crate::wall_clock::now_unix_ms();
+        let Some(workspace) = self.workspaces.iter_mut().find(|ws| ws.id == workspace_id) else {
+            return;
+        };
+        for pane in workspace
+            .tabs
+            .iter_mut()
+            .flat_map(|tab| tab.panes.values_mut())
+        {
+            pane.record_activity(now_ms);
+        }
     }
 
     pub fn switch_workspace(&mut self, idx: usize) -> usize {
@@ -2004,6 +2023,16 @@ impl AppState {
             .iter_mut()
             .find_map(|tab| tab.panes.get_mut(&pane_id))?;
 
+        // A first detection, as after a restart or a handoff, is Herdr's doing.
+        let state_changed_between_known_states = change.previous_state != change.state
+            && change.previous_state != AgentState::Unknown
+            && change.state != AgentState::Unknown;
+        if state_changed_between_known_states {
+            pane.record_activity(crate::wall_clock::now_unix_ms());
+            // The pane borrows `self.workspaces`, so set the flag directly.
+            self.session_dirty = true;
+        }
+
         if change.state != AgentState::Idle {
             pane.seen = true;
         } else if !suppress_completion && is_completion_transition(change) {
@@ -3210,6 +3239,61 @@ mod tests {
         assert_eq!(state.workspaces.len(), 1);
         state.assert_invariants_for_test();
     }
+    #[test]
+    fn a_state_change_between_known_states_records_pane_activity_and_marks_the_session() {
+        crate::wall_clock::set_for_test(1_000);
+        let mut state = app_with_workspaces(&["test"]);
+        let pane_id = *state.workspaces[0].panes.keys().next().unwrap();
+        let activity = |state: &AppState| {
+            state.workspaces[0]
+                .pane_state(pane_id)
+                .unwrap()
+                .last_activity_ms
+        };
+        let report = |state: &mut AppState, agent_state: AgentState| {
+            state.handle_app_event(AppEvent::StateChanged {
+                pane_id,
+                agent: Some(Agent::Pi),
+                state: agent_state,
+                visible_blocker: false,
+                visible_working: false,
+                input_open: false,
+                process_exited: false,
+                observed_at: std::time::Instant::now(),
+            });
+        };
+
+        // The first detection after a start or a handoff is Herdr's own doing.
+        crate::wall_clock::set_for_test(10_000);
+        report(&mut state, AgentState::Idle);
+        assert_eq!(activity(&state), 1_000);
+
+        state.session_dirty = false;
+        crate::wall_clock::set_for_test(20_000);
+        report(&mut state, AgentState::Working);
+        assert_eq!(activity(&state), 20_000);
+        assert!(state.session_dirty, "the new time must reach the next save");
+
+        crate::wall_clock::set_for_test(30_000);
+        report(&mut state, AgentState::Working);
+        assert_eq!(activity(&state), 20_000);
+    }
+
+    #[test]
+    fn showing_a_hidden_workspace_counts_as_activity_for_every_pane_in_it() {
+        crate::wall_clock::set_for_test(1_000);
+        let mut state = app_with_workspaces(&["a", "b"]);
+        let split = state.workspaces[1].test_split(ratatui::layout::Direction::Horizontal);
+        state.set_workspace_hidden(1, true);
+
+        crate::wall_clock::set_for_test(50_000);
+        let index = state.switch_workspace(1);
+
+        let panes = &state.workspaces[index].tabs[0].panes;
+        assert!(panes.contains_key(&split));
+        assert!(panes.values().all(|pane| pane.last_activity_ms == 50_000));
+    }
+
     #[test]
     fn state_changed_updates_pane() {
         let mut state = app_with_workspaces(&["test"]);

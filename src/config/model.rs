@@ -268,12 +268,16 @@ pub struct SessionConfig {
     /// Resume supported AI-agent panes into their native conversation sessions
     /// when restoring a Herdr session. Default: true.
     pub resume_agents_on_restore: bool,
+    /// Days of inactivity after which an idle pane in a hidden workspace is
+    /// closed. 0 never closes them. Allowed range: 0 to 365. Default: 3.
+    pub hidden_idle_close_days: u32,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             resume_agents_on_restore: true,
+            hidden_idle_close_days: crate::config::DEFAULT_HIDDEN_IDLE_CLOSE_DAYS,
         }
     }
 }
@@ -1404,6 +1408,54 @@ resume_agents_on_restore = false
 "#;
         let config: Config = toml::from_str(toml).unwrap();
         assert!(!config.session.resume_agents_on_restore);
+    }
+
+    #[test]
+    fn hidden_idle_close_days_defaults_to_three_and_parses() {
+        assert_eq!(Config::default().session.hidden_idle_close_days, 3);
+
+        let config: Config = toml::from_str("[session]\nhidden_idle_close_days = 10\n").unwrap();
+        assert_eq!(config.session.hidden_idle_close_days, 10);
+    }
+
+    #[test]
+    fn hidden_idle_close_days_accepts_zero_to_one_year_and_rejects_more() {
+        let diagnostic_for = |days: u32| {
+            let mut config = Config::default();
+            config.session.hidden_idle_close_days = days;
+            config.invalid_hidden_idle_close_days_diagnostic()
+        };
+
+        assert_eq!(diagnostic_for(0), None);
+        assert_eq!(diagnostic_for(365), None);
+        let diagnostic = diagnostic_for(366).expect("366 days is out of range");
+        assert!(
+            diagnostic.contains("session.hidden_idle_close_days"),
+            "{diagnostic}"
+        );
+        assert!(diagnostic.contains("at most 365"), "{diagnostic}");
+        assert!(diagnostic.contains("366"), "{diagnostic}");
+    }
+
+    #[test]
+    fn an_out_of_range_hidden_idle_close_days_falls_back_to_the_default() {
+        let mut config = Config::default();
+        config.session.hidden_idle_close_days = 1000;
+        assert_eq!(config.hidden_idle_close_days(), 3);
+
+        config.session.hidden_idle_close_days = 0;
+        assert_eq!(config.hidden_idle_close_days(), 0);
+    }
+
+    #[test]
+    fn an_out_of_range_hidden_idle_close_days_is_reported_with_the_other_diagnostics() {
+        let mut config = Config::default();
+        config.session.hidden_idle_close_days = 1000;
+
+        assert!(config
+            .collect_diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.contains("hidden_idle_close_days")));
     }
 
     #[test]

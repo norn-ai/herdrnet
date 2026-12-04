@@ -76,6 +76,9 @@ pub(crate) fn config_diagnostic_summary_without_keybindings(
 pub const DEFAULT_SCROLLBACK_LIMIT_BYTES: usize = 10_000_000;
 pub const DEFAULT_MOUSE_SCROLL_LINES: usize = 3;
 pub const DEFAULT_MOBILE_WIDTH_THRESHOLD: u16 = 64;
+pub const DEFAULT_HIDDEN_IDLE_CLOSE_DAYS: u32 = 3;
+/// The longest `session.hidden_idle_close_days` accepted.
+pub const MAX_HIDDEN_IDLE_CLOSE_DAYS: u32 = 365;
 pub const DEFAULT_HEADLESS_COLS: u16 = 120;
 pub const DEFAULT_HEADLESS_ROWS: u16 = 40;
 
@@ -123,6 +126,7 @@ impl Config {
             .chain(window_title_diagnostics(&self.ui.window_title))
             .chain(self.invalid_sidebar_bounds_diagnostic())
             .chain(self.invalid_headless_size_diagnostic())
+            .chain(self.invalid_hidden_idle_close_days_diagnostic())
             .collect()
     }
 
@@ -139,6 +143,24 @@ impl Config {
             format!(
                 "server.headless_cols and server.headless_rows must be greater than zero (got {}x{})",
                 self.server.headless_cols, self.server.headless_rows
+            )
+        })
+    }
+
+    /// The configured days, or the default when the configured value is out of range.
+    pub(crate) fn hidden_idle_close_days(&self) -> u32 {
+        if self.invalid_hidden_idle_close_days_diagnostic().is_some() {
+            DEFAULT_HIDDEN_IDLE_CLOSE_DAYS
+        } else {
+            self.session.hidden_idle_close_days
+        }
+    }
+
+    pub(crate) fn invalid_hidden_idle_close_days_diagnostic(&self) -> Option<String> {
+        let days = self.session.hidden_idle_close_days;
+        (days > MAX_HIDDEN_IDLE_CLOSE_DAYS).then(|| {
+            format!(
+                "session.hidden_idle_close_days may be at most {MAX_HIDDEN_IDLE_CLOSE_DAYS} (got {days})"
             )
         })
     }

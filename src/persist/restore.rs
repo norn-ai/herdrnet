@@ -445,6 +445,16 @@ fn restore_workspace(
     )
 }
 
+fn restored_pane_state(
+    saved_pane: Option<&super::snapshot::PaneSnapshot>,
+    terminal_id: TerminalId,
+) -> PaneState {
+    PaneState::restored(
+        terminal_id,
+        saved_pane.and_then(|pane| pane.last_activity_ms),
+    )
+}
+
 fn unavailable_restored_terminal(
     pane: Option<&super::snapshot::PaneSnapshot>,
     cwd: PathBuf,
@@ -522,7 +532,7 @@ fn restore_tab(
                 "Saved directory is unavailable. Restore the directory and restart this session."
                     .into(),
             );
-            panes.insert(*id, PaneState::new(terminal.id.clone()));
+            panes.insert(*id, restored_pane_state(saved_pane, terminal.id.clone()));
             terminals.push(terminal);
             continue;
         }
@@ -602,7 +612,7 @@ fn restore_tab(
                     std::time::Instant::now(),
                 );
             }
-            panes.insert(*id, PaneState::new(terminal_id));
+            panes.insert(*id, restored_pane_state(saved_pane, terminal_id));
             terminals.push(terminal);
             continue;
         }
@@ -705,7 +715,7 @@ fn restore_tab(
                 if handoff_remote_answers {
                     terminal.restore_remote_answers_after_handoff();
                 }
-                panes.insert(*id, PaneState::new(terminal_id.clone()));
+                panes.insert(*id, restored_pane_state(saved_pane, terminal_id.clone()));
                 terminal_runtimes.insert(terminal_id, runtime);
                 terminals.push(terminal);
             }
@@ -733,7 +743,7 @@ fn restore_tab(
                         saved_pane, cwd,
                         format!("Could not start the saved shell: {e}. Fix the shell configuration and restart this session."),
                     );
-                    panes.insert(*id, PaneState::new(terminal.id.clone()));
+                    panes.insert(*id, restored_pane_state(saved_pane, terminal.id.clone()));
                     terminals.push(terminal);
                 }
             }
@@ -1338,6 +1348,7 @@ mod tests {
                                 value: "opencode-session".into(),
                             }),
                             launch_argv: None,
+                            last_activity_ms: None,
                         },
                     )]),
                     zoomed: false,
@@ -1421,6 +1432,7 @@ mod tests {
                                 managed_agent_kind: None,
                                 agent_session: None,
                                 launch_argv: None,
+                                last_activity_ms: None,
                             },
                         ),
                         (
@@ -1432,6 +1444,7 @@ mod tests {
                                 managed_agent_kind: None,
                                 agent_session: None,
                                 launch_argv: None,
+                                last_activity_ms: None,
                             },
                         ),
                     ]),
@@ -1486,6 +1499,7 @@ mod tests {
                     managed_agent_kind: None,
                     agent_session: None,
                     launch_argv: None,
+                    last_activity_ms: None,
                 },
             )
         };
@@ -1501,6 +1515,7 @@ mod tests {
                 value: "codex-session".into(),
             }),
             launch_argv: None,
+            last_activity_ms: None,
         };
         let snapshot = SessionSnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
@@ -1639,6 +1654,105 @@ mod tests {
             .collect()
     }
 
+    fn first_pane_activity(state: &crate::app::AppState) -> i64 {
+        state.workspaces[0]
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.panes.values())
+            .next()
+            .unwrap()
+            .last_activity_ms
+    }
+
+    fn set_every_pane_activity(state: &mut crate::app::AppState, activity_ms: i64) {
+        for pane in state
+            .workspaces
+            .iter_mut()
+            .flat_map(|workspace| workspace.tabs.iter_mut())
+            .flat_map(|tab| tab.panes.values_mut())
+        {
+            pane.last_activity_ms = activity_ms;
+        }
+    }
+
+    #[test]
+    fn pane_activity_time_survives_a_snapshot_round_trip() {
+        let mut state = crate::app::AppState::test_with_adversarial_identity_state();
+        set_every_pane_activity(&mut state, 123_456);
+        let snapshot = capture_without_launchable_panes(&mut state, "activity-round-trip");
+        let json = serde_json::to_string(&snapshot).unwrap();
+
+        crate::wall_clock::set_for_test(999_999_999);
+        let restored = restore_without_runtimes(&serde_json::from_str(&json).unwrap());
+
+        assert_eq!(first_pane_activity(&restored), 123_456);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_records_the_later_of_the_pane_time_and_its_last_input() {
+        let mut state = crate::app::AppState::test_new();
+        state.workspaces = vec![Workspace::test_new("input")];
+        state.ensure_test_terminals();
+        set_every_pane_activity(&mut state, 5_000);
+        let pane = &state.workspaces[0].tabs[0].panes.values().next().unwrap();
+        let terminal_id = pane.attached_terminal_id.clone();
+        let (runtime, _input) = TerminalRuntime::test_with_channel(80, 24);
+        crate::wall_clock::set_for_test(8_000);
+        runtime
+            .try_send_bytes(bytes::Bytes::from_static(b"x"))
+            .unwrap();
+        let mut runtimes = crate::terminal::TerminalRuntimeRegistry::new();
+        runtimes.insert(terminal_id, runtime);
+
+        let snapshot = crate::persist::capture(
+            &state.workspaces,
+            &state.terminals,
+            &runtimes,
+            state.active,
+            state.selected,
+        );
+
+        let saved = snapshot.workspaces[0].tabs[0]
+            .panes
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(saved.last_activity_ms, Some(8_000));
+    }
+
+    #[test]
+    fn a_snapshot_without_activity_times_starts_every_pane_clock_at_restore() {
+        let mut state = crate::app::AppState::test_with_adversarial_identity_state();
+        let snapshot = capture_without_launchable_panes(&mut state, "activity-old-snapshot");
+        let mut json = serde_json::to_value(snapshot).unwrap();
+        for workspace in json["workspaces"].as_array_mut().unwrap() {
+            for tab in workspace["tabs"].as_array_mut().unwrap() {
+                for pane in tab["panes"].as_object_mut().unwrap().values_mut() {
+                    pane.as_object_mut().unwrap().remove("last_activity_ms");
+                }
+            }
+        }
+
+        crate::wall_clock::set_for_test(777_000);
+        let restored = restore_without_runtimes(&serde_json::from_value(json).unwrap());
+
+        assert_eq!(first_pane_activity(&restored), 777_000);
+    }
+
+    #[test]
+    fn pane_activity_time_does_not_change_the_layout_fingerprint() {
+        let mut state = crate::app::AppState::test_with_adversarial_identity_state();
+        set_every_pane_activity(&mut state, 1_000);
+        let before = capture_without_launchable_panes(&mut state, "fingerprint");
+        set_every_pane_activity(&mut state, 2_000);
+        let after = capture_without_launchable_panes(&mut state, "fingerprint");
+
+        assert_eq!(
+            super::super::snapshot::layout_fingerprint(&before),
+            super::super::snapshot::layout_fingerprint(&after)
+        );
+    }
+
     #[test]
     fn restore_keeps_workspace_ids_public_pane_numbers_and_counters() {
         let mut state = crate::app::AppState::test_with_adversarial_identity_state();
@@ -1774,6 +1888,7 @@ mod tests {
                                 value: "codex-session".into(),
                             }),
                             launch_argv: None,
+                            last_activity_ms: None,
                         },
                     )]),
                     zoomed: false,
@@ -1978,6 +2093,7 @@ mod tests {
                 managed_agent_kind: None,
                 agent_session: None,
                 launch_argv: None,
+                last_activity_ms: None,
             },
         );
         let mut history = SessionHistorySnapshot {

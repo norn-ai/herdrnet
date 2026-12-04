@@ -611,6 +611,57 @@ mod tests {
     }
 
     #[test]
+    fn live_handoff_carries_the_activity_time_of_every_pane() {
+        let mut state = crate::app::AppState::test_with_adversarial_identity_state();
+        state.workspaces = vec![crate::workspace::Workspace::test_new("busy")];
+        state.ensure_test_terminals();
+        for terminal in state.terminals.values_mut() {
+            terminal.cwd = std::env::temp_dir().join("missing-activity-handoff-cwd");
+        }
+        for pane in state.workspaces[0].tabs[0].panes.values_mut() {
+            pane.last_activity_ms = 4_242_000;
+        }
+        let snapshot = crate::persist::capture(
+            &state.workspaces,
+            &state.terminals,
+            &Default::default(),
+            Some(0),
+            0,
+        );
+        let manifest = manifest_for(
+            snapshot,
+            Vec::new(),
+            None,
+            None,
+            None,
+            HashMap::new(),
+            Default::default(),
+        );
+        let received: HandoffManifest =
+            serde_json::from_slice(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        crate::wall_clock::set_for_test(9_999_000_000);
+        let app = crate::app::App::new_from_handoff(
+            &crate::config::Config::default(),
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+            &received.snapshot,
+            &received.public_pane_aliases,
+            received.agent_calls,
+            &mut HashMap::new(),
+        )
+        .unwrap();
+
+        let panes = &app.state.workspaces[0].tabs[0].panes;
+        assert!(!panes.is_empty());
+        assert!(panes
+            .values()
+            .all(|pane| pane.last_activity_ms == 4_242_000));
+    }
+
+    #[test]
     fn a_handoff_carries_an_api_set_window_title() {
         let manifest = manifest_for(
             empty_snapshot(),

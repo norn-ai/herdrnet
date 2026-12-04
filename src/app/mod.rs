@@ -19,6 +19,7 @@ pub(crate) use api_helpers::limit_snapshot_lines;
 mod creation;
 mod custom_commands;
 mod git_refresh;
+mod hidden_idle;
 mod ids;
 pub(crate) mod pane_graphics;
 mod popup;
@@ -140,6 +141,8 @@ pub struct App {
     agent_request_waiters: std::collections::BTreeMap<u64, api::AgentRequestWaiter>,
     pub(crate) next_auto_update_check: Option<Instant>,
     pub(crate) next_agent_manifest_update_check: Option<Instant>,
+    /// When the next sweep for idle agents in hidden workspaces runs.
+    pub(crate) next_hidden_idle_sweep: Option<Instant>,
     pub(crate) update_version_check_enabled: bool,
     pub(crate) update_manifest_check_enabled: bool,
     pub(crate) loaded_host_cursor: crate::config::HostCursorModeConfig,
@@ -611,6 +614,7 @@ impl App {
                 .then_some(Instant::now() + AUTO_UPDATE_CHECK_INTERVAL),
             next_agent_manifest_update_check: manifest_check_enabled
                 .then_some(Instant::now() + AUTO_UPDATE_CHECK_INTERVAL),
+            next_hidden_idle_sweep: Some(Instant::now() + hidden_idle::HIDDEN_IDLE_SWEEP_INTERVAL),
             update_version_check_enabled: config.update.version_check,
             update_manifest_check_enabled: config.update.manifest_check,
             loaded_host_cursor: config.ui.host_cursor,

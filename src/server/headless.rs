@@ -3470,6 +3470,8 @@ impl HeadlessServer {
             self.app.run_agent_manifest_update_check();
         }
 
+        changed |= self.app.run_hidden_idle_sweep_if_due(now);
+
         if self
             .app
             .session_save_deadline

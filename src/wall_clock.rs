@@ -9,6 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Milliseconds since the unix epoch.
 pub(crate) type UnixMillis = i64;
 
+pub(crate) const MILLIS_PER_DAY: UnixMillis = 24 * 60 * 60 * 1000;
+
 #[cfg(not(test))]
 pub(crate) fn now_unix_ms() -> UnixMillis {
     system_now_unix_ms()

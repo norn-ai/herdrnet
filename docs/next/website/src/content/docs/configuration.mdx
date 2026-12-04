@@ -538,6 +538,17 @@ resume_agents_on_restore = true
 
 Only panes with a valid native session reference from an official integration can resume; other panes restore as normal shells. See [Session state and restore](/docs/session-state/) for supported Agents and persistence behavior.
 
+## Closing idle hidden Agents
+
+Agents in hidden workspaces are closed after they stay idle for a few days:
+
+```toml
+[session]
+hidden_idle_close_days = 3
+```
+
+An Agent counts as idle when it is neither working nor blocked, is not answering an `agent call`, and nothing has happened to it for this many days. Activity means a change of Agent state, input sent to the pane, or the Agent being created or shown. The setting takes whole days from 0 to 365; `0` never closes hidden Agents. Herdr checks a few times an hour, closes the pane the same way as closing it by hand, and removes a workspace once its last pane is gone. Agents in visible workspaces are never closed, and a pane whose close needs confirmation is skipped. The setting applies on config reload, and the activity time survives server restarts and live handoffs.
+
 ## IME cursor tracking
 
 On macOS, AI Agent TUIs that hide the hardware cursor can prevent native input-method candidate windows from following the focused pane. Reveal a cursor anchor for those panes with:

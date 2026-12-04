@@ -1429,6 +1429,12 @@
           "type": "boolean",
           "default": "true",
           "description": "Resume supported AI-agent panes into their native conversation sessions when restoring a Herdr session."
+        },
+        {
+          "key": "session.hidden_idle_close_days",
+          "type": "integer",
+          "default": "3",
+          "description": "Close an idle agent in a hidden workspace after this many days without activity. 0 never closes them. Must be between 0 and 365."
         }
       ]
     },

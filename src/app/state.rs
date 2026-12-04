@@ -803,6 +803,8 @@ pub struct AppState {
     /// their client-local sound config from disk.
     pub request_client_config_reload: bool,
     pub worktree_directory: std::path::PathBuf,
+    /// Days of inactivity after which an idle hidden agent is closed; 0 never.
+    pub hidden_idle_close_days: u32,
     /// Latest endpoint-owned release notes, cached outside render paths.
     pub latest_release_notes: Option<crate::release_notes::ReleaseNotes>,
     pub product_announcement: Option<ProductAnnouncementState>,
@@ -1093,6 +1095,7 @@ impl AppState {
             should_quit: false,
             request_client_config_reload: false,
             worktree_directory: std::path::PathBuf::from("/tmp/herdr-worktrees"),
+            hidden_idle_close_days: crate::config::DEFAULT_HIDDEN_IDLE_CLOSE_DAYS,
             latest_release_notes: None,
             product_announcement: None,
             view: ViewState {

@@ -284,6 +284,12 @@ impl ClientShellState {
                         pane_id,
                     })
                 }
+                ClientEndpointFocusTarget::HiddenAgent(pane_id) => {
+                    crate::api::schema::Method::AgentShow(crate::api::schema::AgentShowParams {
+                        target: pane_id,
+                        focus: true,
+                    })
+                }
             };
             self.push_endpoint_method(method, outcome);
         } else {

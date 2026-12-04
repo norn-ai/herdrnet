@@ -2040,7 +2040,7 @@ fn navigator_uses_machine_parents_only_for_federated_clients() {
         render::client_navigator_rows(&state.endpoints, &state.active_endpoint_id, navigator);
     let machines = rows
         .iter()
-        .filter(|row| matches!(row.target, ClientNavigatorTarget::Machine { .. }))
+        .filter(|row| matches!(row.target, Some(ClientNavigatorTarget::Machine { .. })))
         .collect::<Vec<_>>();
     assert_eq!(
         machines
@@ -2050,13 +2050,14 @@ fn navigator_uses_machine_parents_only_for_federated_clients() {
         vec!["Local", "Build"]
     );
     assert!(rows.iter().all(|row| {
-        matches!(row.target, ClientNavigatorTarget::Machine { .. })
+        matches!(row.target, Some(ClientNavigatorTarget::Machine { .. }))
             || (!row.label.contains("Local ·") && !row.label.contains("Build ·"))
     }));
     assert!(rows.iter().all(|row| match row.target {
-        ClientNavigatorTarget::Machine { .. } => row.depth == 0 && row.status.is_none(),
-        ClientNavigatorTarget::Workspace { .. } => row.depth == 1 && row.status.is_none(),
-        ClientNavigatorTarget::Pane { .. } => row.depth == 2 && row.status.is_some(),
+        Some(ClientNavigatorTarget::Machine { .. }) => row.depth == 0 && row.status.is_none(),
+        Some(ClientNavigatorTarget::Workspace { .. }) => row.depth == 1 && row.status.is_none(),
+        Some(ClientNavigatorTarget::Pane { .. }) => row.depth == 2 && row.status.is_some(),
+        Some(ClientNavigatorTarget::HiddenAgent { .. }) | None => false,
     }));
     assert_eq!(rows.iter().filter(|row| row.current).count(), 1);
 
@@ -2065,7 +2066,9 @@ fn navigator_uses_machine_parents_only_for_federated_clients() {
         let expected = match target {
             ClientNavigatorTarget::Machine { .. } => " ",
             ClientNavigatorTarget::Workspace { .. } => "   ",
-            ClientNavigatorTarget::Pane { .. } => "   └─ ",
+            ClientNavigatorTarget::Pane { .. } | ClientNavigatorTarget::HiddenAgent { .. } => {
+                "   └─ "
+            }
         };
         let prefix = frame.cells[rect.y as usize * frame.width as usize + rect.x as usize..]
             .iter()
@@ -2100,11 +2103,12 @@ fn navigator_uses_machine_parents_only_for_federated_clients() {
         render::client_navigator_rows(&local.endpoints, &local.active_endpoint_id, navigator);
     assert!(rows
         .iter()
-        .all(|row| !matches!(row.target, ClientNavigatorTarget::Machine { .. })));
+        .all(|row| !matches!(row.target, Some(ClientNavigatorTarget::Machine { .. }))));
     assert!(rows.iter().all(|row| match row.target {
-        ClientNavigatorTarget::Workspace { .. } => row.depth == 0,
-        ClientNavigatorTarget::Pane { .. } => row.depth == 1,
-        ClientNavigatorTarget::Machine { .. } => false,
+        Some(ClientNavigatorTarget::Workspace { .. }) => row.depth == 0,
+        Some(ClientNavigatorTarget::Pane { .. }) => row.depth == 1,
+        Some(ClientNavigatorTarget::Machine { .. } | ClientNavigatorTarget::HiddenAgent { .. })
+        | None => false,
     }));
 }
 
@@ -2130,20 +2134,26 @@ fn navigator_keeps_saved_machine_visible_before_metadata_arrives() {
     assert!(rows.iter().any(|row| {
         matches!(
             &row.target,
-            ClientNavigatorTarget::Machine { endpoint_id: target } if target == &endpoint_id
+            Some(ClientNavigatorTarget::Machine { endpoint_id: target }) if target == &endpoint_id
         ) && row.label == "Build"
             && row.stale
     }));
     assert!(!rows.iter().any(|row| match &row.target {
-        ClientNavigatorTarget::Machine { .. } => false,
-        ClientNavigatorTarget::Workspace {
-            endpoint_id: target,
-            ..
-        }
-        | ClientNavigatorTarget::Pane {
-            endpoint_id: target,
-            ..
-        } => target == &endpoint_id,
+        Some(ClientNavigatorTarget::Machine { .. }) | None => false,
+        Some(
+            ClientNavigatorTarget::Workspace {
+                endpoint_id: target,
+                ..
+            }
+            | ClientNavigatorTarget::Pane {
+                endpoint_id: target,
+                ..
+            }
+            | ClientNavigatorTarget::HiddenAgent {
+                endpoint_id: target,
+                ..
+            },
+        ) => target == &endpoint_id,
     }));
 }
 
@@ -2161,10 +2171,10 @@ fn navigator_machine_selection_opens_its_remembered_view() {
             .find(|row| {
                 matches!(
                     &row.target,
-                    ClientNavigatorTarget::Machine { endpoint_id: target } if target == &endpoint_id
+                    Some(ClientNavigatorTarget::Machine { endpoint_id: target }) if target == &endpoint_id
                 )
             })
-            .map(|row| row.target)
+            .and_then(|row| row.target)
             .expect("remote machine row")
     };
     if let Some(ClientShellOverlay::Navigator(navigator)) = state.overlay.as_mut() {
@@ -2198,13 +2208,13 @@ fn navigator_foreign_pane_selection_activates_its_endpoint() {
             .find(|row| {
                 matches!(
                     &row.target,
-                    ClientNavigatorTarget::Pane {
+                    Some(ClientNavigatorTarget::Pane {
                         endpoint_id: target_endpoint,
                         pane_id,
-                    } if target_endpoint == &endpoint_id && pane_id == "pane_1"
+                    }) if target_endpoint == &endpoint_id && pane_id == "pane_1"
                 )
             })
-            .map(|row| row.target.clone())
+            .and_then(|row| row.target.clone())
             .expect("remote pane row")
     };
     if let Some(ClientShellOverlay::Navigator(navigator)) = state.overlay.as_mut() {
@@ -2334,7 +2344,7 @@ fn cached_offline_navigator_and_mobile_targets_are_dimmed_and_disabled() {
             .find(|row| {
                 matches!(
                     &row.target,
-                    ClientNavigatorTarget::Machine { endpoint_id: target } if target == &endpoint_id
+                    Some(ClientNavigatorTarget::Machine { endpoint_id: target }) if target == &endpoint_id
                 )
             })
             .expect("cached remote machine row");
@@ -2344,16 +2354,16 @@ fn cached_offline_navigator_and_mobile_targets_are_dimmed_and_disabled() {
             .find(|row| {
                 matches!(
                     &row.target,
-                    ClientNavigatorTarget::Pane {
+                    Some(ClientNavigatorTarget::Pane {
                         endpoint_id: target_endpoint,
                         pane_id,
-                    } if target_endpoint == &endpoint_id && pane_id == "pane_1"
+                    }) if target_endpoint == &endpoint_id && pane_id == "pane_1"
                 )
             })
             .expect("cached remote pane row");
         assert!(row.stale);
         assert!(!row.meta.contains("reconnecting"));
-        row.target.clone()
+        row.target.clone().expect("cached remote pane target")
     };
     if let Some(ClientShellOverlay::Navigator(navigator)) = state.overlay.as_mut() {
         navigator.selected = Some(selected);
@@ -2528,13 +2538,13 @@ fn navigator_foreign_workspace_heading_keeps_the_workspace_target() {
             .find(|row| {
                 matches!(
                     &row.target,
-                    ClientNavigatorTarget::Workspace {
+                    Some(ClientNavigatorTarget::Workspace {
                         endpoint_id: target_endpoint,
                         workspace_id,
-                    } if target_endpoint == &endpoint_id && workspace_id == "ws_1"
+                    }) if target_endpoint == &endpoint_id && workspace_id == "ws_1"
                 )
             })
-            .map(|row| row.target.clone())
+            .and_then(|row| row.target.clone())
             .expect("remote workspace heading")
     };
     if let Some(ClientShellOverlay::Navigator(navigator)) = state.overlay.as_mut() {

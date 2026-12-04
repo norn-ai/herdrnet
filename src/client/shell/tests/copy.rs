@@ -1145,7 +1145,7 @@ fn navigator_searches_ancestor_context_and_keeps_split_agents_individually_actio
         let pane_ids = rows
             .iter()
             .filter_map(|row| match &row.target {
-                ClientNavigatorTarget::Pane { pane_id, .. } => Some(pane_id.as_str()),
+                Some(ClientNavigatorTarget::Pane { pane_id, .. }) => Some(pane_id.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -1164,7 +1164,7 @@ fn navigator_searches_ancestor_context_and_keeps_split_agents_individually_actio
                     .expect("search destination");
             assert!(matches!(
                 rows[selected].target,
-                ClientNavigatorTarget::Pane { .. }
+                Some(ClientNavigatorTarget::Pane { .. })
             ));
         }
     }
@@ -1229,7 +1229,7 @@ fn navigator_distinguishes_unnamed_terminals_on_numbered_tabs() {
         render::client_navigator_rows(&state.endpoints, &state.active_endpoint_id, navigator);
     let labels = rows
         .iter()
-        .filter(|row| matches!(row.target, ClientNavigatorTarget::Pane { .. }))
+        .filter(|row| matches!(row.target, Some(ClientNavigatorTarget::Pane { .. })))
         .map(|row| row.label.as_str())
         .collect::<Vec<_>>();
     assert_eq!(labels, ["terminal · 1", "terminal · 2", "logs"]);
@@ -1613,10 +1613,10 @@ fn navigator_grouping_keeps_snapshot_order_with_interleaved_tabs_and_panes() {
     let actual = rows
         .iter()
         .filter_map(|row| match &row.target {
-            ClientNavigatorTarget::Pane {
+            Some(ClientNavigatorTarget::Pane {
                 endpoint_id,
                 pane_id,
-            } => {
+            }) => {
                 assert!(endpoint_id == &state.active_endpoint_id || endpoint_id == &remote_id);
                 Some((endpoint_id.clone(), pane_id.clone()))
             }
@@ -1730,8 +1730,8 @@ fn navigator_owns_search_mouse_selection_and_stable_target_focus() {
         };
         render::client_navigator_rows(&state.endpoints, &state.active_endpoint_id, navigator)
             .iter()
-            .find(|row| matches!(row.target, ClientNavigatorTarget::Pane { .. }))
-            .map(|row| row.target.clone())
+            .find(|row| matches!(row.target, Some(ClientNavigatorTarget::Pane { .. })))
+            .and_then(|row| row.target.clone())
             .expect("pane row")
     };
     let pane_rect = state

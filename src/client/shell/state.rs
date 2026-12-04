@@ -345,6 +345,10 @@ pub(super) enum ClientNavigatorTarget {
         endpoint_id: ClientEndpointId,
         pane_id: String,
     },
+    HiddenAgent {
+        endpoint_id: ClientEndpointId,
+        pane_id: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -357,7 +361,7 @@ pub(super) struct ClientNavigatorRow {
     pub(super) status: Option<crate::api::schema::AgentStatus>,
     pub(super) stale: bool,
     pub(super) current: bool,
-    pub(super) target: ClientNavigatorTarget,
+    pub(super) target: Option<ClientNavigatorTarget>,
 }
 
 #[derive(Debug)]

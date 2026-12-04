@@ -203,7 +203,7 @@ impl ClientShellState {
         navigator.selected = rows
             .iter()
             .find(|row| row.current)
-            .map(|row| row.target.clone());
+            .and_then(|row| row.target.clone());
         self.overlay = Some(ClientShellOverlay::Navigator(navigator));
     }
 
@@ -219,9 +219,9 @@ impl ClientShellState {
         }
         let selected =
             super::aggregate_navigation::navigator_selected_index(&rows, navigator).unwrap_or(0);
-        let next =
-            (selected as isize + delta).clamp(0, rows.len().saturating_sub(1) as isize) as usize;
-        navigator.selected = Some(rows[next].target.clone());
+        navigator.selected =
+            super::aggregate_navigation::step_navigator_selection(&rows, selected, delta)
+                .and_then(|next| rows[next].target.clone());
     }
 
     pub(super) fn scroll_navigator_to(&mut self, scroll: usize, viewport_rows: usize) {
@@ -236,7 +236,15 @@ impl ClientShellState {
             super::aggregate_navigation::navigator_selected_index(&rows, navigator).unwrap_or(0);
         // Keep the selection in the dragged viewport so rendering does not snap back to it.
         let selected = selected.clamp(navigator.scroll, navigator.scroll + viewport_rows - 1);
-        navigator.selected = rows.get(selected).map(|row| row.target.clone());
+        let viewport_end = (navigator.scroll + viewport_rows).min(rows.len());
+        navigator.selected = rows
+            .get(selected)
+            .and_then(|row| row.target.clone())
+            .or_else(|| {
+                rows[navigator.scroll..viewport_end]
+                    .iter()
+                    .find_map(|row| row.target.clone())
+            });
     }
 
     fn move_navigator_workspace(&mut self, forward: bool) {
@@ -252,11 +260,25 @@ impl ClientShellState {
         };
         let section = rows[..=selected]
             .iter()
-            .rposition(|row| !matches!(row.target, ClientNavigatorTarget::Pane { .. }))
+            .rposition(|row| {
+                !matches!(
+                    row.target,
+                    Some(
+                        ClientNavigatorTarget::Pane { .. }
+                            | ClientNavigatorTarget::HiddenAgent { .. }
+                    )
+                )
+            })
             .unwrap_or(selected);
         let mut destinations = rows.windows(2).enumerate().filter(|(index, pair)| {
-            matches!(pair[0].target, ClientNavigatorTarget::Workspace { .. })
-                && matches!(pair[1].target, ClientNavigatorTarget::Pane { .. })
+            let starts_section = matches!(
+                (&pair[0].target, &pair[1].target),
+                (
+                    Some(ClientNavigatorTarget::Workspace { .. }),
+                    Some(ClientNavigatorTarget::Pane { .. })
+                ) | (None, Some(ClientNavigatorTarget::HiddenAgent { .. }))
+            );
+            starts_section
                 && if forward {
                     *index > section
                 } else {
@@ -269,7 +291,7 @@ impl ClientShellState {
             destinations.next_back()
         };
         if let Some((_, pair)) = destination {
-            navigator.selected = Some(pair[1].target.clone());
+            navigator.selected = pair[1].target.clone();
         }
     }
 
@@ -306,6 +328,14 @@ impl ClientShellState {
             } => self.focus_or_activate(
                 endpoint_id,
                 ClientEndpointFocusTarget::Pane(pane_id),
+                outcome,
+            ),
+            ClientNavigatorTarget::HiddenAgent {
+                endpoint_id,
+                pane_id,
+            } => self.focus_or_activate(
+                endpoint_id,
+                ClientEndpointFocusTarget::HiddenAgent(pane_id),
                 outcome,
             ),
         };
@@ -708,8 +738,9 @@ impl ClientShellState {
                         &self.active_endpoint_id,
                         navigator,
                     )
-                    .last()
-                    .map(|row| row.target.clone()),
+                    .into_iter()
+                    .rev()
+                    .find_map(|row| row.target),
                     _ => None,
                 });
                 if let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() {

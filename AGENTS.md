@@ -93,6 +93,16 @@ The client-owned TUI endpoint generation is independent from the private same-in
 - Stable and preview update manifests advertise `endpoint_generation`. Keep release tooling aligned so an older updater knows when a new server generation really requires replacement.
 - Existing-value digests cannot detect an appended enum variant. Review every enum reachable from a frozen codec as append-closed even when tests remain green.
 
+## This fork (herdrnet)
+
+This repository is norn-ai/herdrnet, a fork of herdrdev/herdr. Machines that run it use a binary built from this source, and their servers host panes of other people and agents, so an upgrade must never close them.
+
+- Never run `herdr update` or change the update channel on a machine that runs this fork: it installs the upstream release over the fork.
+- Upgrade a running server in place: build with `cargo build --release --locked`, copy the binary to a temporary file next to the installed one and `mv` it over the installed path, then run `herdr [--session NAME] server live-handoff --import-exe <installed path>` for each running session. Compare the pane count before and after.
+- Never stop or restart a server that hosts panes you did not start: no `herdr server stop`, no killing its process, no restarting the service that launched it. Every pane in it would close.
+- Before the first handoff on a machine, check how its server was started. If a service manager kills the whole process group or control group when the main process exits (for example a systemd unit with the default `KillMode`), a plain handoff closes every pane; first rehearse the handoff on a throwaway named session.
+- This fork's version string stays at the upstream version it is based on. Identify a build by its commit or checksum, not by `herdr --version`.
+
 ## Maintainer Workflow
 
 This section applies only to verified maintainers as defined under Scope and

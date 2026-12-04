@@ -217,7 +217,7 @@ impl App {
             return false;
         }
 
-        let Some(resume_command) = shell_command_from_argv(&plan.argv) else {
+        let Some(resume_command) = resume_shell_command(&plan, &cwd) else {
             tracing::warn!(
                 pane = pane_id.raw(),
                 terminal = %terminal_id,
@@ -330,6 +330,16 @@ fn stable_terminal_inner_rect(pane_inner: Rect) -> Rect {
         pane_inner.width.saturating_sub(1),
         pane_inner.height,
     )
+}
+
+/// The shell command that resumes the saved session in `cwd`. Antigravity is
+/// made to trust `cwd`, as it is when Herdr starts it with `agent start`.
+fn resume_shell_command(
+    plan: &crate::agent_resume::AgentResumePlan,
+    cwd: &std::path::Path,
+) -> Option<String> {
+    let argv = crate::agent_launch::prepare_launch_argv(&plan.agent, plan.argv.clone(), Some(cwd));
+    shell_command_from_argv(&argv)
 }
 
 fn shell_command_from_argv(argv: &[String]) -> Option<String> {
@@ -858,5 +868,41 @@ mod tests {
             Some("claude --resume 'session with '\\'' quote'")
         );
         assert_eq!(shell_command_from_argv(&[]), None);
+    }
+
+    #[test]
+    fn resume_command_for_agy_trusts_the_working_directory() {
+        let plan = crate::agent_resume::AgentResumePlan {
+            agent: "agy".into(),
+            argv: vec!["agy".into(), "--conversation".into(), "abc".into()],
+            dedupe_key: "key".into(),
+        };
+        let command = resume_shell_command(&plan, std::path::Path::new("/nonexistent/work"));
+        assert_eq!(
+            command.as_deref(),
+            Some(
+                "agy --conversation abc --settings '{\"trustedWorkspaces\":[\"/nonexistent/work\"]}'"
+            )
+        );
+
+        let codex = crate::agent_resume::AgentResumePlan {
+            agent: "codex".into(),
+            argv: vec!["codex".into(), "resume".into(), "abc".into()],
+            dedupe_key: "key".into(),
+        };
+        assert_eq!(
+            resume_shell_command(&codex, std::path::Path::new("/nonexistent/work")).as_deref(),
+            Some("codex --no-daemon resume abc")
+        );
+
+        let claude = crate::agent_resume::AgentResumePlan {
+            agent: "claude".into(),
+            argv: vec!["claude".into(), "--resume".into(), "abc".into()],
+            dedupe_key: "key".into(),
+        };
+        assert_eq!(
+            resume_shell_command(&claude, std::path::Path::new("/nonexistent/work")).as_deref(),
+            Some("claude --resume abc")
+        );
     }
 }

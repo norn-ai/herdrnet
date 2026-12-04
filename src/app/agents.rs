@@ -199,6 +199,12 @@ impl App {
 
         let mut argv = vec![crate::detect::interactive_agent_executable(kind).to_string()];
         argv.extend(params.args);
+        let launch_dir = runtime.cwd().or_else(|| Some(terminal.cwd.clone()));
+        let argv = crate::agent_launch::prepare_launch_argv(
+            crate::detect::agent_label(kind),
+            argv,
+            launch_dir.as_deref(),
+        );
         let command = crate::platform::interactive_shell_command(&argv, &shell_name)
             .ok_or(AgentStartError::InvalidArgument)?;
         let bytes = crate::app::api_helpers::encode_api_submission(runtime, &command);

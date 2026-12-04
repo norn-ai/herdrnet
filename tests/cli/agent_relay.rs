@@ -539,7 +539,7 @@ fn agent_hide_and_show_route_machine_qualified_targets() {
 }
 
 #[test]
-fn agent_call_kind_on_another_machine_starts_the_agent_there_and_calls_it() {
+fn agent_call_kind_forwards_hidden_start_and_names_the_workspace_after_call_failure() {
     let server = CallServer::start();
     let mut relay = FakeRelay::register(&server.socket_path, "cpu2");
     let before = server.topology();
@@ -563,6 +563,8 @@ fn agent_call_kind_on_another_machine_starts_the_agent_there_and_calls_it() {
     let params = forwarded(&start, "cpu1", "agent.start_in_new_workspace");
     assert_eq!(params["name"], "helper");
     assert_eq!(params["cwd"], "/srv/project");
+    assert_eq!(params["hidden"], true);
+    assert_eq!(params["label"], "helper");
     relay.answer(
         &start,
         serde_json::json!({
@@ -590,6 +592,11 @@ fn agent_call_kind_on_another_machine_starts_the_agent_there_and_calls_it() {
     let failed = error_json(&call.wait_with_output().unwrap());
     assert_eq!(failed["error"]["code"], "agent_not_ready");
     assert_eq!(failed["error"]["pane_id"], "w5:p1@cpu1");
+    assert_eq!(failed["error"]["workspace_id"], "w5@cpu1");
+    assert!(failed["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("workspace w5@cpu1"));
     assert_eq!(failed["error"]["agent_name"], "helper@cpu1");
     assert_eq!(server.topology(), before);
 
@@ -881,7 +888,7 @@ impl TwoMachines {
 }
 
 #[test]
-fn a_relay_carries_requests_and_notices_between_the_servers_of_two_machines() {
+fn a_relay_carries_hidden_helper_calls_notices_and_replies_between_two_servers() {
     let machines = TwoMachines::start();
     let (cpu1, cpu2) = (&machines.cpu1, &machines.cpu2);
     let project = cpu1.base.join("project");
@@ -926,23 +933,31 @@ fn a_relay_carries_requests_and_notices_between_the_servers_of_two_machines() {
     let read = run_cli(&cpu2.socket_path, &["agent", "read", "helper@cpu1"]);
     assert!(read.status.success(), "{read:?}");
 
-    // An agent on cpu2 calls helper on cpu1 and learns on cpu2 how it went.
+    // The caller starts a helper on the other server and receives its notice here.
     let lead = cpu2.start_callee("lead");
-    assert!(
-        wait_until(Duration::from_secs(5), Duration::from_millis(50), || {
-            let helper = run_cli_json(&cpu1.socket_path, &["agent", "get", "helper"]);
-            matches!(
-                helper["result"]["agent"]["agent_status"].as_str(),
-                Some("idle" | "done")
-            )
-        }),
-        "helper never went idle after its first prompt"
-    );
+    let before = cpu2.topology();
     let called = success_json(&run_cli_with_pane(
         cpu2,
         &lead,
-        &["agent", "call", "helper@cpu1", "Write the tests"],
+        &[
+            "agent",
+            "call",
+            "--kind",
+            "pi",
+            "--name",
+            "reviewer@cpu1",
+            "--cwd",
+            project.to_str().unwrap(),
+            "Write the tests",
+        ],
     ));
+    assert_eq!(called["result"]["agent"]["hidden"], true);
+    assert_eq!(cpu2.topology(), before);
+    let workspace_id = called["result"]["agent"]["workspace_id"].as_str().unwrap();
+    let workspace = run_cli_json(&cpu1.socket_path, &["workspace", "get", workspace_id]);
+    assert_eq!(workspace["result"]["workspace"]["hidden"], true);
+    assert_eq!(workspace["result"]["workspace"]["label"], "reviewer");
+    let pane = called["result"]["agent"]["pane_id"].as_str().unwrap();
     let call_id = called["result"]["call_id"].as_u64().unwrap();
     cpu1.wait_for_prompt("Write the tests");
     let reported = send_request(
@@ -979,11 +994,11 @@ fn a_relay_carries_requests_and_notices_between_the_servers_of_two_machines() {
         fs::read_to_string(&cpu2.pi_prompts)
     );
     let notice = notice.unwrap();
-    let command = "herdr agent replies helper@cpu1 --after 0";
+    let command = "herdr agent replies reviewer@cpu1 --after 0";
     assert_eq!(
         notice,
         format!(
-            "{finished}pi agent helper@cpu1 (pane {pane}@cpu1) ended its turn with a reply. Read it with: {command}"
+            "{finished}pi agent reviewer@cpu1 (pane {pane}@cpu1) ended its turn with a reply. Read it with: {command}"
         )
     );
 

@@ -170,6 +170,11 @@ impl CallServer {
         run_cli_json(&self.socket_path, &["pane", "get", pane_id])["result"]["pane"].clone()
     }
 
+    fn layout(&self, pane_id: &str) -> serde_json::Value {
+        run_cli_json(&self.socket_path, &["pane", "layout", "--pane", pane_id])["result"]["layout"]
+            .clone()
+    }
+
     pub(super) fn topology(&self) -> Vec<serde_json::Value> {
         pane_topology_snapshot(&run_cli_json(&self.socket_path, &["pane", "list"]))
     }
@@ -314,9 +319,10 @@ fn agent_call_without_a_caller_is_a_usage_error() {
 }
 
 #[test]
-fn agent_call_kind_starts_the_agent_beside_the_caller_and_calls_it() {
+fn agent_call_kind_starts_a_hidden_workspace_without_changing_the_callers_layout() {
     let server = CallServer::start();
-    let caller_tab = server.pane(&server.caller)["tab_id"].clone();
+    let caller_workspace = server.pane(&server.caller)["workspace_id"].clone();
+    let caller_layout = server.layout(&server.caller);
     assert_eq!(server.pane(&server.caller)["focused"], true);
 
     let called = success_json(&server.call(
@@ -334,22 +340,16 @@ fn agent_call_kind_starts_the_agent_beside_the_caller_and_calls_it() {
         .unwrap()
         .to_string();
     assert_ne!(callee, server.caller);
-    let callee_pane = server.pane(&callee);
-    assert_eq!(callee_pane["tab_id"], caller_tab);
-    assert_eq!(callee_pane["focused"], false);
+    let workspace_id = called["result"]["agent"]["workspace_id"].as_str().unwrap();
+    assert_eq!(called["result"]["agent"]["hidden"], true);
+    assert_ne!(workspace_id, caller_workspace);
+    let workspace = run_cli_json(&server.socket_path, &["workspace", "get", workspace_id]);
+    assert_eq!(workspace["result"]["workspace"]["hidden"], true);
+    assert_eq!(workspace["result"]["workspace"]["label"], "pi-1");
+    assert_eq!(workspace["result"]["workspace"]["pane_count"], 1);
+    assert_eq!(server.pane(&callee)["focused"], false);
     assert_eq!(server.pane(&server.caller)["focused"], true);
-    let neighbor = run_cli_json(
-        &server.socket_path,
-        &[
-            "pane",
-            "neighbor",
-            "--pane",
-            &server.caller,
-            "--direction",
-            "right",
-        ],
-    );
-    assert_eq!(neighbor["result"]["neighbor"]["neighbor_pane_id"], callee);
+    assert_eq!(server.layout(&server.caller), caller_layout);
     assert_eq!(
         fs::read_to_string(&server.pi_args).unwrap(),
         "--no-session\n"
@@ -373,6 +373,8 @@ fn agent_call_kind_starts_the_agent_beside_the_caller_and_calls_it() {
         ],
     ));
     assert_eq!(second["result"]["agent"]["name"], "pi-2");
+    assert_eq!(second["result"]["agent"]["hidden"], true);
+    assert_eq!(server.layout(&server.caller), caller_layout);
     assert_eq!(
         fs::read_to_string(&server.pi_cwds).unwrap(),
         format!("{}\n{}\n", server.caller_dir.display(), elsewhere.display())
@@ -383,9 +385,11 @@ fn agent_call_kind_starts_the_agent_beside_the_caller_and_calls_it() {
 }
 
 #[test]
-fn agent_call_kind_splits_the_to_pane() {
+fn agent_call_kind_uses_the_to_panes_directory_and_preserves_both_layouts() {
     let server = CallServer::start();
     let shell = server.shell_pane();
+    let caller_layout = server.layout(&server.caller);
+    let shell_layout = server.layout(&shell);
 
     let called = success_json(&server.call(
         Some(&shell),
@@ -393,9 +397,12 @@ fn agent_call_kind_splits_the_to_pane() {
     ));
 
     let callee = called["result"]["agent"]["pane_id"].as_str().unwrap();
+    assert_eq!(server.pane(callee)["hidden"], true);
+    assert_eq!(server.layout(&server.caller), caller_layout);
+    assert_eq!(server.layout(&shell), shell_layout);
     assert_eq!(
-        server.pane(callee)["tab_id"],
-        server.pane(&server.caller)["tab_id"]
+        fs::read_to_string(&server.pi_cwds).unwrap(),
+        format!("{}\n", server.caller_dir.display())
     );
     server.wait_for_prompt("Write the tests");
 
@@ -403,10 +410,11 @@ fn agent_call_kind_splits_the_to_pane() {
 }
 
 #[test]
-fn agent_call_kind_keeps_and_reports_the_new_pane_when_the_agent_does_not_start() {
+fn agent_call_kind_reports_the_hidden_workspace_when_the_agent_starts_blocked() {
     let server = CallServer::start();
     fs::write(&server.block_startup, "").unwrap();
     let before = server.topology();
+    let caller_layout = server.layout(&server.caller);
 
     let failed = error_json(&server.call(
         Some(&server.caller),
@@ -415,24 +423,26 @@ fn agent_call_kind_keeps_and_reports_the_new_pane_when_the_agent_does_not_start(
 
     assert_eq!(failed["error"]["code"], "agent_not_ready");
     assert_eq!(failed["error"]["agent_name"], "helper");
-    let kept = failed["error"]["pane_id"].as_str().unwrap().to_string();
+    let workspace_id = failed["error"]["workspace_id"].as_str().unwrap();
+    let pane_id = failed["error"]["pane_id"].as_str().unwrap();
     let message = failed["error"]["message"].as_str().unwrap();
-    assert!(message.contains(&kept), "{message}");
+    assert!(message.contains(workspace_id), "{message}");
     assert!(message.contains("helper"), "{message}");
-    let after = server.topology();
-    assert_eq!(after.len(), before.len() + 1);
-    assert!(after.iter().any(|pane| pane["pane_id"] == kept.as_str()));
-    assert_eq!(
-        server.pane(&kept)["tab_id"],
-        server.pane(&server.caller)["tab_id"]
-    );
+    let workspace = run_cli_json(&server.socket_path, &["workspace", "get", workspace_id]);
+    assert_eq!(workspace["result"]["workspace"]["hidden"], true);
+    assert_eq!(workspace["result"]["workspace"]["label"], "helper");
+    let mut after = server.topology();
+    after.retain(|pane| pane["pane_id"] != pane_id);
+    assert_eq!(after, before);
+    assert_eq!(server.pane(pane_id)["workspace_id"], workspace_id);
+    assert_eq!(server.layout(&server.caller), caller_layout);
     assert!(!server.pi_prompts.exists());
 
     server.stop();
 }
 
 #[test]
-fn agent_call_kind_checks_its_arguments_and_the_caller_before_splitting() {
+fn agent_call_kind_checks_its_arguments_and_the_caller_before_opening_a_workspace() {
     let server = CallServer::start();
     let shell = server.shell_pane();
     let named = server.shell_pane();
@@ -484,5 +494,30 @@ fn agent_call_kind_checks_its_arguments_and_the_caller_before_splitting() {
     assert_eq!(server.topology(), before);
     assert!(!server.pi_args.exists());
 
+    server.stop();
+}
+
+#[test]
+fn agent_call_kind_rejects_missing_and_relative_directories_before_opening_a_workspace() {
+    let server = CallServer::start();
+    let before = server.topology();
+    let missing = server.base.join("missing");
+    for (cwd, explanation) in [
+        (missing.to_str().unwrap(), "does not exist"),
+        ("relative/path", "absolute path"),
+    ] {
+        let refused = error_json(&server.call(
+            Some(&server.caller),
+            &["--kind", "pi", "--cwd", cwd, "Write the tests"],
+        ));
+        assert_eq!(refused["error"]["code"], "agent_cwd_not_found", "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(cwd) && message.contains(explanation),
+            "{message}"
+        );
+        assert_eq!(server.topology(), before);
+        assert!(!server.pi_args.exists());
+    }
     server.stop();
 }

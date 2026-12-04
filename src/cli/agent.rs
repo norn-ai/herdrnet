@@ -8,8 +8,7 @@ use crate::api::schema::{
     AgentPromptWaitOptions, AgentReadParams, AgentRenameParams, AgentRepliesParams,
     AgentRequestAnswer, AgentRequestDecision, AgentSendKeysParams, AgentShowParams,
     AgentStartInNewWorkspaceParams, AgentTarget, AgentToolCallsParams, AgentWaitParams,
-    EmptyParams, ErrorBody, ErrorResponse, Method, PaneRightClickTarget, PaneSplitParams,
-    PaneTarget, ReadFormat, ReadSource, Request, SplitDirection,
+    EmptyParams, ErrorBody, ErrorResponse, Method, PaneTarget, ReadFormat, ReadSource, Request,
 };
 
 /// Sends the requests of `herdr agent start` and similar multi-step commands
@@ -993,7 +992,7 @@ struct AgentCallArgs {
 enum CalleeArgs {
     /// A running agent, written like an `agent prompt` target.
     Existing(String),
-    /// An agent to start in a new pane beside the caller.
+    /// This agent starts in its own hidden workspace.
     New(NewCalleeArgs),
 }
 
@@ -1003,7 +1002,7 @@ struct NewCalleeArgs {
     kind: String,
     /// The agent's name; one is generated when absent.
     name: Option<String>,
-    /// Working directory of the new pane; the caller's when absent.
+    /// The agent uses this directory if one was provided. Otherwise it uses the caller's directory.
     cwd: Option<String>,
     agent_args: Vec<String>,
 }
@@ -1021,12 +1020,7 @@ fn agent_call(args: &[String]) -> std::io::Result<i32> {
         CalleeArgs::Existing(target) => {
             super::print_response(&super::send_request(&agent_call_request(&call, target))?)
         }
-        CalleeArgs::New(new) => match new.name.as_deref() {
-            Some(name) if split_machine(name).is_some() => {
-                call_new_agent_elsewhere(&call, new, name)
-            }
-            _ => call_new_agent(&call, new),
-        },
+        CalleeArgs::New(new) => call_new_agent(&call, new),
     }
 }
 
@@ -1091,7 +1085,7 @@ fn parse_agent_call_args(
                 }
                 if machine.is_some() && cwd.is_none() {
                     return Err(
-                        "--name NAME@MACHINE starts the agent on another machine and needs --cwd PATH there"
+                        "When you use --name NAME@MACHINE, pass the agent's directory on that machine with --cwd PATH."
                             .into(),
                     );
                 }
@@ -1146,114 +1140,110 @@ fn agent_call_request(call: &AgentCallArgs, target: &str) -> Request {
     }
 }
 
-/// Starts a new agent in a pane split off the caller's, then calls it.
-///
-/// Whatever can be checked before the split is checked first, so a refused
-/// call leaves the layout as it was. Once the pane exists it stays whatever
-/// fails next, and the error names it, so that a person can deal with the
-/// agent there and the caller can retry with it or close the pane.
+/// Starts an agent in its own hidden workspace and sends it the task.
 fn call_new_agent(call: &AgentCallArgs, new: &NewCalleeArgs) -> std::io::Result<i32> {
     let caller = match calling_agent_pane(call)? {
         Ok(caller) => caller,
         Err(refusal) => return super::print_response(&refusal),
     };
-    let caller = &caller["result"]["pane"];
-    let agents = super::send_request(&Request {
-        id: "cli:agent:call:agents".into(),
-        method: Method::AgentList(EmptyParams::default()),
-    })?;
-    if agents.get("error").is_some() {
-        return super::print_response(&agents);
-    }
-    let mut taken = agent_names(&agents);
-    if let Some(name) = new.name.as_deref().filter(|name| taken.contains(*name)) {
+    let Some(cwd) = new_agent_cwd(new, &caller["result"]["pane"]) else {
         return super::print_response(&cli_agent_error(
             "cli:agent:call",
-            "agent_name_taken",
-            format!("agent name {name} is already used"),
+            "agent_cwd_not_found",
+            "The caller's working directory is unavailable. Pass an absolute path with --cwd.",
         ));
-    }
-
-    let split = super::send_request(&Request {
-        id: "cli:agent:call:split".into(),
-        method: Method::PaneSplit(PaneSplitParams {
-            workspace_id: None,
-            target_pane_id: Some(call.caller_pane_id.clone()),
-            direction: SplitDirection::Right,
-            ratio: None,
-            cwd: new_agent_cwd(new, caller),
-            focus: false,
-            right_click: PaneRightClickTarget::Herdr,
-            env: std::collections::HashMap::new(),
-        }),
-    })?;
-    if split.get("error").is_some() {
-        return super::print_response(&split);
-    }
-    let Some(pane_id) = split["result"]["pane"]["pane_id"]
-        .as_str()
-        .map(str::to_owned)
-    else {
-        return super::print_response(&cli_agent_error(
-            "cli:agent:call:split",
-            "pane_split_failed",
-            "pane split response did not include pane_id",
-        ));
+    };
+    let mut taken = if new.name.is_none() {
+        let agents = super::send_request(&Request {
+            id: "cli:agent:call:agents".into(),
+            method: Method::AgentList(EmptyParams::default()),
+        })?;
+        if agents.get("error").is_some() {
+            return super::print_response(&agents);
+        }
+        agent_names(&agents)
+    } else {
+        Default::default()
     };
 
     let mut attempts = 0;
-    let name = loop {
+    loop {
         let name = new
             .name
             .clone()
             .unwrap_or_else(|| generated_agent_name(&new.kind, &taken));
-        let started = start_agent_in_pane(
-            &mut CliApi,
-            "cli:agent:start",
-            &AgentStartRequest {
+        let (label, machine) = match split_machine(&name) {
+            Some((label, machine)) => (label, Some(machine)),
+            None => (name.as_str(), None),
+        };
+        let started = match super::send_request(&Request {
+            id: "cli:agent:start".into(),
+            method: Method::AgentStartInNewWorkspace(AgentStartInNewWorkspaceParams {
                 name: name.clone(),
                 kind: new.kind.clone(),
-                pane_id: pane_id.clone(),
-                agent_args: new.agent_args.clone(),
+                cwd: cwd.clone(),
+                hidden: true,
+                label: Some(label.to_owned()),
+                args: new.agent_args.clone(),
                 timeout_ms: None,
-            },
-        );
-        let response = match started {
-            Ok(AgentStartEnd::Ready(_)) => break name,
-            Ok(AgentStartEnd::Refused(response) | AgentStartEnd::NotReady(response)) => response,
-            Ok(AgentStartEnd::WaitFailed(err)) | Err(err) => {
-                return print_kept_pane_transport_error(
+            }),
+        }) {
+            Ok(response) => response,
+            Err(err) => {
+                return print_agent_transport_error(
                     err,
                     "cli:agent:start",
                     "agent_start_transport_failed",
-                    &pane_id,
-                    &name,
                 );
             }
         };
-        attempts += 1;
-        let generated_name_was_taken = new.name.is_none()
-            && response["error"]["code"].as_str() == Some("agent_name_taken")
-            && attempts < GENERATED_NAME_ATTEMPTS;
-        if !generated_name_was_taken {
-            return super::print_response(&kept_pane_error(response, &pane_id, &name));
+        if started.get("error").is_none() {
+            return call_started_agent(call, &name, machine, &started["result"]["agent"]);
         }
-        taken.insert(name);
+        attempts += 1;
+        if new.name.is_none()
+            && started["error"]["code"].as_str() == Some("agent_name_taken")
+            && attempts < GENERATED_NAME_ATTEMPTS
+        {
+            taken.insert(name);
+            continue;
+        }
+        return report_new_agent_start_error(started, &name, machine);
+    }
+}
+
+/// Identifies the agent and its workspace when a failed start leaves them open.
+fn report_new_agent_start_error(
+    mut response: serde_json::Value,
+    name: &str,
+    machine: Option<&str>,
+) -> std::io::Result<i32> {
+    let Some(error) = response["error"].as_object_mut().filter(|error| {
+        error
+            .get("workspace_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some()
+    }) else {
+        return super::print_response(&response);
     };
 
-    match super::send_request(&agent_call_request(call, &name)) {
-        Ok(response) if response.get("error").is_some() => {
-            super::print_response(&kept_pane_error(response, &pane_id, &name))
+    error.insert("agent_name".into(), name.into());
+    if let Some(machine) = machine {
+        for key in ["workspace_id", "pane_id"] {
+            if let Some(id) = error.get(key).and_then(serde_json::Value::as_str) {
+                let qualified = format!("{id}@{machine}");
+                error.insert(key.into(), qualified.into());
+            }
         }
-        Ok(response) => super::print_response(&response),
-        Err(err) => print_kept_pane_transport_error(
-            err,
-            "cli:agent:call",
-            "agent_call_transport_failed",
-            &pane_id,
-            &name,
-        ),
+        if let Some(text) = error.get("message").and_then(serde_json::Value::as_str) {
+            let message = format!(
+                "{}. The workspace is on machine {machine}.",
+                text.trim_end_matches('.'),
+            );
+            error.insert("message".into(), message.into());
+        }
     }
+    super::print_response(&response)
 }
 
 /// The `pane get` response for the calling agent's pane, or the error to
@@ -1280,72 +1270,48 @@ fn calling_agent_pane(
     Ok(Ok(caller))
 }
 
-/// Starts a new agent named `name`, written `NAME@MACHINE`, on that machine
-/// and calls it.
-///
-/// That machine has no pane of the caller to split, so its server opens a
-/// workspace in `--cwd` for the agent (`agent.start_in_new_workspace`). The
-/// caller is checked first, so a refused call starts nothing. Once the agent
-/// runs it stays whatever fails next, and the error names its pane with the
-/// machine, so that the caller can retry or close it with
-/// `herdr pane close PANE@MACHINE`.
-fn call_new_agent_elsewhere(
+/// Sends the task and includes the workspace in any error after startup succeeded.
+fn call_started_agent(
     call: &AgentCallArgs,
-    new: &NewCalleeArgs,
     name: &str,
+    machine: Option<&str>,
+    agent: &serde_json::Value,
 ) -> std::io::Result<i32> {
-    if let Err(refusal) = calling_agent_pane(call)? {
-        return super::print_response(&refusal);
-    }
-    let Some(cwd) = new.cwd.clone() else {
+    let (Some(workspace_id), Some(pane_id)) =
+        (agent["workspace_id"].as_str(), agent["pane_id"].as_str())
+    else {
         return super::print_response(&cli_agent_error(
-            "cli:agent:call",
-            "invalid_request",
-            "a new agent on another machine needs --cwd",
+            "cli:agent:start",
+            "agent_start_failed",
+            "The start response did not identify the agent's workspace and pane.",
         ));
     };
-    let started = super::send_request(&Request {
-        id: "cli:agent:start".into(),
-        method: Method::AgentStartInNewWorkspace(AgentStartInNewWorkspaceParams {
-            name: name.to_owned(),
-            kind: new.kind.clone(),
-            cwd,
-            hidden: false,
-            label: None,
-            args: new.agent_args.clone(),
-            timeout_ms: None,
-        }),
-    })?;
-    if started.get("error").is_some() {
-        return super::print_response(&started);
-    }
-    let pane_id = match (
-        started["result"]["agent"]["pane_id"].as_str(),
-        split_machine(name),
-    ) {
-        (Some(pane_id), Some((_, machine))) => format!("{pane_id}@{machine}"),
-        _ => {
-            return super::print_response(&cli_agent_error(
-                "cli:agent:start",
-                "agent_start_failed",
-                "agent start response did not include pane_id",
-            ))
+
+    let response = match super::send_request(&agent_call_request(call, name)) {
+        Ok(response) if response.get("error").is_none() => return super::print_response(&response),
+        Ok(response) => response,
+        Err(err) => {
+            let Some(response) = agent_transport_error_response(
+                err,
+                "cli:agent:call",
+                "agent_call_transport_failed",
+            )?
+            else {
+                return Ok(1);
+            };
+            response
         }
     };
-
-    match super::send_request(&agent_call_request(call, name)) {
-        Ok(response) if response.get("error").is_some() => {
-            super::print_response(&kept_pane_error(response, &pane_id, name))
-        }
-        Ok(response) => super::print_response(&response),
-        Err(err) => print_kept_pane_transport_error(
-            err,
-            "cli:agent:call",
-            "agent_call_transport_failed",
-            &pane_id,
-            name,
-        ),
-    }
+    let on_machine = |id: &str| match machine {
+        Some(machine) => format!("{id}@{machine}"),
+        None => id.to_owned(),
+    };
+    super::print_response(&kept_workspace_call_error(
+        response,
+        &on_machine(workspace_id),
+        &on_machine(pane_id),
+        name,
+    ))
 }
 
 /// Whether the pane described by a `pane get` result runs an agent that
@@ -1379,9 +1345,8 @@ fn generated_agent_name(kind: &str, taken: &std::collections::BTreeSet<String>) 
     }
 }
 
-/// Where the new agent's pane starts: `--cwd`, or where the calling agent
-/// runs, which the caller's `pane get` result reports as its foreground
-/// directory, or else its shell's. `None` leaves it to `pane.split`.
+/// Chooses the working directory for the new agent.
+/// Uses the caller's foreground directory or shell directory when `--cwd` is absent.
 fn new_agent_cwd(new: &NewCalleeArgs, caller: &serde_json::Value) -> Option<String> {
     new.cwd.clone().or_else(|| {
         caller["foreground_cwd"]
@@ -1391,10 +1356,10 @@ fn new_agent_cwd(new: &NewCalleeArgs, caller: &serde_json::Value) -> Option<Stri
     })
 }
 
-/// Adds the pane that a failed `agent call --kind` created, and its agent,
-/// to the error `response`.
-fn kept_pane_error(
+/// Adds the workspace, pane, and agent that remain available after a failed call.
+fn kept_workspace_call_error(
     mut response: serde_json::Value,
+    workspace_id: &str,
     pane_id: &str,
     agent_name: &str,
 ) -> serde_json::Value {
@@ -1406,25 +1371,16 @@ fn kept_pane_error(
             .get("message")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        let message = format!("{message}; the new pane {pane_id} (agent {agent_name}) stays open");
+        let message = format!(
+            "{}. The workspace {workspace_id} remains open for agent {agent_name} in pane {pane_id}.",
+            message.trim_end_matches('.'),
+        );
         error.insert("message".into(), message.into());
+        error.insert("workspace_id".into(), workspace_id.into());
         error.insert("pane_id".into(), pane_id.into());
         error.insert("agent_name".into(), agent_name.into());
     }
     response
-}
-
-fn print_kept_pane_transport_error(
-    err: std::io::Error,
-    request_id: &str,
-    code: &str,
-    pane_id: &str,
-    agent_name: &str,
-) -> std::io::Result<i32> {
-    match agent_transport_error_response(err, request_id, code)? {
-        Some(response) => super::print_response(&kept_pane_error(response, pane_id, agent_name)),
-        None => Ok(1),
-    }
 }
 
 fn agent_send_keys(args: &[String]) -> std::io::Result<i32> {
@@ -1732,8 +1688,8 @@ mod tests {
     }
 
     #[test]
-    fn errors_after_the_split_name_the_kept_pane_and_its_agent() {
-        let error = kept_pane_error(
+    fn errors_after_a_call_name_the_workspace_and_its_agent() {
+        let error = kept_workspace_call_error(
             serde_json::json!({
                 "id": "cli:agent:start",
                 "error": {
@@ -1741,17 +1697,19 @@ mod tests {
                     "message": "agent codex-1 is blocked during startup and is not ready for prompts"
                 }
             }),
-            "w1:p2",
+            "w2",
+            "w2:p1",
             "codex-1",
         );
 
         assert_eq!(error["id"], "cli:agent:start");
         assert_eq!(error["error"]["code"], "agent_not_ready");
-        assert_eq!(error["error"]["pane_id"], "w1:p2");
+        assert_eq!(error["error"]["workspace_id"], "w2");
+        assert_eq!(error["error"]["pane_id"], "w2:p1");
         assert_eq!(error["error"]["agent_name"], "codex-1");
         assert_eq!(
             error["error"]["message"],
-            "agent codex-1 is blocked during startup and is not ready for prompts; the new pane w1:p2 (agent codex-1) stays open"
+            "agent codex-1 is blocked during startup and is not ready for prompts. The workspace w2 remains open for agent codex-1 in pane w2:p1."
         );
     }
 }

@@ -451,17 +451,17 @@ fn agent_command() -> Command {
                 .arg(
                     option("kind", "KIND")
                         .value_parser(agent_kind_values())
-                        .help("Start an agent of this kind beside the calling agent and call it"),
+                        .help("Start an agent of this kind in a hidden workspace and call it."),
                 )
                 .arg(
                     option("name", "NAME")
                         .requires("kind")
-                        .help("Name of the started agent (default: <KIND>-<N>); NAME@MACHINE starts it on another machine"),
+                        .help("Name the new agent. Herdr uses <KIND>-<N> by default. Use NAME@MACHINE to start it on another machine."),
                 )
                 .arg(
                     path_option("cwd", "PATH")
                         .requires("kind")
-                        .help("Working directory of the started agent (default: the caller's; required with NAME@MACHINE)"),
+                        .help("Use this absolute directory for the new agent. The caller's directory is the default for local calls. Calls with NAME@MACHINE require a directory on that machine."),
                 )
                 .arg(
                     Arg::new("agent_args")
@@ -472,7 +472,7 @@ fn agent_command() -> Command {
                         .help("Arguments for the agent that --kind starts"),
                 )
                 .after_help(
-                    "The target must be idle or done. The command returns once the task reached the target's terminal and prints the call id. When the target's turn ends, when it waits for input, and when it goes away, Herdr submits a one-line [herdr] notice to the calling agent once that agent is idle; the notice names the command that reads the reply, such as herdr agent replies <TARGET> --after <SEQ>, and never contains the reply. The calling agent is the one in --to PANE, or else in HERDR_PANE_ID.\n\nWith --kind, Herdr splits the calling agent's pane to the right without moving focus, starts the agent there like herdr agent start, and calls it. If that agent does not start or the call fails, the error names the new pane, which stays open. The pane also stays open after the call; close it with herdr pane close <PANE> when done.\n\nWith --name NAME@MACHINE, the agent starts on that machine, reached through this server's relay, in a new workspace opened in --cwd there, and the error of a failed call names its pane as PANE@MACHINE. A TARGET@MACHINE target calls an agent on another machine the same way; a machine that is this server's own is handled here.",
+                    "The target must be idle or done. The command returns once the task reached the target's terminal and prints the call id. When the target's turn ends, when it waits for input, and when it goes away, Herdr submits a one-line [herdr] notice to the calling agent once that agent is idle; the notice names the command that reads the reply, such as herdr agent replies <TARGET> --after <SEQ>, and never contains the reply. The calling agent is the one in --to PANE, or else in HERDR_PANE_ID.\n\nWith --kind, Herdr starts the helper in a new hidden workspace with the helper's name. The calling agent's layout and focus stay the same. If the helper launches but cannot take the call, the error identifies the workspace that remains open. To open it, run herdr agent show <NAME>. To close the helper's pane, run herdr pane close <PANE>.\n\nWith --name NAME@MACHINE, Herdr starts the helper through this server's relay. Pass an existing absolute directory on that machine with --cwd. If the helper's workspace stays open after a failed call, the error identifies it as WORKSPACE@MACHINE and the pane as PANE@MACHINE. To call an agent that is already running on another machine, use TARGET@MACHINE. Herdr handles targets on this server's own machine locally.",
                 ),
         )
         .subcommand(
@@ -1590,6 +1590,7 @@ mod tests {
         assert!(help.contains("herdr agent call <TARGET> <TEXT>"), "{help}");
         assert!(help.contains("herdr agent call --kind <KIND>"), "{help}");
         assert!(help.contains("HERDR_PANE_ID"), "{help}");
+        assert!(help.contains("hidden workspace"), "{help}");
         assert!(help.contains("herdr pane close"), "{help}");
     }
 

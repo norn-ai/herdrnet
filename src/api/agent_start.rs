@@ -180,9 +180,8 @@ pub(crate) fn start_agent_in_pane(
 /// What can be checked before the workspace exists is checked first, and a
 /// start that `agent.start` refuses closes the workspace again, so a refused
 /// request leaves nothing behind. When the agent was launched but did not
-/// become ready, the workspace stays open and the error names it, so that a
-/// person can deal with the agent there, as `herdr agent call --kind` keeps
-/// its new pane.
+/// become ready, the workspace stays open and the error identifies it so
+/// that a person can deal with the agent there.
 pub(crate) fn start_agent_in_new_workspace(
     api: &mut impl ApiRequests,
     request_id: &str,
@@ -259,14 +258,17 @@ fn refuse_new_workspace_start(
         return Ok(Some(error_response(
             request_id,
             "agent_cwd_not_found",
-            format!("directory {} is not an absolute path", params.cwd),
+            format!("The directory {} must be an absolute path.", params.cwd),
         )));
     }
     if !cwd.is_dir() {
         return Ok(Some(error_response(
             request_id,
             "agent_cwd_not_found",
-            format!("directory {} does not exist on this machine", params.cwd),
+            format!(
+                "The directory {} does not exist on this machine.",
+                params.cwd
+            ),
         )));
     }
     let agents = api.send(&Request {
@@ -317,8 +319,10 @@ fn kept_workspace_error(mut response: Value, workspace_id: &str, pane_id: &str) 
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let message =
-            format!("{message}; the new workspace {workspace_id} (pane {pane_id}) stays open");
+        let message = format!(
+            "{}. The new workspace {workspace_id} remains open with pane {pane_id}.",
+            message.trim_end_matches('.'),
+        );
         error.insert("message".into(), message.into());
         error.insert("workspace_id".into(), workspace_id.into());
         error.insert("pane_id".into(), pane_id.into());

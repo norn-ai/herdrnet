@@ -870,9 +870,18 @@ impl App {
         pane_id: crate::layout::PaneId,
         event: crate::ghostty::FocusEvent,
     ) {
-        let Some(runtime) = self.state.workspaces.get(ws_idx).and_then(|_| {
+        let runtime_for_workspace = |index| {
             self.state
-                .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
+                .runtime_for_pane_in_workspace(&self.terminal_runtimes, index, pane_id)
+        };
+        // Reordering can move a pane after its last focus position was recorded.
+        let Some(runtime) = runtime_for_workspace(ws_idx).or_else(|| {
+            let index = self
+                .state
+                .workspaces
+                .iter()
+                .position(|workspace| workspace.pane_state(pane_id).is_some())?;
+            runtime_for_workspace(index)
         }) else {
             return;
         };
@@ -1088,18 +1097,17 @@ impl App {
             }
             Method::AgentGet(target) => return self.handle_agent_get(request.id, target),
             Method::AgentFocus(target) => return self.handle_agent_focus(request.id, target),
+            Method::AgentHide(target) => return self.handle_agent_hide(request.id, target),
+            Method::AgentShow(params) => return self.handle_agent_show(request.id, params),
             Method::AgentRename(params) => return self.handle_agent_rename(request.id, params),
             Method::AgentViewSet(params) => return self.handle_agent_view_set(request.id, params),
             Method::AgentViewClear(params) => {
                 return self.handle_agent_view_clear(request.id, params);
             }
             Method::AgentStart(params) => return self.handle_agent_start(request.id, params),
-            Method::AgentStartInNewWorkspace(_) => {
-                return responses::encode_error(
-                    request.id,
-                    "invalid_request",
-                    "agent.start_in_new_workspace is handled by the api server",
-                );
+            Method::AgentStartInNewWorkspace(params) => {
+                // Create the workspace here before the API connection thread starts the agent.
+                return self.create_agent_workspace(request.id, params);
             }
             Method::AgentPrompt(_) => {
                 return responses::encode_error(

@@ -188,10 +188,16 @@ impl App {
             return encode_error(id, "layout_apply_failed", "new layout tab disappeared");
         };
 
-        if params.focus || replace_was_active {
-            self.state.switch_workspace_tab(ws_idx, new_tab_idx);
+        let ws_idx = if params.focus || replace_was_active {
+            let ws_idx = self
+                .state
+                .switch_workspace_tab(ws_idx, new_tab_idx)
+                .unwrap_or(ws_idx);
             self.state.mode = Mode::Terminal;
-        }
+            ws_idx
+        } else {
+            ws_idx
+        };
         self.schedule_session_save();
         if let Some(tab) = self.tab_info(ws_idx, new_tab_idx) {
             self.emit_event(EventEnvelope {

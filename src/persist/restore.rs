@@ -420,6 +420,7 @@ fn restore_workspace(
     (
         Some(Workspace {
             id: workspace_id,
+            hidden: snap.hidden,
             custom_name: snap.custom_name.clone(),
             identity_cwd: snap.identity_cwd.clone(),
             cached_identity_cwd: snap.identity_cwd.clone(),
@@ -1311,6 +1312,7 @@ mod tests {
         let snapshot = SessionSnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
             workspaces: vec![WorkspaceSnapshot {
+                hidden: false,
                 id: Some("workspace".into()),
                 custom_name: None,
                 identity_cwd: cwd.clone(),
@@ -1392,6 +1394,7 @@ mod tests {
         let snapshot = SessionSnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
             workspaces: vec![WorkspaceSnapshot {
+                hidden: false,
                 id: Some("w1".into()),
                 custom_name: None,
                 identity_cwd: cwd.clone(),
@@ -1502,6 +1505,7 @@ mod tests {
         let snapshot = SessionSnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
             workspaces: vec![WorkspaceSnapshot {
+                hidden: false,
                 id: Some("w1".into()),
                 custom_name: None,
                 identity_cwd: cwd.clone(),
@@ -1621,8 +1625,9 @@ mod tests {
         let mut state = crate::app::AppState::test_new();
         state.workspaces = workspaces;
         state.terminals = terminals;
-        state.active = Some(0);
-        state.selected = 0;
+        state.active = snapshot.active;
+        state.selected = snapshot.selected;
+        state.normalize_restored_workspaces();
         state
     }
 
@@ -1657,6 +1662,34 @@ mod tests {
     }
 
     #[test]
+    fn hidden_workspace_round_trip_normalizes_released_client_drag_order() {
+        let mut state = crate::app::AppState::test_with_adversarial_identity_state();
+        state.workspaces = ["A", "hidden", "B", "C"].map(Workspace::test_new).into();
+        state.ensure_test_terminals();
+        let snapshot = capture_without_launchable_panes(&mut state, "hidden-order");
+        let mut json = serde_json::to_value(snapshot).unwrap();
+        json["workspaces"][1]["hidden"] = true.into();
+        let mut restored = restore_without_runtimes(&serde_json::from_value(json).unwrap());
+
+        // v0.9.1 uses the projected list length as insert_index for a drop at the end.
+        assert!(restored.move_workspace(0, 3));
+        let captured = capture_without_launchable_panes(&mut restored, "hidden-restored");
+        let json = serde_json::to_value(captured).unwrap();
+        let labels: Vec<_> = json["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|workspace| workspace["custom_name"].as_str().unwrap())
+            .collect();
+
+        assert_eq!(labels, ["B", "C", "A", "hidden"]);
+        assert_eq!(json["version"], 3);
+        assert_eq!(json["workspaces"][3]["hidden"], true);
+        assert!(json["workspaces"][0].get("hidden").is_none());
+        restored.assert_invariants_for_test();
+    }
+
+    #[test]
     fn restore_never_reissues_the_id_of_a_closed_highest_workspace() {
         let mut state = crate::app::AppState::test_with_adversarial_identity_state();
         let closed = Workspace::test_new("closed");
@@ -1675,6 +1708,7 @@ mod tests {
     fn legacy_restore_precomputes_missing_public_pane_numbers() {
         let cwd = std::env::current_dir().unwrap();
         let snapshot = WorkspaceSnapshot {
+            hidden: false,
             id: Some("w1".into()),
             custom_name: None,
             identity_cwd: cwd,
@@ -1714,6 +1748,7 @@ mod tests {
         let snapshot = SessionSnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
             workspaces: vec![WorkspaceSnapshot {
+                hidden: false,
                 id: Some("workspace".into()),
                 custom_name: None,
                 identity_cwd: cwd.clone(),
@@ -1967,6 +2002,7 @@ mod tests {
         let snapshot = SessionSnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
             workspaces: vec![WorkspaceSnapshot {
+                hidden: false,
                 id: Some("workspace".into()),
                 custom_name: None,
                 identity_cwd: cwd,

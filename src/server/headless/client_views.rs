@@ -72,6 +72,7 @@ impl HeadlessServer {
             .and_then(crate::server::clients::ClientShellLocation::focused_tab_id);
         tab_id
             .and_then(|tab_id| self.app.parse_tab_id(tab_id))
+            .filter(|(index, _)| !self.app.state.workspaces[*index].hidden)
             .map(|(workspace_index, tab_index)| crate::ui::TabSurfaceTarget {
                 workspace_index,
                 tab_index,
@@ -98,12 +99,18 @@ impl HeadlessServer {
         let fallback_workspace_id = self
             .app
             .state
-            .workspaces
-            .first()
-            .map(|_| self.app.public_workspace_id(0));
+            .nearest_visible_workspace(0)
+            .map(|index| self.app.public_workspace_id(index));
         let mut active_tab_ids = HashMap::new();
         let mut tab_workspace_ids = HashMap::new();
-        for (workspace_index, workspace) in self.app.state.workspaces.iter().enumerate() {
+        for (workspace_index, workspace) in self
+            .app
+            .state
+            .workspaces
+            .iter()
+            .take(self.app.state.visible_workspace_count())
+            .enumerate()
+        {
             let workspace_id = self.app.public_workspace_id(workspace_index);
             if let Some(tab_id) = self
                 .app
@@ -122,6 +129,39 @@ impl HeadlessServer {
             fallback_workspace_id,
             active_tab_ids,
             tab_workspace_ids,
+        }
+    }
+
+    fn agent_hide_origin(&self, method: &api::schema::Method) -> Option<(String, usize)> {
+        let api::schema::Method::AgentHide(params) = method else {
+            return None;
+        };
+        let agent = self.app.resolve_agent_target(&params.target).ok()?;
+        Some((self.app.public_workspace_id(agent.ws_idx), agent.ws_idx))
+    }
+
+    fn redirect_clients_from_hidden_workspace(&mut self, origin: Option<(String, usize)>) {
+        let Some((hidden_id, old_index)) = origin else {
+            return;
+        };
+        let Some(index) = self.app.parse_workspace_id(&hidden_id) else {
+            return;
+        };
+        if !self.app.state.workspaces[index].hidden {
+            return;
+        }
+        let Some(fallback) = self.app.state.nearest_visible_workspace(old_index) else {
+            return;
+        };
+        let fallback_id = self.app.public_workspace_id(fallback);
+        for location in self
+            .clients
+            .values_mut()
+            .filter_map(|client| client.shell_location.as_mut())
+        {
+            if location.focused_workspace_id.as_deref() == Some(hidden_id.as_str()) {
+                location.focus_workspace(fallback_id.clone());
+            }
         }
     }
 
@@ -210,6 +250,7 @@ impl HeadlessServer {
         self.app
             .state
             .switch_workspace_tab(target.workspace_index, target.tab_index)
+            .is_some()
     }
 
     fn focus_shell_client_on_default_target(&mut self, client_id: u64) -> bool {
@@ -227,7 +268,10 @@ impl HeadlessServer {
 
         matches!(
             method,
-            Method::CommandInvoke(_)
+            Method::AgentHide(_)
+                | Method::AgentShow(_)
+                | Method::AgentStartInNewWorkspace(_)
+                | Method::CommandInvoke(_)
                 | Method::PaneClose(_)
                 | Method::PaneEditScrollback(_)
                 | Method::PaneMove(_)
@@ -248,6 +292,8 @@ impl HeadlessServer {
         matches!(
             method,
             Method::AgentFocus(_)
+                | Method::AgentHide(_)
+                | Method::AgentShow(_)
                 | Method::CommandInvoke(_)
                 | Method::LayoutSetSplitRatio(_)
                 | Method::PaneClose(_)
@@ -289,6 +335,8 @@ impl HeadlessServer {
         matches!(
             method,
             Method::AgentFocus(_)
+                | Method::AgentHide(_)
+                | Method::AgentShow(_)
                 | Method::CommandInvoke(_)
                 | Method::LayoutSetSplitRatio(_)
                 | Method::PaneClose(_)
@@ -810,6 +858,7 @@ impl HeadlessServer {
     ) -> bool {
         let target_before = self.default_shell_target();
         let popup_before = self.app.state.popup_pane.is_some();
+        let hide_origin = self.agent_hide_origin(&msg.request.method);
         let method_claims_geometry = Self::public_request_may_change_geometry(&msg.request.method);
         let explicit_public_focus_target = match &msg.request.method {
             api::schema::Method::WorkspaceFocus(params) => self
@@ -841,9 +890,11 @@ impl HeadlessServer {
                     })
                 }),
             _ => None,
-        };
+        }
+        .and_then(|target| self.tab_id_for_target(target));
         let agent_focus_target = match &msg.request.method {
             api::schema::Method::AgentFocus(params) => Some(params.target.clone()),
+            api::schema::Method::AgentShow(params) if params.focus => Some(params.target.clone()),
             _ => None,
         };
         let create_focus_requested = match &msg.request.method {
@@ -891,8 +942,14 @@ impl HeadlessServer {
             .flatten();
         let target_changed = self.default_shell_target() != target_before;
         let explicit_focus_succeeded = successful_agent_focus_target
+            .and_then(|target| self.tab_id_for_target(target))
             .or(explicit_public_focus_target)
-            .is_some_and(|target| self.default_shell_target() == Some(target));
+            .is_some_and(|tab_id| {
+                self.default_shell_target()
+                    .and_then(|target| self.tab_id_for_target(target))
+                    .as_deref()
+                    == Some(tab_id.as_str())
+            });
         let public_focus_succeeded = explicit_focus_succeeded
             || (create_focus_requested && target_changed)
             || (inspect_worktree_open && proxied_request_succeeded)
@@ -900,6 +957,7 @@ impl HeadlessServer {
         if public_focus_succeeded {
             self.focus_all_shell_clients_on_default_target();
         }
+        self.redirect_clients_from_hidden_workspace(hide_origin);
         if reconcile
             || target_changed
             || pane_move_focus_succeeded
@@ -919,6 +977,7 @@ impl HeadlessServer {
     ) -> bool {
         let focus_before = self.shell_focus_target(client_id);
         let focused_tabs_before = self.focused_shell_tabs();
+        let hide_origin = self.agent_hide_origin(&msg.request.method);
         let method_claims_geometry = Self::shell_endpoint_claims_geometry(&msg.request.method);
         let reconcile = Self::shell_locations_may_need_reconcile(&msg.request.method);
         let all_focus_before = reconcile.then(|| self.shell_focus_targets());
@@ -928,6 +987,7 @@ impl HeadlessServer {
         let popup_before = self.app.state.popup_pane.is_some();
         let popup_owner = self.shell_tab_id_for_client(client_id);
         let changed = self.handle_api_request_with_shutdown_check_inner(msg, false);
+        self.redirect_clients_from_hidden_workspace(hide_origin);
         self.focus_shell_client_on_default_target(client_id);
         if !popup_before && self.app.state.popup_pane.is_some() {
             self.popup_owner_tab_id = popup_owner;

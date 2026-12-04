@@ -590,6 +590,8 @@ pub struct PaneSetRemoteAnswersParams {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneInfo {
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub hidden: bool,
     pub pane_id: String,
     pub terminal_id: String,
     pub workspace_id: String,

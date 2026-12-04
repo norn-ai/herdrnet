@@ -6,8 +6,8 @@ use crate::agent_history::{self, ReadOptions, TranscriptKind};
 use crate::agent_resume::AgentSessionRefKind;
 use crate::api::schema::{
     AgentHistoryParams, AgentInfo, AgentPromptParams, AgentRenameParams, AgentRepliesParams,
-    AgentReplyInfo, AgentSendKeysParams, AgentStartParams, AgentTarget, AgentToolCallInfo,
-    AgentToolCallsParams, ErrorBody, PaneReadResult, ResponseResult,
+    AgentReplyInfo, AgentSendKeysParams, AgentShowParams, AgentStartParams, AgentTarget,
+    AgentToolCallInfo, AgentToolCallsParams, ErrorBody, PaneReadResult, ResponseResult,
 };
 use crate::app::App;
 
@@ -300,6 +300,75 @@ impl App {
             Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
         };
 
+        encode_success(id, ResponseResult::AgentInfo { agent })
+    }
+
+    pub(super) fn handle_agent_hide(&mut self, id: String, target: AgentTarget) -> String {
+        let resolved = match self.resolve_agent(&target.target) {
+            Ok(resolved) => resolved,
+            Err(err) => return encode_error_body(id, err),
+        };
+        let workspace = &self.state.workspaces[resolved.ws_idx];
+        let ws_idx = if workspace.public_pane_numbers.len() > 1 {
+            let response = self.move_pane(
+                id.clone(),
+                crate::api::schema::PaneMoveParams {
+                    pane_id: resolved.agent.pane_id,
+                    destination: crate::api::schema::PaneMoveDestination::NewWorkspace {
+                        label: resolved.agent.name,
+                        tab_label: None,
+                    },
+                    focus: false,
+                },
+                true,
+            );
+            let Some(ws_idx) = self.state.workspaces.iter().position(|workspace| {
+                workspace.hidden
+                    && workspace.pane_state(resolved.pane_id).is_some()
+                    && workspace.public_pane_numbers.len() == 1
+            }) else {
+                return response;
+            };
+            ws_idx
+        } else {
+            self.set_agent_workspace_hidden(resolved.ws_idx, true)
+        };
+        self.agent_visibility_response(id, ws_idx, resolved.pane_id)
+    }
+
+    pub(super) fn handle_agent_show(&mut self, id: String, params: AgentShowParams) -> String {
+        let resolved = match self.resolve_agent(&params.target) {
+            Ok(resolved) => resolved,
+            Err(err) => return encode_error_body(id, err),
+        };
+        let ws_idx = self.set_agent_workspace_hidden(resolved.ws_idx, false);
+        if params.focus {
+            self.state.focus_pane_in_workspace(ws_idx, resolved.pane_id);
+            self.state.mark_active_tab_seen();
+            self.state.mode = crate::app::Mode::Terminal;
+        }
+        self.agent_visibility_response(id, ws_idx, resolved.pane_id)
+    }
+
+    fn set_agent_workspace_hidden(&mut self, ws_idx: usize, hidden: bool) -> usize {
+        if self.state.workspaces[ws_idx].hidden == hidden {
+            return ws_idx;
+        }
+        let index = self.state.set_workspace_hidden(ws_idx, hidden);
+        self.emit_workspace_updated(index);
+        self.schedule_session_save();
+        index
+    }
+
+    fn agent_visibility_response(
+        &self,
+        id: String,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) -> String {
+        let Some(agent) = self.agent_info(ws_idx, pane_id) else {
+            return encode_error(id, "agent_not_found", "agent not found");
+        };
         encode_success(id, ResponseResult::AgentInfo { agent })
     }
 

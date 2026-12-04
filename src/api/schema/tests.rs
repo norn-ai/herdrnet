@@ -337,6 +337,7 @@ fn agent_reply_requests_and_response_round_trip() {
         id: "req_replies".into(),
         result: ResponseResult::AgentReplies {
             agent: AgentInfo {
+                hidden: false,
                 terminal_id: "term_1".into(),
                 name: Some("reviewer".into()),
                 agent: Some("claude".into()),
@@ -766,6 +767,7 @@ fn agent_request_results_round_trip() {
         id: "req_requests".into(),
         result: ResponseResult::AgentRequests {
             agent: AgentInfo {
+                hidden: false,
                 terminal_id: "term_1".into(),
                 name: None,
                 agent: Some("claude".into()),
@@ -1418,6 +1420,7 @@ fn worktree_request_and_response_round_trip() {
         id: "req_worktree".into(),
         result: ResponseResult::WorktreeCreated {
             workspace: WorkspaceInfo {
+                hidden: false,
                 workspace_id: "w_1".into(),
                 number: 2,
                 label: "herdr".into(),
@@ -1436,6 +1439,7 @@ fn worktree_request_and_response_round_trip() {
                 }),
             },
             tab: TabInfo {
+                hidden: false,
                 tab_id: "w_1:1".into(),
                 workspace_id: "w_1".into(),
                 number: 1,
@@ -1445,6 +1449,7 @@ fn worktree_request_and_response_round_trip() {
                 agent_status: AgentStatus::Unknown,
             },
             root_pane: PaneInfo {
+                hidden: false,
                 pane_id: "w_1-1".into(),
                 terminal_id: "term_1".into(),
                 workspace_id: "w_1".into(),
@@ -1506,6 +1511,7 @@ fn worktree_lifecycle_events_round_trip() {
     assert_eq!(restored, subscription);
 
     let workspace = WorkspaceInfo {
+        hidden: false,
         workspace_id: "w_2".into(),
         number: 2,
         label: "herdr".into(),
@@ -1866,6 +1872,7 @@ fn create_response_round_trips_with_root_pane() {
         id: "req_2".into(),
         result: ResponseResult::TabCreated {
             tab: TabInfo {
+                hidden: false,
                 tab_id: "w_1:2".into(),
                 workspace_id: "w_1".into(),
                 number: 2,
@@ -1875,6 +1882,7 @@ fn create_response_round_trips_with_root_pane() {
                 agent_status: AgentStatus::Unknown,
             },
             root_pane: PaneInfo {
+                hidden: false,
                 pane_id: "w_1-3".into(),
                 terminal_id: "term_example".into(),
                 workspace_id: "w_1".into(),

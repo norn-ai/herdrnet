@@ -119,7 +119,27 @@ pub struct EndpointServerWelcome {
     pub error: Option<EndpointHandshakeError>,
 }
 
-pub fn snapshot_message(snapshot: &ClientShellSnapshot) -> serde_json::Result<ServerMessage> {
+/// JSON-only extension of the endpoint snapshot. The binary snapshot payload
+/// in ServerMessage keeps its original fields and field order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointShellSnapshot {
+    #[serde(flatten)]
+    pub projection: ClientShellSnapshot,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_agents: Vec<HiddenAgent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenAgent {
+    pub pane_id: String,
+    pub name: Option<String>,
+    pub agent: Option<String>,
+    #[serde(deserialize_with = "super::wire::deserialize_client_shell_agent_status")]
+    pub agent_status: crate::api::schema::AgentStatus,
+    pub workspace_label: String,
+}
+
+pub fn snapshot_message(snapshot: &EndpointShellSnapshot) -> serde_json::Result<ServerMessage> {
     Ok(ServerMessage::EndpointControl {
         kind: ENDPOINT_SNAPSHOT_KIND.into(),
         data: serde_json::to_string(snapshot)?,
@@ -236,31 +256,34 @@ mod tests {
         }
     }
 
-    fn snapshot() -> ClientShellSnapshot {
-        ClientShellSnapshot {
-            boot_id: "boot".into(),
-            revision: 1,
-            config_diagnostic: None,
-            product_announcement: None,
-            update_available: None,
-            update_install_command: "herdr update".into(),
-            server_keybindings_toml: None,
-            latest_release_notes_available: false,
-            integration_updates_available: false,
-            worktree_directory: String::new(),
-            release_notes: None,
-            focused_workspace_id: None,
-            focused_tab_id: None,
-            focused_pane_id: None,
-            tab_bar_right: Vec::new(),
-            tab_bar_right_separator: String::new(),
-            agent_view_label: None,
-            agent_order: Vec::new(),
-            workspaces: Vec::new(),
-            tabs: Vec::new(),
-            panes: Vec::new(),
-            agents: Vec::new(),
-            commands: Vec::new(),
+    fn snapshot() -> EndpointShellSnapshot {
+        EndpointShellSnapshot {
+            projection: ClientShellSnapshot {
+                boot_id: "boot".into(),
+                revision: 1,
+                config_diagnostic: None,
+                product_announcement: None,
+                update_available: None,
+                update_install_command: "herdr update".into(),
+                server_keybindings_toml: None,
+                latest_release_notes_available: false,
+                integration_updates_available: false,
+                worktree_directory: String::new(),
+                release_notes: None,
+                focused_workspace_id: None,
+                focused_tab_id: None,
+                focused_pane_id: None,
+                tab_bar_right: Vec::new(),
+                tab_bar_right_separator: String::new(),
+                agent_view_label: None,
+                agent_order: Vec::new(),
+                workspaces: Vec::new(),
+                tabs: Vec::new(),
+                panes: Vec::new(),
+                agents: Vec::new(),
+                commands: Vec::new(),
+            },
+            hidden_agents: Vec::new(),
         }
     }
 
@@ -335,7 +358,31 @@ mod tests {
         };
         assert_eq!(kind, ENDPOINT_SNAPSHOT_KIND);
         let decoded: ClientShellSnapshot = serde_json::from_str(&data).unwrap();
+        assert_eq!(decoded, snapshot.projection);
+    }
+
+    #[test]
+    fn hidden_agents_are_json_only_and_ignored_by_old_snapshot_readers() {
+        let mut snapshot = snapshot();
+        let legacy = serde_json::to_string(&snapshot.projection).unwrap();
+        let old: EndpointShellSnapshot = serde_json::from_str(&legacy).unwrap();
+        assert!(old.hidden_agents.is_empty());
+
+        snapshot.hidden_agents.push(HiddenAgent {
+            pane_id: "w9:p1".into(),
+            name: Some("helper".into()),
+            agent: Some("pi".into()),
+            agent_status: crate::api::schema::AgentStatus::Idle,
+            workspace_label: "job".into(),
+        });
+        let ServerMessage::EndpointControl { data, .. } = snapshot_message(&snapshot).unwrap()
+        else {
+            panic!("expected the JSON snapshot");
+        };
+        let decoded: EndpointShellSnapshot = serde_json::from_str(&data).unwrap();
         assert_eq!(decoded, snapshot);
+        let old: ClientShellSnapshot = serde_json::from_str(&data).unwrap();
+        assert_eq!(old, snapshot.projection);
     }
 
     #[test]

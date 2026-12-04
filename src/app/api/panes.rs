@@ -110,12 +110,18 @@ impl App {
                 crate::api::schema::PaneRightClickTarget::Pane
             );
         }
-        if params.focus {
-            self.state.switch_workspace_tab(ws_idx, target_tab_idx);
+        let ws_idx = if params.focus {
+            let ws_idx = self
+                .state
+                .switch_workspace_tab(ws_idx, target_tab_idx)
+                .unwrap_or(ws_idx);
             self.state
                 .record_pane_focus_change(previous_focus, ws_idx, new_pane.pane_id);
             self.state.mode = crate::app::Mode::Terminal;
-        }
+            ws_idx
+        } else {
+            ws_idx
+        };
         self.terminal_runtimes
             .insert(new_pane.terminal.id.clone(), new_pane.runtime);
         self.state
@@ -493,7 +499,7 @@ impl App {
         self.state.mark_active_tab_seen();
         self.state.mode = crate::app::Mode::Terminal;
 
-        let Some(pane) = self.pane_info(ws_idx, pane_id) else {
+        let Some(pane) = self.pane_info(self.state.active.unwrap_or(ws_idx), pane_id) else {
             return pane_not_found(id, &target.pane_id);
         };
         encode_success(id, ResponseResult::PaneInfo { pane })
@@ -680,11 +686,13 @@ impl App {
             .is_none()
             .then_some(PaneFocusDirectionReason::NoNeighbor);
 
-        if let Some(target_pane_id) = target {
+        let ws_idx = if let Some(target_pane_id) = target {
             self.state.focus_pane_in_workspace(ws_idx, target_pane_id);
-            self.state.switch_workspace_tab(ws_idx, tab_idx);
             self.state.mode = crate::app::Mode::Terminal;
-        }
+            self.state.active.unwrap_or(ws_idx)
+        } else {
+            ws_idx
+        };
         let focused_pane_id = self
             .state
             .workspaces
@@ -863,6 +871,7 @@ impl App {
             (ws_idx, tab_idx, source_pane_id, target_pane_id, reason)
         };
 
+        let mut ws_idx = ws_idx;
         let mut changed = false;
         if reason.is_none() {
             if let Some(target_pane_id) = target_pane_id {
@@ -876,7 +885,10 @@ impl App {
                     changed = tab.layout.swap_panes(source_pane_id, target_pane_id);
                     tab.layout.focus_pane(source_pane_id);
                     if changed {
-                        self.state.switch_workspace_tab(ws_idx, tab_idx);
+                        ws_idx = self
+                            .state
+                            .switch_workspace_tab(ws_idx, tab_idx)
+                            .unwrap_or(ws_idx);
                         self.state
                             .record_pane_focus_change(previous_focus, ws_idx, source_pane_id);
                         self.state.mark_session_dirty();
@@ -938,6 +950,15 @@ impl App {
     }
 
     pub(super) fn handle_pane_move(&mut self, id: String, params: PaneMoveParams) -> String {
+        self.move_pane(id, params, false)
+    }
+
+    pub(super) fn move_pane(
+        &mut self,
+        id: String,
+        params: PaneMoveParams,
+        hidden_workspace: bool,
+    ) -> String {
         let PaneMoveParams {
             pane_id,
             destination,
@@ -975,7 +996,7 @@ impl App {
             source_pane_id,
         );
 
-        if self.state.workspaces[source_ws_idx].tabs[source_tab_idx].zoomed {
+        if !hidden_workspace && self.state.workspaces[source_ws_idx].tabs[source_tab_idx].zoomed {
             let Some(layout) = self.pane_layout_snapshot(source_ws_idx, source_tab_idx) else {
                 return encode_error(id, "pane_layout_unavailable", "pane layout unavailable");
             };
@@ -1237,7 +1258,7 @@ impl App {
                     .map(|terminal| terminal.cwd.clone())
                     .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| "/".into()));
                 let moved_pane_id = moved.pane_id;
-                let workspace = crate::workspace::Workspace::from_existing_pane(
+                let mut workspace = crate::workspace::Workspace::from_existing_pane(
                     label,
                     tab_label,
                     identity_cwd,
@@ -1246,8 +1267,24 @@ impl App {
                     self.render_notify.clone(),
                     self.render_dirty.clone(),
                 );
-                self.state.workspaces.push(workspace);
-                let target_ws_idx = self.state.workspaces.len() - 1;
+                workspace.hidden = hidden_workspace;
+                if hidden_workspace {
+                    self.state
+                        .pending_agent_notifications
+                        .remove(&moved_pane_id);
+                    if self
+                        .state
+                        .toast
+                        .as_ref()
+                        .and_then(|toast| toast.target.as_ref())
+                        .is_some_and(|target| target.pane_id == moved_pane_id)
+                    {
+                        self.state.toast = None;
+                    }
+                }
+                let target_ws_idx = self
+                    .state
+                    .insert_workspace(workspace, self.state.workspaces.len());
                 created_workspace = true;
                 created_tab = true;
                 (target_ws_idx, 0, moved_pane_id)
@@ -1259,13 +1296,23 @@ impl App {
                 .retire_public_pane_id(previous_pane_id.clone(), moved_pane_id);
         }
 
-        if focus || self.state.active.is_none() {
-            self.state
-                .switch_workspace_tab(target_ws_idx, target_tab_idx);
+        self.state.keep_workspace_focus_visible();
+        let target_ws_idx = if focus
+            || (self.state.active.is_none()
+                && !hidden_workspace
+                && !self.state.workspaces[target_ws_idx].hidden)
+        {
+            let target_ws_idx = self
+                .state
+                .switch_workspace_tab(target_ws_idx, target_tab_idx)
+                .unwrap_or(target_ws_idx);
             self.state
                 .record_pane_focus_change(previous_focus, target_ws_idx, moved_pane_id);
             self.state.mode = crate::app::Mode::Terminal;
-        }
+            target_ws_idx
+        } else {
+            target_ws_idx
+        };
         let created_workspace = created_workspace.then(|| self.workspace_info(target_ws_idx));
         let created_tab = if created_tab {
             self.tab_info(target_ws_idx, target_tab_idx)
@@ -1384,17 +1431,9 @@ impl App {
             );
             workspace.id = context.previous_workspace_id;
             workspace.worktree_space = context.previous_worktree_space;
-            let insert_idx = context.source_ws_idx.min(self.state.workspaces.len());
-            if let Some(active) = self.state.active {
-                if active >= insert_idx {
-                    self.state.active = Some(active + 1);
-                }
-            }
-            if self.state.selected >= insert_idx && !self.state.workspaces.is_empty() {
-                self.state.selected += 1;
-            }
-            self.state.workspaces.insert(insert_idx, workspace);
-            insert_idx
+            workspace.hidden = context.previous_workspace_hidden;
+            self.state
+                .insert_workspace(workspace, context.source_ws_idx)
         };
         if let Some(number) = context.previous_public_pane_number {
             self.state.workspaces[ws_idx].restore_public_pane_number(
@@ -1432,6 +1471,7 @@ impl App {
             self.schedule_session_save();
         }
         self.state.mode = crate::app::Mode::Terminal;
+        let ws_idx = self.state.active.unwrap_or(ws_idx);
         let Some(layout) = self.pane_layout_snapshot(ws_idx, tab_idx) else {
             return encode_error(id, "pane_layout_unavailable", "pane layout unavailable");
         };
@@ -2204,6 +2244,7 @@ struct PaneMoveRecoveryContext {
     source_ws_idx: usize,
     previous_workspace_id: String,
     previous_workspace_label: Option<String>,
+    previous_workspace_hidden: bool,
     previous_tab_label: Option<String>,
     previous_worktree_space: Option<crate::workspace::WorktreeSpaceMembership>,
     identity_cwd: std::path::PathBuf,
@@ -2224,6 +2265,7 @@ impl PaneMoveRecoveryContext {
             source_ws_idx,
             previous_workspace_id: workspace.id.clone(),
             previous_workspace_label: workspace.custom_name.clone(),
+            previous_workspace_hidden: workspace.hidden,
             previous_tab_label: workspace.tabs[source_tab_idx].custom_name.clone(),
             previous_worktree_space: workspace.worktree_space.clone(),
             identity_cwd: workspace.identity_cwd.clone(),

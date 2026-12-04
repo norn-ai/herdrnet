@@ -799,6 +799,9 @@
                 "null"
               ]
             },
+            "hidden": {
+              "type": "boolean"
+            },
             "label": {
               "type": [
                 "string",
@@ -1047,6 +1050,9 @@
             "focused": {
               "type": "boolean"
             },
+            "hidden": {
+              "type": "boolean"
+            },
             "label": {
               "type": "string"
             },
@@ -1087,6 +1093,9 @@
               "$ref": "#/schemas/event/$defs/AgentStatus"
             },
             "focused": {
+              "type": "boolean"
+            },
+            "hidden": {
               "type": "boolean"
             },
             "label": {
@@ -1667,6 +1676,21 @@
           ],
           "type": "object"
         },
+        "AgentShowParams": {
+          "properties": {
+            "focus": {
+              "default": true,
+              "type": "boolean"
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "type": "object"
+        },
         "AgentStartInNewWorkspaceParams": {
           "description": "Opens a new workspace in `cwd` and starts an agent in its shell, the way\n`agent.start` does in an existing pane, then answers once the agent is\nready for prompts.",
           "properties": {
@@ -1680,11 +1704,20 @@
               "description": "Absolute path of an existing directory on the server's machine.",
               "type": "string"
             },
+            "hidden": {
+              "type": "boolean"
+            },
             "kind": {
               "type": "string"
             },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "name": {
-              "description": "Name of the new agent; it also labels the workspace.",
+              "description": "Name of the new agent and the default workspace label.",
               "type": "string"
             },
             "timeout_ms": {
@@ -6279,6 +6312,38 @@
         {
           "properties": {
             "method": {
+              "const": "agent.hide",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.show",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentShowParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "agent.start",
               "type": "string"
             },
@@ -7718,6 +7783,9 @@
                 "string",
                 "null"
               ]
+            },
+            "hidden": {
+              "type": "boolean"
             },
             "interactive_ready": {
               "type": "boolean"
@@ -9275,6 +9343,9 @@
                 "string",
                 "null"
               ]
+            },
+            "hidden": {
+              "type": "boolean"
             },
             "label": {
               "type": [
@@ -12200,6 +12271,9 @@
             "focused": {
               "type": "boolean"
             },
+            "hidden": {
+              "type": "boolean"
+            },
             "label": {
               "type": "string"
             },
@@ -12240,6 +12314,9 @@
               "$ref": "#/schemas/success_response/$defs/AgentStatus"
             },
             "focused": {
+              "type": "boolean"
+            },
+            "hidden": {
               "type": "boolean"
             },
             "label": {

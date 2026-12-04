@@ -24,6 +24,7 @@ const REPORTS: [Report; 2] = [Report::Screen, Report::Hook];
 struct Received {
     semantic: Vec<protocol::SemanticNotificationKind>,
     legacy: Vec<String>,
+    bells: u16,
 }
 
 impl Received {
@@ -35,6 +36,7 @@ impl Received {
         Self {
             semantic: vec![Finished],
             legacy: vec!["agent done".into(), "pi finished".into()],
+            bells: 0,
         }
     }
 
@@ -42,6 +44,7 @@ impl Received {
         Self {
             semantic: vec![NeedsAttention],
             legacy: vec!["agent attention".into(), "pi needs attention".into()],
+            bells: 0,
         }
     }
 }
@@ -132,12 +135,26 @@ impl Fixture {
     }
 
     fn callee_public_id(&self) -> String {
-        self.server.app.public_pane_id(0, self.callee).unwrap()
+        self.server
+            .app
+            .public_pane_id(self.callee_workspace(), self.callee)
+            .unwrap()
+    }
+
+    fn callee_workspace(&self) -> usize {
+        self.server
+            .app
+            .state
+            .workspaces
+            .iter()
+            .position(|workspace| workspace.pane_state(self.callee).is_some())
+            .unwrap()
     }
 
     fn callee_terminal(&self) -> &crate::terminal::TerminalState {
-        let terminal_id =
-            &self.server.app.state.workspaces[0].panes[&self.callee].attached_terminal_id;
+        let terminal_id = self.server.app.state.workspaces[self.callee_workspace()]
+            .terminal_id(self.callee)
+            .unwrap();
         &self.server.app.state.terminals[terminal_id]
     }
 
@@ -256,6 +273,7 @@ impl Fixture {
                     received.semantic.push(notification.kind);
                 }
                 ServerMessage::Notify { message, .. } => received.legacy.push(message),
+                ServerMessage::TerminalBell { count } => received.bells += count,
                 _ => {}
             }
         }
@@ -463,4 +481,49 @@ fn agent_that_exits_with_remote_answers_on_finishes_without_a_notification() {
 
     // Remote answers end with the agent, but the turn ended while they were on.
     assert_eq!(fixture.received(), Received::nothing());
+}
+
+#[test]
+fn hidden_panes_suppress_screen_hook_and_delayed_notifications_and_bell() {
+    for report in REPORTS {
+        for delay in [0, 1] {
+            let mut fixture = Fixture::new();
+            fixture.server.app.state.toast_config.delay_seconds = delay;
+            let index = fixture.callee_workspace();
+            if delay != 0 {
+                fixture.report(report, AgentState::Working);
+                fixture.report(report, AgentState::Idle);
+                assert!(fixture
+                    .server
+                    .app
+                    .state
+                    .next_pending_agent_notification_deadline()
+                    .is_some());
+                fixture.received();
+            }
+            fixture.server.app.state.set_workspace_hidden(index, true);
+            fixture.report(report, AgentState::Working);
+            fixture.report(report, AgentState::Blocked);
+            fixture.report(report, AgentState::Idle);
+            fixture
+                .server
+                .handle_internal_event_with_forwarding(AppEvent::TerminalBell {
+                    pane_id: fixture.callee,
+                    count: 1,
+                });
+            assert_eq!(
+                fixture.received(),
+                Received::nothing(),
+                "{report:?}, delay={delay}"
+            );
+            assert!(fixture.server.app.state.toast.is_none());
+            assert!(fixture
+                .server
+                .app
+                .state
+                .next_pending_agent_notification_deadline()
+                .is_none());
+            assert_eq!(fixture.callee_terminal().state, AgentState::Idle);
+        }
+    }
 }

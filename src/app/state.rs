@@ -1203,6 +1203,18 @@ impl AppState {
     }
 
     pub fn assert_invariants_for_test(&self) {
+        assert!(
+            self.workspaces
+                .windows(2)
+                .all(|pair| !pair[0].hidden || pair[1].hidden),
+            "visible workspaces must precede hidden workspaces"
+        );
+        assert!(
+            self.active
+                .is_none_or(|index| !self.workspaces[index].hidden),
+            "the active workspace must be visible"
+        );
+
         if self.workspaces.is_empty() {
             assert!(
                 self.active.is_none(),

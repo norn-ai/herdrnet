@@ -542,6 +542,7 @@ impl App {
         };
 
         state.terminals = restored_terminals;
+        state.normalize_restored_workspaces();
 
         for ws_idx in 0..state.workspaces.len() {
             let cwd = state.workspaces[ws_idx]
@@ -691,12 +692,9 @@ impl App {
                 crate::integration::HERDR_PANE_ID_ENV_VAR,
             )
         });
-        app.state.active = snapshot
-            .active
-            .filter(|&idx| idx < app.state.workspaces.len());
-        app.state.selected = snapshot
-            .selected
-            .min(app.state.workspaces.len().saturating_sub(1));
+        app.state.active = snapshot.active;
+        app.state.selected = snapshot.selected;
+        app.state.normalize_restored_workspaces();
         app.state.mode = if app.state.active.is_some() {
             state::Mode::Terminal
         } else {
@@ -722,7 +720,7 @@ impl App {
     }
 
     pub(crate) fn ensure_default_workspace(&mut self) -> bool {
-        if !self.state.workspaces.is_empty() {
+        if self.state.visible_workspace_count() != 0 {
             return false;
         }
 

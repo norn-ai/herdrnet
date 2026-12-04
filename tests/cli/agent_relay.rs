@@ -68,6 +68,68 @@ fn agent_start_cwd_opens_a_workspace_there_and_answers_once_the_agent_is_ready()
 }
 
 #[test]
+fn hidden_agent_start_show_and_hide_expose_the_workspace_consistently() {
+    let server = CallServer::start();
+    let project = server.base.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let started = success_json(&run_agent_start(
+        &server,
+        &[
+            "helper",
+            "--kind",
+            "pi",
+            "--cwd",
+            project.to_str().unwrap(),
+            "--hidden",
+            "--label",
+            "scheduled job",
+            "--timeout",
+            "8000",
+        ],
+    ));
+    let agent = &started["result"]["agent"];
+    assert_eq!(agent["hidden"], true);
+    let workspace_id = agent["workspace_id"].as_str().unwrap();
+    let pane_id = agent["pane_id"].as_str().unwrap();
+
+    for (args, collection) in [
+        (["workspace", "list"], "workspaces"),
+        (["agent", "list"], "agents"),
+        (["pane", "list"], "panes"),
+        (["tab", "list"], "tabs"),
+    ] {
+        let listed = run_cli_json(&server.socket_path, &args);
+        let hidden = listed["result"][collection]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|info| info["workspace_id"] == workspace_id)
+            .unwrap();
+        assert_eq!(hidden["hidden"], true, "{args:?}");
+    }
+    let workspace = run_cli_json(&server.socket_path, &["workspace", "get", workspace_id]);
+    assert_eq!(workspace["result"]["workspace"]["label"], "scheduled job");
+    assert_eq!(workspace["result"]["workspace"]["focused"], false);
+
+    let shown = run_cli_json(
+        &server.socket_path,
+        &["agent", "show", "helper", "--no-focus"],
+    );
+    assert!(shown["result"]["agent"].get("hidden").is_none(), "{shown}");
+    let workspace = run_cli_json(&server.socket_path, &["workspace", "get", workspace_id]);
+    assert_eq!(workspace["result"]["workspace"]["focused"], false);
+    let shown = run_cli_json(&server.socket_path, &["agent", "show", pane_id]);
+    assert_eq!(shown["result"]["agent"]["pane_id"], pane_id);
+    let workspace = run_cli_json(&server.socket_path, &["workspace", "get", workspace_id]);
+    assert_eq!(workspace["result"]["workspace"]["focused"], true);
+    let hidden = run_cli_json(&server.socket_path, &["agent", "hide", "helper"]);
+    assert_eq!(hidden["result"]["agent"]["hidden"], true);
+    let workspace = run_cli_json(&server.socket_path, &["workspace", "get", workspace_id]);
+    assert_eq!(workspace["result"]["workspace"]["focused"], false);
+    server.stop();
+}
+
+#[test]
 fn agent_start_cwd_refuses_before_opening_a_workspace() {
     let server = CallServer::start();
     server.start_callee("taken");
@@ -400,6 +462,9 @@ fn agent_start_on_another_machine_hands_the_relay_a_start_in_a_new_workspace() {
             "pi",
             "--cwd",
             "/srv/project",
+            "--hidden",
+            "--label",
+            "remote helper",
             "--",
             "--no-session",
         ],
@@ -412,6 +477,8 @@ fn agent_start_on_another_machine_hands_the_relay_a_start_in_a_new_workspace() {
             "name": "helper",
             "kind": "pi",
             "cwd": "/srv/project",
+            "hidden": true,
+            "label": "remote helper",
             "args": ["--no-session"],
         })
     );
@@ -431,6 +498,43 @@ fn agent_start_on_another_machine_hands_the_relay_a_start_in_a_new_workspace() {
     assert_eq!(started["id"], "cli:agent:start");
     assert_eq!(started["result"]["agent"]["name"], "helper");
 
+    server.stop();
+}
+
+#[test]
+fn agent_hide_and_show_route_machine_qualified_targets() {
+    let server = CallServer::start();
+    let mut relay = FakeRelay::register(&server.socket_path, "cpu2");
+
+    for (args, method, expected) in [
+        (
+            &["agent", "hide", "reviewer@cpu1"][..],
+            "agent.hide",
+            serde_json::json!({"target": "reviewer"}),
+        ),
+        (
+            &["agent", "show", "reviewer@cpu1", "--no-focus"][..],
+            "agent.show",
+            serde_json::json!({"target": "reviewer", "focus": false}),
+        ),
+    ] {
+        let command = spawn_cli(&server, None, args);
+        let message = relay.next_message();
+        assert_eq!(forwarded(&message, "cpu1", method), expected);
+        let mut agent = remote_agent("reviewer", "w5:p1");
+        if method == "agent.hide" {
+            agent["hidden"] = true.into();
+        }
+        relay.answer(
+            &message,
+            serde_json::json!({
+                "id": "relay-result",
+                "result": { "type": "agent_info", "agent": agent }
+            }),
+        );
+        let response = success_json(&command.wait_with_output().unwrap());
+        assert_eq!(response["result"]["agent"], agent);
+    }
     server.stop();
 }
 
@@ -520,6 +624,7 @@ fn agent_list_network_prints_the_relays_listing_and_agent_list_stays_local() {
     assert_eq!(message["type"], "list_agents", "{message}");
     let mut agent = remote_agent("reviewer", "w5:p1");
     agent["machine"] = "cpu1".into();
+    agent["hidden"] = true.into();
     relay.answer(
         &message,
         serde_json::json!({
@@ -530,6 +635,7 @@ fn agent_list_network_prints_the_relays_listing_and_agent_list_stays_local() {
     let listed = success_json(&list.wait_with_output().unwrap());
     assert_eq!(listed["id"], "cli:agent:list");
     assert_eq!(listed["result"]["agents"][0]["machine"], "cpu1");
+    assert_eq!(listed["result"]["agents"][0]["hidden"], true);
 
     let local = run_cli_json(&server.socket_path, &["agent", "list"]);
     assert_eq!(local["result"]["type"], "agent_list");

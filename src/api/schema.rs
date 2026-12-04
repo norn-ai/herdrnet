@@ -151,6 +151,10 @@ pub enum Method {
     AgentViewClear(AgentViewClearParams),
     #[serde(rename = "agent.focus")]
     AgentFocus(AgentTarget),
+    #[serde(rename = "agent.hide")]
+    AgentHide(AgentTarget),
+    #[serde(rename = "agent.show")]
+    AgentShow(AgentShowParams),
     #[serde(rename = "agent.start")]
     AgentStart(AgentStartParams),
     #[serde(rename = "agent.start_in_new_workspace")]

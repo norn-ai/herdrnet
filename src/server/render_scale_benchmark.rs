@@ -254,9 +254,9 @@ fn profile_snapshot_encoding(
         );
         for client_index in 0..client_count {
             let mut snapshot = template.clone();
-            snapshot.revision = client_index as u64 + 1;
+            snapshot.projection.revision = client_index as u64 + 1;
             let mut completions = completions.clone();
-            completions.revision = snapshot.revision;
+            completions.revision = snapshot.projection.revision;
             let companion = crate::protocol::endpoint::agent_completions_message(&completions)
                 .expect("benchmark completion projection should serialize");
             black_box(

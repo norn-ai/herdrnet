@@ -6,7 +6,6 @@
 //! against its server for `herdr agent start`, and the server runs them
 //! itself for `agent.start_in_new_workspace`.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -14,7 +13,7 @@ use serde_json::Value;
 
 use crate::api::schema::{
     AgentStartInNewWorkspaceParams, AgentStartParams, AgentTarget, EmptyParams, Method,
-    PaneProcessInfoParams, PaneTarget, Request, WorkspaceCloseParams, WorkspaceCreateParams,
+    PaneProcessInfoParams, PaneTarget, Request, WorkspaceCloseParams,
 };
 
 const AGENT_START_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -205,13 +204,7 @@ pub(crate) fn start_agent_in_new_workspace(
 
     let created = api.send(&Request {
         id: format!("{request_id}:workspace"),
-        method: Method::WorkspaceCreate(WorkspaceCreateParams {
-            source_workspace_id: None,
-            cwd: Some(params.cwd.clone()),
-            focus: false,
-            label: Some(params.name.clone()),
-            env: HashMap::new(),
-        }),
+        method: Method::AgentStartInNewWorkspace(params.clone()),
     })?;
     if created.get("error").is_some() {
         return Ok(with_id(created, request_id));

@@ -4,6 +4,8 @@ use super::*;
 mod agent_call_tests;
 #[path = "agent_requests.rs"]
 mod agent_request_tests;
+#[path = "hidden_workspaces.rs"]
+mod hidden_workspace_tests;
 #[path = "pane_graphics.rs"]
 mod pane_graphics_tests;
 #[path = "pane_move.rs"]
@@ -2103,7 +2105,10 @@ async fn public_focus_moves_shell_focus_between_tabs() {
     assert!(server.focus_shell_client_on_tab(64, &second_tab_id));
     server.clients.get_mut(&63).unwrap().outer_terminal_focus = Some(true);
     server.clients.get_mut(&64).unwrap().outer_terminal_focus = Some(true);
-    assert!(server.app.state.switch_workspace_tab(0, second_tab));
+    assert_eq!(
+        server.app.state.switch_workspace_tab(0, second_tab),
+        Some(0)
+    );
 
     server.focus_all_shell_clients_on_default_target();
 

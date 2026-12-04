@@ -11,7 +11,7 @@ use crate::layout::PaneId;
 #[cfg(test)]
 use crate::layout::{find_in_direction, NavDirection};
 use crate::terminal::{EffectiveStateChange, TerminalStateMutation};
-use crate::workspace::WorkspaceGitStatus;
+use crate::workspace::{Workspace, WorkspaceGitStatus};
 
 use super::api_helpers::pane_agent_status;
 use super::state::{
@@ -263,7 +263,9 @@ impl AppState {
             return false;
         }
 
-        self.switch_workspace_tab(ws_idx, tab_idx);
+        let Some(ws_idx) = self.switch_workspace_tab(ws_idx, tab_idx) else {
+            return false;
+        };
         if let Some(tab) = self
             .workspaces
             .get_mut(ws_idx)
@@ -409,9 +411,125 @@ impl AppState {
             .is_some_and(|tab_idx| tab_idx == self.workspaces[ws_idx].active_tab)
     }
 
-    pub fn switch_workspace(&mut self, idx: usize) {
+    pub(crate) fn visible_workspace_count(&self) -> usize {
+        self.workspaces
+            .partition_point(|workspace| !workspace.hidden)
+    }
+
+    fn workspace_insert_index(&self, hidden: bool, requested: usize) -> usize {
+        let boundary = self.visible_workspace_count();
+        if hidden {
+            requested.clamp(boundary, self.workspaces.len())
+        } else {
+            requested.min(boundary)
+        }
+    }
+
+    pub(crate) fn insert_workspace(&mut self, workspace: Workspace, requested: usize) -> usize {
+        let index = self.workspace_insert_index(workspace.hidden, requested);
+        self.active = self
+            .active
+            .map(|active| active + usize::from(active >= index));
+        if !self.workspaces.is_empty() && self.selected >= index {
+            self.selected += 1;
+        }
+        self.workspaces.insert(index, workspace);
+        index
+    }
+
+    pub(crate) fn pane_in_hidden_workspace(&self, pane_id: PaneId) -> bool {
+        self.workspaces[self.visible_workspace_count()..]
+            .iter()
+            .any(|workspace| workspace.pane_state(pane_id).is_some())
+    }
+
+    pub(crate) fn nearest_visible_workspace(&self, index: usize) -> Option<usize> {
+        self.visible_workspace_count()
+            .checked_sub(1)
+            .map(|last| index.min(last))
+    }
+
+    pub(crate) fn keep_workspace_focus_visible(&mut self) {
+        self.active = self
+            .active
+            .and_then(|index| self.nearest_visible_workspace(index));
+        self.selected = self.nearest_visible_workspace(self.selected).unwrap_or(0);
+        if self.active.is_none() && self.mode == Mode::Terminal {
+            self.mode = Mode::Navigate;
+        }
+    }
+
+    pub(crate) fn normalize_restored_workspaces(&mut self) {
+        // Before partitioning, stored positions still refer to the saved order.
+        let nearest = |index: usize| {
+            self.workspaces
+                .iter()
+                .enumerate()
+                .filter(|(_, workspace)| !workspace.hidden)
+                .min_by_key(|(position, _)| (position.abs_diff(index), *position))
+                .map(|(_, workspace)| workspace.id.clone())
+        };
+        let active = self.active.and_then(nearest);
+        let selected = nearest(self.selected);
+        self.workspaces.sort_by_key(|workspace| workspace.hidden);
+        self.restore_workspace_positions(active.as_deref(), selected.as_deref());
+        self.keep_workspace_focus_visible();
+    }
+
+    fn restore_workspace_positions(&mut self, active: Option<&str>, selected: Option<&str>) {
+        let position = |id: &str| {
+            self.workspaces
+                .iter()
+                .position(|workspace| workspace.id == id)
+        };
+        self.active = active.and_then(position);
+        self.selected = selected.and_then(position).unwrap_or(0);
+    }
+
+    /// Changes visibility and returns the workspace's new index.
+    pub(crate) fn set_workspace_hidden(&mut self, index: usize, hidden: bool) -> usize {
+        if self.workspaces[index].hidden == hidden {
+            return index;
+        }
+
+        let workspace_id = self.workspaces[index].id.clone();
+        let active = self.active.map(|idx| self.workspaces[idx].id.clone());
+        let selected = self
+            .workspaces
+            .get(self.selected)
+            .map(|workspace| workspace.id.clone());
+        let mut workspace = self.workspaces.remove(index);
+        workspace.hidden = hidden;
+        let destination = self.workspace_insert_index(hidden, self.workspaces.len());
+        self.workspaces.insert(destination, workspace);
+        self.restore_workspace_positions(active.as_deref(), selected.as_deref());
+        if hidden {
+            if active.as_deref() == Some(&workspace_id) {
+                self.active = self.nearest_visible_workspace(index);
+            }
+            if selected.as_deref() == Some(&workspace_id) {
+                self.selected = self.nearest_visible_workspace(index).unwrap_or(0);
+            }
+            self.pending_agent_notifications
+                .retain(|_, pending| pending.workspace_id != workspace_id);
+            if self
+                .toast
+                .as_ref()
+                .and_then(|toast| toast.target.as_ref())
+                .is_some_and(|target| target.workspace_id == workspace_id)
+            {
+                self.toast = None;
+            }
+        }
+        self.keep_workspace_focus_visible();
+        self.mark_session_dirty();
+        destination
+    }
+
+    pub fn switch_workspace(&mut self, idx: usize) -> usize {
         if idx < self.workspaces.len() {
             let previous_focus = self.current_pane_focus_target();
+            let idx = self.set_workspace_hidden(idx, false);
             self.active = Some(idx);
             self.selected = idx;
             let workspace_id = self.workspaces[idx].id.clone();
@@ -425,22 +543,15 @@ impl AppState {
                 crate::logging::tab_focused(&workspace_id, &tab_id);
             }
             self.record_pane_focus_after_navigation(previous_focus);
+            return idx;
         }
+        idx
     }
 
-    pub(crate) fn switch_workspace_tab(&mut self, ws_idx: usize, tab_idx: usize) -> bool {
-        if ws_idx >= self.workspaces.len() {
-            return false;
-        }
-        if self
-            .workspaces
-            .get(ws_idx)
-            .is_none_or(|ws| tab_idx >= ws.tabs.len())
-        {
-            return false;
-        }
-
+    pub(crate) fn switch_workspace_tab(&mut self, ws_idx: usize, tab_idx: usize) -> Option<usize> {
+        self.workspaces.get(ws_idx)?.tabs.get(tab_idx)?;
         let previous_focus = self.current_pane_focus_target();
+        let ws_idx = self.set_workspace_hidden(ws_idx, false);
         let workspace_changed = self.active != Some(ws_idx);
         self.active = Some(ws_idx);
         self.selected = ws_idx;
@@ -456,7 +567,7 @@ impl AppState {
             crate::logging::tab_focused(&workspace_id, &tab_id);
         }
         self.record_pane_focus_after_navigation(previous_focus);
-        true
+        Some(ws_idx)
     }
 
     #[cfg(test)]
@@ -502,6 +613,8 @@ impl AppState {
             return false;
         }
 
+        let insert_idx =
+            self.workspace_insert_index(self.workspaces[source_idx].hidden, insert_idx);
         let target_idx = if source_idx < insert_idx {
             insert_idx - 1
         } else {
@@ -522,10 +635,7 @@ impl AppState {
         let workspace = self.workspaces.remove(source_idx);
         self.workspaces.insert(target_idx, workspace);
 
-        self.active = active_id.and_then(|id| self.workspaces.iter().position(|ws| ws.id == id));
-        self.selected = selected_id
-            .and_then(|id| self.workspaces.iter().position(|ws| ws.id == id))
-            .unwrap_or(0);
+        self.restore_workspace_positions(active_id.as_deref(), selected_id.as_deref());
         true
     }
 
@@ -561,6 +671,13 @@ impl AppState {
             .and_then(|id| desired_ids.iter().position(|candidate| candidate == id))
             .unwrap_or(desired_ids.len());
         desired_ids.splice(insert_idx..insert_idx, workspace_ids.iter().cloned());
+        let hidden_ids: std::collections::HashSet<_> = self
+            .workspaces
+            .iter()
+            .filter(|workspace| workspace.hidden)
+            .map(|workspace| workspace.id.as_str())
+            .collect();
+        desired_ids.sort_by_key(|id| hidden_ids.contains(id.as_str()));
         if self
             .workspaces
             .iter()
@@ -588,10 +705,7 @@ impl AppState {
                 .copied()
                 .unwrap_or(usize::MAX)
         });
-        self.active = active_id.and_then(|id| self.workspaces.iter().position(|ws| ws.id == id));
-        self.selected = selected_id
-            .and_then(|id| self.workspaces.iter().position(|ws| ws.id == id))
-            .unwrap_or(0);
+        self.restore_workspace_positions(active_id.as_deref(), selected_id.as_deref());
         true
     }
 
@@ -733,6 +847,7 @@ impl AppState {
             }
             self.active = Some(self.selected);
         }
+        self.keep_workspace_focus_visible();
     }
 }
 
@@ -850,6 +965,7 @@ impl AppState {
             .get(ws_idx)?
             .find_tab_index_for_pane(pane_id)?;
         let focus_changed = self.focus_pane_in_workspace(ws_idx, pane_id);
+        let ws_idx = self.active?;
         let tab = self
             .workspaces
             .get_mut(ws_idx)
@@ -1913,6 +2029,9 @@ impl AppState {
         change: &EffectiveStateChange,
     ) -> Option<AgentNotificationDelivery> {
         self.pending_agent_notifications.remove(&pane_id);
+        if self.workspaces[ws_idx].hidden {
+            return None;
+        }
 
         let is_active_tab = self.pane_is_in_active_tab(ws_idx, pane_id);
         let suppress_active_tab_notifications =
@@ -1986,6 +2105,9 @@ impl AppState {
         kind: ToastKind,
         expected_state: AgentState,
     ) -> Option<AgentNotificationDelivery> {
+        if self.workspaces.get(ws_idx)?.hidden {
+            return None;
+        }
         let terminal_state = self
             .workspaces
             .get(ws_idx)?
@@ -2162,6 +2284,7 @@ impl AppState {
         } else {
             self.remove_unattached_terminal_ids(pane_terminal_id);
         }
+        self.keep_workspace_focus_visible();
     }
 }
 
@@ -2847,6 +2970,32 @@ mod tests {
         );
         assert_eq!(state.workspaces[state.active.unwrap()].id, child_one_id);
         assert_eq!(state.workspaces[state.selected].id, tail_id);
+    }
+
+    #[test]
+    fn moving_workspace_blocks_preserves_the_visibility_boundary() {
+        let mut state = AppState::test_new();
+        state.workspaces = ["A", "B", "C", "hidden 1", "hidden 2"]
+            .map(Workspace::test_new)
+            .into();
+        state.ensure_test_terminals();
+        state.active = Some(0);
+        state.set_workspace_hidden(3, true);
+        state.set_workspace_hidden(3, true);
+        let a = state.workspaces[0].id.clone();
+        let hidden = state.workspaces[4].id.clone();
+        assert!(state.move_workspace_block(&[a, hidden], None));
+        assert!(state.move_workspace(4, 0));
+        assert_eq!(
+            state
+                .workspaces
+                .iter()
+                .map(|ws| ws.custom_name.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            ["B", "C", "A", "hidden 2", "hidden 1"]
+        );
+        assert_eq!(state.active, Some(2));
+        state.assert_invariants_for_test();
     }
 
     #[test]

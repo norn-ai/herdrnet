@@ -411,9 +411,11 @@ impl App {
 
         let (ws_idx, created_workspace) =
             if let Some(ws_idx) = self.open_workspace_idx_for_checkout(&result.path) {
-                if api.focus {
-                    self.state.switch_workspace(ws_idx);
-                }
+                let ws_idx = if api.focus {
+                    self.state.switch_workspace(ws_idx)
+                } else {
+                    ws_idx
+                };
                 (ws_idx, false)
             } else {
                 match self.create_workspace_with_options(result.path.clone(), api.focus) {

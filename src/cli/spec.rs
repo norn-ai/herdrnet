@@ -529,6 +529,8 @@ fn agent_command() -> Command {
                 .arg(path_option("cwd", "PATH").help(
                     "Open a new workspace in this directory and start the agent there",
                 ))
+                .arg(flag("hidden").requires("cwd").help("Hide the new workspace"))
+                .arg(option("label", "LABEL").requires("cwd").help("Label the new workspace"))
                 .group(
                     ArgGroup::new("place")
                         .args(["pane", "cwd"])
@@ -545,7 +547,7 @@ fn agent_command() -> Command {
                         .last(true),
                 )
                 .after_help(
-                    "The pane must be at its interactive shell prompt. Success means the expected agent was detected in the same terminal and is ready for input.\n\nWith --cwd, the server opens a new workspace labelled <NAME> in that directory, which must exist, without moving focus, and starts the agent in its shell. If the agent is launched but does not become ready, the error names the workspace, which stays open.\n\nnext: herdr agent prompt <TARGET> <TEXT> --wait",
+                    "The pane must be at its interactive shell prompt. Success means the expected agent was detected in the same terminal and is ready for input.\n\nWith --cwd, the server opens a new workspace labelled <NAME> (or --label) in that directory, which must exist, without moving focus, and starts the agent in its shell. If the agent is launched but does not become ready, the error names the workspace, which stays open.\n\nnext: herdr agent prompt <TARGET> <TEXT> --wait",
                 ),
         )
         .subcommand(
@@ -819,6 +821,17 @@ fn report_metadata_command() -> Command {
 fn terminal_command() -> Command {
     Command::new("terminal")
         .about("Attach to or observe raw terminal streams")
+        .subcommand(
+            Command::new("hide")
+                .about("Hide an agent in a workspace of its own")
+                .arg(required("target", "TARGET")),
+        )
+        .subcommand(
+            Command::new("show")
+                .about("Show and focus an agent's workspace")
+                .arg(required("target", "TARGET"))
+                .arg(flag("no-focus").help("Leave the current focus unchanged")),
+        )
         .subcommand(
             Command::new("attach")
                 .about("Attach directly to a terminal stream")

@@ -109,7 +109,10 @@ pub(crate) fn route(mut request: Request, own_machine: Option<&str>) -> Route {
 /// The target of the methods that may name an agent on another machine.
 fn machine_qualified_target(method: &mut Method) -> Option<&mut String> {
     match method {
-        Method::AgentGet(params) | Method::AgentRequests(params) => Some(&mut params.target),
+        Method::AgentGet(params) | Method::AgentRequests(params) | Method::AgentHide(params) => {
+            Some(&mut params.target)
+        }
+        Method::AgentShow(params) => Some(&mut params.target),
         Method::AgentRead(params) => Some(&mut params.target),
         Method::AgentReplies(params) => Some(&mut params.target),
         Method::AgentHistory(params) => Some(&mut params.target),

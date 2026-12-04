@@ -11,7 +11,9 @@ pub(super) fn snapshot(
     config_diagnostic: Option<&str>,
     location: Option<&crate::server::clients::ClientShellLocation>,
 ) -> protocol::ClientShellSnapshot {
-    snapshot_with_completions(app, boot_id, revision, config_diagnostic, location).0
+    snapshot_with_completions(app, boot_id, revision, config_diagnostic, location)
+        .0
+        .projection
 }
 
 pub(super) fn snapshot_with_completions(
@@ -21,16 +23,43 @@ pub(super) fn snapshot_with_completions(
     config_diagnostic: Option<&str>,
     location: Option<&crate::server::clients::ClientShellLocation>,
 ) -> (
-    protocol::ClientShellSnapshot,
+    protocol::endpoint::EndpointShellSnapshot,
     protocol::endpoint::EndpointAgentCompletions,
 ) {
     let snapshot = app.session_snapshot();
+    let visible_count = app.state.visible_workspace_count();
+    let hidden_labels: std::collections::HashMap<_, _> = snapshot.workspaces[visible_count..]
+        .iter()
+        .map(|workspace| (workspace.workspace_id.as_str(), workspace.label.as_str()))
+        .collect();
+    let hidden_agents = snapshot
+        .agents
+        .iter()
+        .filter(|agent| agent.hidden)
+        .filter_map(|agent| {
+            Some(protocol::endpoint::HiddenAgent {
+                pane_id: agent.pane_id.clone(),
+                name: agent.name.clone(),
+                agent: agent.agent.clone(),
+                agent_status: agent.agent_status,
+                workspace_label: hidden_labels.get(agent.workspace_id.as_str())?.to_string(),
+            })
+        })
+        .collect();
+    let location = location.filter(|location| {
+        location
+            .focused_workspace_id
+            .as_deref()
+            .and_then(|id| app.parse_workspace_id(id))
+            .is_none_or(|index| index < visible_count)
+    });
     let completions = protocol::endpoint::EndpointAgentCompletions {
         boot_id: boot_id.to_owned(),
         revision,
         completions: snapshot
             .agents
             .iter()
+            .filter(|agent| !agent.hidden)
             .filter_map(|agent| agent.completion_seq.map(|seq| (agent.pane_id.clone(), seq)))
             .collect(),
     };
@@ -59,6 +88,7 @@ pub(super) fn snapshot_with_completions(
         .workspaces
         .into_iter()
         .zip(&app.state.workspaces)
+        .take(visible_count)
         .enumerate()
         .map(|(workspace_index, (workspace, state))| {
             let mut tokens = workspace.tokens.into_iter().collect::<Vec<_>>();
@@ -107,6 +137,7 @@ pub(super) fn snapshot_with_completions(
                 .iter()
                 .flat_map(|workspace| workspace.tabs.iter()),
         )
+        .take_while(|(tab, _)| !tab.hidden)
         .map(|(tab, state)| {
             let tab_id = tab.tab_id;
             protocol::ClientShellTab {
@@ -124,6 +155,7 @@ pub(super) fn snapshot_with_completions(
     let panes = snapshot
         .panes
         .into_iter()
+        .take_while(|pane| !pane.hidden)
         .map(|pane| {
             let pane_id = pane.pane_id;
             let focused = focused_pane_id.as_deref() == Some(pane_id.as_str());
@@ -151,6 +183,7 @@ pub(super) fn snapshot_with_completions(
     let agents = snapshot
         .agents
         .into_iter()
+        .filter(|agent| !agent.hidden)
         .map(|agent| {
             let pane_id = agent.pane_id;
             let focused = focused_pane_id.as_deref() == Some(pane_id.as_str());
@@ -264,7 +297,13 @@ pub(super) fn snapshot_with_completions(
         agents,
         commands: app.client_shell_command_manifest(),
     };
-    (shell, completions)
+    (
+        protocol::endpoint::EndpointShellSnapshot {
+            projection: shell,
+            hidden_agents,
+        },
+        completions,
+    )
 }
 
 pub(super) struct RenderedPaneSurface {

@@ -561,6 +561,56 @@ mod tests {
     }
 
     #[test]
+    fn live_handoff_preserves_hidden_workspaces_and_restores_visible_focus() {
+        let mut state = crate::app::AppState::test_with_adversarial_identity_state();
+        state.workspaces = ["first", "hidden", "last"]
+            .map(crate::workspace::Workspace::test_new)
+            .into();
+        state.ensure_test_terminals();
+        for terminal in state.terminals.values_mut() {
+            terminal.cwd = std::env::temp_dir().join("missing-hidden-handoff-cwd");
+        }
+        state.workspaces[1].hidden = true;
+        let hidden_id = state.workspaces[1].id.clone();
+        let last_id = state.workspaces[2].id.clone();
+        let snapshot = crate::persist::capture(
+            &state.workspaces,
+            &state.terminals,
+            &Default::default(),
+            Some(1),
+            1,
+        );
+        let manifest = manifest_for(
+            snapshot,
+            Vec::new(),
+            None,
+            None,
+            None,
+            HashMap::new(),
+            Default::default(),
+        );
+        let received: HandoffManifest =
+            serde_json::from_slice(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = crate::app::App::new_from_handoff(
+            &crate::config::Config::default(),
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+            &received.snapshot,
+            &received.public_pane_aliases,
+            received.agent_calls,
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(app.state.active, Some(0));
+        assert_eq!(app.state.workspaces[1].id, last_id);
+        assert_eq!(app.state.workspaces[2].id, hidden_id);
+        assert!(app.state.workspaces[2].hidden);
+        app.state.assert_invariants_for_test();
+    }
+
+    #[test]
     fn a_handoff_carries_an_api_set_window_title() {
         let manifest = manifest_for(
             empty_snapshot(),

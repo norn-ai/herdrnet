@@ -367,16 +367,27 @@ pub struct AgentStartParams {
     pub timeout_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentShowParams {
+    pub target: String,
+    #[serde(default = "super::common::default_true")]
+    pub focus: bool,
+}
+
 /// Opens a new workspace in `cwd` and starts an agent in its shell, the way
 /// `agent.start` does in an existing pane, then answers once the agent is
 /// ready for prompts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentStartInNewWorkspaceParams {
-    /// Name of the new agent; it also labels the workspace.
+    /// Name of the new agent and the default workspace label.
     pub name: String,
     pub kind: String,
     /// Absolute path of an existing directory on the server's machine.
     pub cwd: String,
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     /// Startup timeout in milliseconds. Values must be greater than 3000 and at most 300000.
@@ -444,6 +455,8 @@ pub struct AgentDeliverCallNoticeParams {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentInfo {
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub hidden: bool,
     pub terminal_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,

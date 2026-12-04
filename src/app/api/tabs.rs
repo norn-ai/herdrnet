@@ -113,10 +113,16 @@ impl App {
                         crate::logging::tab_renamed(&workspace_id, &tab_id);
                     }
                 }
-                if focus {
-                    self.state.switch_workspace_tab(ws_idx, tab_idx);
+                let ws_idx = if focus {
+                    let ws_idx = self
+                        .state
+                        .switch_workspace_tab(ws_idx, tab_idx)
+                        .unwrap_or(ws_idx);
                     self.state.mode = Mode::Terminal;
-                }
+                    ws_idx
+                } else {
+                    ws_idx
+                };
                 self.schedule_session_save();
                 self.emit_tab_created_events(ws_idx, tab_idx);
                 encode_success(
@@ -133,7 +139,10 @@ impl App {
         let Some((ws_idx, tab_idx)) = self.parse_tab_id(&target.tab_id) else {
             return tab_not_found(id, &target.tab_id);
         };
-        self.state.switch_workspace_tab(ws_idx, tab_idx);
+        let ws_idx = self
+            .state
+            .switch_workspace_tab(ws_idx, tab_idx)
+            .unwrap_or(ws_idx);
         let tab = self.tab_info(ws_idx, tab_idx).unwrap();
 
         encode_success(id, ResponseResult::TabInfo { tab })

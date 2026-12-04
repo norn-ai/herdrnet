@@ -2062,13 +2062,14 @@ impl HeadlessServer {
                     config_diagnostic,
                     None,
                 );
-                let location =
-                    crate::server::clients::ClientShellLocation::from_snapshot(&seed_snapshot);
+                let location = crate::server::clients::ClientShellLocation::from_snapshot(
+                    &seed_snapshot.projection,
+                );
                 let agent_view = self.app.state.agent_view_override.clone();
                 let projection_message = match agent_view.as_ref() {
                     Some(view) => match crate::protocol::endpoint::agent_view_projection_message(
-                        &seed_snapshot.boot_id,
-                        seed_snapshot.revision,
+                        &seed_snapshot.projection.boot_id,
+                        seed_snapshot.projection.revision,
                         Some(view),
                     ) {
                         Ok(message) => Some(message),
@@ -3285,6 +3286,7 @@ impl HeadlessServer {
                 .state
                 .workspaces
                 .get(*ws_idx)
+                .filter(|workspace| !workspace.hidden)
                 .and_then(|ws| ws.tabs.iter().find_map(|tab| tab.panes.get(pane_id)));
 
             let Some(pane_after) = pane_after else {

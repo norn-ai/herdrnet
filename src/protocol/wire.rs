@@ -898,7 +898,7 @@ impl FrameData {
     }
 }
 
-fn deserialize_client_shell_agent_status<'de, D>(
+pub(super) fn deserialize_client_shell_agent_status<'de, D>(
     deserializer: D,
 ) -> Result<crate::api::schema::AgentStatus, D::Error>
 where

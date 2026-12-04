@@ -81,10 +81,13 @@ impl App {
             .focus_pane_in_workspace(resolved.ws_idx, resolved.pane_id);
         self.state.mark_active_tab_seen();
         self.state.mode = crate::app::Mode::Terminal;
-        self.agent_info(resolved.ws_idx, resolved.pane_id)
-            .ok_or_else(|| TerminalTargetError::NotFound {
-                target: target.to_string(),
-            })
+        self.agent_info(
+            self.state.active.unwrap_or(resolved.ws_idx),
+            resolved.pane_id,
+        )
+        .ok_or_else(|| TerminalTargetError::NotFound {
+            target: target.to_string(),
+        })
     }
 
     pub(super) fn rename_agent_target(
@@ -376,6 +379,7 @@ impl App {
         }
         let pane = self.pane_info(ws_idx, pane_id)?;
         Some(crate::api::schema::AgentInfo {
+            hidden: pane.hidden,
             terminal_id: pane.terminal_id,
             name: terminal.agent_name.clone(),
             agent: pane.agent,

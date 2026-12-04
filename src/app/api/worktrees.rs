@@ -117,18 +117,24 @@ impl App {
                 Ok(created) => created,
                 Err(err) => return encode_error(id, err.code, err.message),
             };
-        let (ws_idx, created_workspace) = if let Some(ws_idx) = already_open {
-            if params.focus {
-                self.state.switch_workspace(ws_idx);
-            }
+        let (ws_idx, created_workspace) = if let Some(ws_idx) =
+            already_open.and_then(|_| self.open_workspace_idx_for_checkout(&canonical_path))
+        {
+            let ws_idx = if params.focus {
+                self.state.switch_workspace(ws_idx)
+            } else {
+                ws_idx
+            };
             (ws_idx, false)
         } else if target_is_source {
             let ws_idx = source
                 .workspace_idx
                 .expect("source workspace should exist after membership ensure");
-            if params.focus {
-                self.state.switch_workspace(ws_idx);
-            }
+            let ws_idx = if params.focus {
+                self.state.switch_workspace(ws_idx)
+            } else {
+                ws_idx
+            };
             (ws_idx, created_source_workspace)
         } else {
             match self.create_workspace_with_options(entry.path.clone(), params.focus) {
@@ -672,7 +678,7 @@ impl App {
         });
     }
 
-    fn emit_workspace_updated(&mut self, ws_idx: usize) {
+    pub(super) fn emit_workspace_updated(&mut self, ws_idx: usize) {
         self.emit_event(EventEnvelope {
             event: EventKind::WorkspaceUpdated,
             data: EventData::WorkspaceUpdated {

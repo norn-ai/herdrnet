@@ -6,10 +6,10 @@ use crate::api::relay::split_machine;
 use crate::api::schema::{
     AgentAnswerParams, AgentCallParams, AgentHistoryParams, AgentPromptParams,
     AgentPromptWaitOptions, AgentReadParams, AgentRenameParams, AgentRepliesParams,
-    AgentRequestAnswer, AgentRequestDecision, AgentSendKeysParams, AgentStartInNewWorkspaceParams,
-    AgentTarget, AgentToolCallsParams, AgentWaitParams, EmptyParams, ErrorBody, ErrorResponse,
-    Method, PaneRightClickTarget, PaneSplitParams, PaneTarget, ReadFormat, ReadSource, Request,
-    SplitDirection,
+    AgentRequestAnswer, AgentRequestDecision, AgentSendKeysParams, AgentShowParams,
+    AgentStartInNewWorkspaceParams, AgentTarget, AgentToolCallsParams, AgentWaitParams,
+    EmptyParams, ErrorBody, ErrorResponse, Method, PaneRightClickTarget, PaneSplitParams,
+    PaneTarget, ReadFormat, ReadSource, Request, SplitDirection,
 };
 
 /// Sends the requests of `herdr agent start` and similar multi-step commands
@@ -46,6 +46,8 @@ pub(super) fn run_agent_command(args: &[String]) -> std::io::Result<i32> {
         "call" => agent_call(&args[1..]),
         "rename" => agent_rename(&args[1..]),
         "focus" => agent_focus(&args[1..]),
+        "hide" => agent_visibility(subcommand, &args[1..]),
+        "show" => agent_visibility(subcommand, &args[1..]),
         "wait" => agent_wait(&args[1..]),
         "attach" => agent_attach(&args[1..]),
         "start" => agent_start(&args[1..]),
@@ -333,7 +335,7 @@ fn agent_start(args: &[String]) -> std::io::Result<i32> {
     }
 }
 
-const AGENT_START_USAGE: &str = "usage: herdr agent start <name> --kind KIND (--pane ID | --cwd PATH) [--timeout MS] [-- <agent-args...>]";
+const AGENT_START_USAGE: &str = "usage: herdr agent start <name> --kind KIND (--pane ID | --cwd PATH [--hidden] [--label LABEL]) [--timeout MS] [-- <agent-args...>]";
 
 /// What `herdr agent start` starts.
 enum AgentStartArgs {
@@ -358,6 +360,8 @@ fn parse_agent_start_args(args: &[String]) -> Result<AgentStartArgs, i32> {
     let mut kind = None;
     let mut pane_id = None;
     let mut cwd = None;
+    let mut hidden = false;
+    let mut label = None;
     let mut timeout_ms = None;
     let mut index = 1;
     while index < separator {
@@ -384,6 +388,18 @@ fn parse_agent_start_args(args: &[String]) -> Result<AgentStartArgs, i32> {
                     return Err(2);
                 };
                 cwd = Some(value.clone());
+                index += 2;
+            }
+            "--hidden" => {
+                hidden = true;
+                index += 1;
+            }
+            "--label" => {
+                let Some(value) = args.get(index + 1).filter(|_| index + 1 < separator) else {
+                    eprintln!("missing value for --label");
+                    return Err(2);
+                };
+                label = Some(value.clone());
                 index += 2;
             }
             "--timeout" => {
@@ -413,6 +429,10 @@ fn parse_agent_start_args(args: &[String]) -> Result<AgentStartArgs, i32> {
     } else {
         Vec::new()
     };
+    if cwd.is_none() && (hidden || label.is_some()) {
+        eprintln!("--hidden and --label require --cwd");
+        return Err(2);
+    }
     match (pane_id, cwd) {
         (Some(pane_id), None) => Ok(AgentStartArgs::InPane(AgentStartRequest {
             name: name.clone(),
@@ -426,6 +446,8 @@ fn parse_agent_start_args(args: &[String]) -> Result<AgentStartArgs, i32> {
                 name: name.clone(),
                 kind,
                 cwd,
+                hidden,
+                label,
                 args: agent_args,
                 timeout_ms,
             },
@@ -699,6 +721,35 @@ fn agent_focus(args: &[String]) -> std::io::Result<i32> {
         method: Method::AgentFocus(AgentTarget {
             target: target.clone(),
         }),
+    })?)
+}
+
+fn agent_visibility(subcommand: &str, args: &[String]) -> std::io::Result<i32> {
+    let method = match (subcommand, args) {
+        ("hide", [target]) => Method::AgentHide(AgentTarget {
+            target: target.clone(),
+        }),
+        ("show", [target]) => Method::AgentShow(AgentShowParams {
+            target: target.clone(),
+            focus: true,
+        }),
+        ("show", [target, flag]) if flag == "--no-focus" => Method::AgentShow(AgentShowParams {
+            target: target.clone(),
+            focus: false,
+        }),
+        _ => {
+            let option = if subcommand == "show" {
+                " [--no-focus]"
+            } else {
+                ""
+            };
+            eprintln!("usage: herdr agent {subcommand} <target>{option}");
+            return Ok(2);
+        }
+    };
+    super::print_response(&super::send_request(&Request {
+        id: format!("cli:agent:{subcommand}"),
+        method,
     })?)
 }
 
@@ -1259,6 +1310,8 @@ fn call_new_agent_elsewhere(
             name: name.to_owned(),
             kind: new.kind.clone(),
             cwd,
+            hidden: false,
+            label: None,
             args: new.agent_args.clone(),
             timeout_ms: None,
         }),

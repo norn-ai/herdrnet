@@ -82,6 +82,7 @@ pub(crate) fn agent_panel_entries_from(
     let mut entries = app
         .workspaces
         .iter()
+        .take(app.visible_workspace_count())
         .enumerate()
         .flat_map(|(ws_idx, workspace)| {
             workspace

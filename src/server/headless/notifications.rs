@@ -96,6 +96,9 @@ impl HeadlessServer {
         let Some(workspace) = self.app.state.workspaces.get(ws_idx) else {
             return false;
         };
+        if workspace.hidden {
+            return false;
+        }
         let Some(tab_idx) = workspace.find_tab_index_for_pane(pane_id) else {
             return false;
         };
@@ -153,7 +156,14 @@ impl HeadlessServer {
         &mut self,
         update: &crate::app::actions::PaneStateUpdate,
     ) {
-        if self.app.state.toast_config.delay_seconds != 0 {
+        if self.app.state.toast_config.delay_seconds != 0
+            || self
+                .app
+                .state
+                .workspaces
+                .get(update.ws_idx)
+                .is_some_and(|workspace| workspace.hidden)
+        {
             return;
         }
 
@@ -394,6 +404,9 @@ impl HeadlessServer {
         };
         match &ev {
             AppEvent::TerminalBell { pane_id, count } => {
+                if self.app.state.pane_in_hidden_workspace(*pane_id) {
+                    return false;
+                }
                 if !self.send_to_foreground_client(ServerMessage::TerminalBell { count: *count }) {
                     debug!(
                         pane = pane_id.raw(),
@@ -423,9 +436,11 @@ impl HeadlessServer {
                 // sound policy so reloads can keep server-side notification policy live.
                 self.sync_foreground_client_state();
                 let pane_updates = self.app.handle_internal_event_with_pane_updates(ev);
-                let silent = pane_updates.iter().any(|update| {
-                    update.pane_id == pane_id_val && (update.suppress_completion || update.quiet)
-                });
+                let silent = self.app.state.pane_in_hidden_workspace(pane_id_val)
+                    || pane_updates.iter().any(|update| {
+                        update.pane_id == pane_id_val
+                            && (update.suppress_completion || update.quiet)
+                    });
                 for update in pane_updates
                     .iter()
                     .filter(|update| update.pane_id == pane_id_val)
@@ -516,9 +531,11 @@ impl HeadlessServer {
 
                 self.sync_foreground_client_state();
                 let pane_updates = self.app.handle_internal_event_with_pane_updates(ev);
-                let silent = pane_updates.iter().any(|update| {
-                    update.pane_id == pane_id_val && (update.suppress_completion || update.quiet)
-                });
+                let silent = self.app.state.pane_in_hidden_workspace(pane_id_val)
+                    || pane_updates.iter().any(|update| {
+                        update.pane_id == pane_id_val
+                            && (update.suppress_completion || update.quiet)
+                    });
                 for update in pane_updates
                     .iter()
                     .filter(|update| update.pane_id == pane_id_val)

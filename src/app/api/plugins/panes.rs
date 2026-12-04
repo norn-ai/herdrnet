@@ -144,12 +144,18 @@ impl App {
                 )
             }
         };
-        if params.focus || placement == PluginPanePlacement::Zoomed {
-            self.state.switch_workspace_tab(ws_idx, tab_idx);
+        let ws_idx = if params.focus || placement == PluginPanePlacement::Zoomed {
+            let ws_idx = self
+                .state
+                .switch_workspace_tab(ws_idx, tab_idx)
+                .unwrap_or(ws_idx);
             self.state
                 .record_pane_focus_change(previous_focus, ws_idx, new_pane.pane_id);
             self.state.mode = crate::app::Mode::Terminal;
-        }
+            ws_idx
+        } else {
+            ws_idx
+        };
         if placement == PluginPanePlacement::Zoomed {
             if let Some(tab) = self
                 .state
@@ -213,10 +219,16 @@ impl App {
             Err(err) => return encode_error(id, "plugin_pane_open_failed", err.to_string()),
         };
         let pane_id = ws.tabs[tab_idx].root_pane;
-        if params.focus {
-            self.state.switch_workspace_tab(ws_idx, tab_idx);
+        let ws_idx = if params.focus {
+            let ws_idx = self
+                .state
+                .switch_workspace_tab(ws_idx, tab_idx)
+                .unwrap_or(ws_idx);
             self.state.mode = crate::app::Mode::Terminal;
-        }
+            ws_idx
+        } else {
+            ws_idx
+        };
         let new_pane = crate::workspace::NewPane {
             pane_id,
             terminal,

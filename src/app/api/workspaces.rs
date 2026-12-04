@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
 use crate::api::schema::{
-    EventData, EventEnvelope, EventKind, ResponseResult, WorkspaceCloseParams,
-    WorkspaceCreateParams, WorkspaceMoveBlockParams, WorkspaceMoveParams, WorkspaceRenameParams,
-    WorkspaceReportMetadataParams, WorkspaceTarget,
+    AgentStartInNewWorkspaceParams, EventData, EventEnvelope, EventKind, ResponseResult,
+    WorkspaceCloseParams, WorkspaceCreateParams, WorkspaceMoveBlockParams, WorkspaceMoveParams,
+    WorkspaceRenameParams, WorkspaceReportMetadataParams, WorkspaceTarget,
 };
 use crate::app::App;
 
@@ -65,9 +65,36 @@ impl App {
             Ok(env) => env,
             Err((code, message)) => return encode_error(id, &code, message),
         };
-        match self.create_workspace_with_launch_env(cwd, params.focus, extra_env) {
+        self.create_workspace_for_request(id, cwd, params.focus, false, params.label, extra_env)
+    }
+
+    pub(super) fn create_agent_workspace(
+        &mut self,
+        id: String,
+        params: AgentStartInNewWorkspaceParams,
+    ) -> String {
+        self.create_workspace_for_request(
+            id,
+            PathBuf::from(params.cwd),
+            false,
+            params.hidden,
+            Some(params.label.unwrap_or(params.name)),
+            Vec::new(),
+        )
+    }
+
+    fn create_workspace_for_request(
+        &mut self,
+        id: String,
+        cwd: PathBuf,
+        focus: bool,
+        hidden: bool,
+        label: Option<String>,
+        extra_env: Vec<(String, String)>,
+    ) -> String {
+        match self.create_workspace_with_launch_env(cwd, focus, hidden, extra_env) {
             Ok(index) => {
-                if let Some(label) = params.label {
+                if let Some(label) = label {
                     if let Some(workspace) = self.state.workspaces.get_mut(index) {
                         workspace.set_custom_name(label);
                         crate::logging::workspace_renamed(&workspace.id);
@@ -91,7 +118,7 @@ impl App {
         if self.state.workspaces.get(index).is_none() {
             return workspace_not_found(id, &target.workspace_id);
         }
-        self.state.switch_workspace(index);
+        let index = self.state.switch_workspace(index);
 
         encode_success(
             id,

@@ -519,7 +519,10 @@ impl App {
         if previous_focus_target.as_ref() != Some(&new_focus_target) {
             self.state.previous_pane_focus = previous_focus_target;
         }
-        self.state.switch_workspace_tab(ws_idx, tab_idx);
+        let ws_idx = self
+            .state
+            .switch_workspace_tab(ws_idx, tab_idx)
+            .unwrap_or(ws_idx);
         self.state.mode = Mode::Terminal;
         Ok((ws_idx, new_pane))
     }

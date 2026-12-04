@@ -653,6 +653,8 @@ pub(crate) fn api_method_name(method: &Method) -> &'static str {
         Method::AgentViewSet(_) => "agent.view.set",
         Method::AgentViewClear(_) => "agent.view.clear",
         Method::AgentFocus(_) => "agent.focus",
+        Method::AgentHide(_) => "agent.hide",
+        Method::AgentShow(_) => "agent.show",
         Method::AgentStart(_) => "agent.start",
         Method::AgentStartInNewWorkspace(_) => "agent.start_in_new_workspace",
         Method::AgentPrompt(_) => "agent.prompt",
@@ -1295,6 +1297,7 @@ mod tests {
         agent_status: crate::api::schema::AgentStatus,
     ) -> crate::api::schema::PaneInfo {
         crate::api::schema::PaneInfo {
+            hidden: false,
             pane_id: pane_id.into(),
             terminal_id: "term_1".into(),
             workspace_id: "ws_1".into(),

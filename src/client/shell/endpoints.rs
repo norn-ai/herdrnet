@@ -14,6 +14,7 @@ pub(crate) struct ClientShellEndpoint {
     pub(crate) label: String,
     pub(crate) status: ClientEndpointStatus,
     pub(crate) snapshot: Option<Box<ClientShellSnapshot>>,
+    pub(crate) hidden_agents: Vec<crate::protocol::endpoint::HiddenAgent>,
     /// Connection generation that produced `snapshot`. `None` is reserved for local tests.
     pub(crate) snapshot_generation: Option<u64>,
     pub(crate) agent_recency: HashMap<String, u64>,
@@ -22,6 +23,14 @@ pub(crate) struct ClientShellEndpoint {
     pending_agent_view_projection: Option<ClientEndpointAgentViewProjection>,
     pub(crate) agent_view_projection_supported: bool,
     pub(crate) methods: Option<HashSet<String>>,
+}
+
+impl ClientShellEndpoint {
+    pub(super) fn supports_method(&self, method: &str) -> bool {
+        self.methods
+            .as_ref()
+            .is_none_or(|methods| methods.contains(method))
+    }
 }
 
 pub(super) struct MachineHit {
@@ -35,6 +44,7 @@ pub(crate) enum ClientEndpointFocusTarget {
     Workspace(String),
     Tab(String),
     Pane(String),
+    HiddenAgent(String),
 }
 
 impl ClientShellState {
@@ -68,6 +78,9 @@ impl ClientShellState {
                     |endpoint| endpoint.status,
                 ),
                 snapshot: previous.and_then(|endpoint| endpoint.snapshot.clone()),
+                hidden_agents: previous
+                    .map(|endpoint| endpoint.hidden_agents.clone())
+                    .unwrap_or_default(),
                 snapshot_generation: previous.and_then(|endpoint| endpoint.snapshot_generation),
                 agent_recency: previous
                     .map(|endpoint| endpoint.agent_recency.clone())
@@ -119,6 +132,7 @@ impl ClientShellState {
         {
             endpoint.status = ClientEndpointStatus::Disabled;
             endpoint.snapshot = None;
+            endpoint.hidden_agents.clear();
             endpoint.snapshot_generation = None;
             endpoint.methods = None;
             endpoint.agent_recency.clear();
@@ -472,6 +486,15 @@ impl ClientShellState {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_shell_snapshot(
+        &mut self,
+        snapshot: Box<crate::protocol::endpoint::EndpointShellSnapshot>,
+    ) {
+        let endpoint_id = self.active_endpoint_id.clone();
+        self.set_endpoint_shell_snapshot(&endpoint_id, snapshot);
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_endpoint_methods(&mut self, methods: Option<Vec<String>>) {
         let endpoint_id = self.active_endpoint_id.clone();
         self.set_endpoint_methods_for(&endpoint_id, methods);
@@ -504,27 +527,62 @@ impl ClientShellState {
         endpoint_id: &ClientEndpointId,
         snapshot: Box<ClientShellSnapshot>,
     ) {
-        self.cache_endpoint_snapshot_with_surface(endpoint_id, None, snapshot, true);
+        self.cache_endpoint_snapshot_with_surface(endpoint_id, None, snapshot, Vec::new(), true);
     }
 
+    #[cfg(test)]
     pub(crate) fn cache_endpoint_snapshot_for_generation(
         &mut self,
         endpoint_id: &ClientEndpointId,
         generation: u64,
         snapshot: Box<ClientShellSnapshot>,
     ) {
-        self.cache_endpoint_snapshot_with_surface(endpoint_id, Some(generation), snapshot, true);
+        self.cache_endpoint_snapshot_with_surface(
+            endpoint_id,
+            Some(generation),
+            snapshot,
+            Vec::new(),
+            true,
+        );
     }
 
     /// Metadata delivered while an endpoint surface is inactive must never advance this
     /// aggregate client's viewed watermark, even if the frozen source frame still exists.
+    #[cfg(test)]
     pub(crate) fn cache_endpoint_snapshot_inactive_for_generation(
         &mut self,
         endpoint_id: &ClientEndpointId,
         generation: u64,
         snapshot: Box<ClientShellSnapshot>,
     ) {
-        self.cache_endpoint_snapshot_with_surface(endpoint_id, Some(generation), snapshot, false);
+        self.cache_endpoint_snapshot_with_surface(
+            endpoint_id,
+            Some(generation),
+            snapshot,
+            Vec::new(),
+            false,
+        );
+    }
+
+    /// Metadata delivered while an endpoint surface is inactive must never advance this
+    /// aggregate client's viewed watermark, even if the frozen source frame still exists.
+    pub(crate) fn cache_endpoint_shell_snapshot_inactive_for_generation(
+        &mut self,
+        endpoint_id: &ClientEndpointId,
+        generation: u64,
+        snapshot: Box<crate::protocol::endpoint::EndpointShellSnapshot>,
+    ) {
+        let crate::protocol::endpoint::EndpointShellSnapshot {
+            projection,
+            hidden_agents,
+        } = *snapshot;
+        self.cache_endpoint_snapshot_with_surface(
+            endpoint_id,
+            Some(generation),
+            Box::new(projection),
+            hidden_agents,
+            false,
+        );
     }
 
     fn cache_endpoint_snapshot_with_surface(
@@ -532,6 +590,7 @@ impl ClientShellState {
         endpoint_id: &ClientEndpointId,
         generation: Option<u64>,
         mut snapshot: Box<ClientShellSnapshot>,
+        hidden_agents: Vec<crate::protocol::endpoint::HiddenAgent>,
         acknowledge_surface: bool,
     ) {
         snapshot
@@ -609,6 +668,7 @@ impl ClientShellState {
         endpoint.agent_recency = recency;
         endpoint.snapshot_generation = generation;
         endpoint.snapshot = Some(snapshot);
+        endpoint.hidden_agents = hidden_agents;
         let pending_matches =
             endpoint
                 .pending_agent_view_projection
@@ -673,6 +733,27 @@ impl ClientShellState {
         self.apply_cached_endpoint_snapshot(endpoint_id);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_endpoint_shell_snapshot(
+        &mut self,
+        endpoint_id: &ClientEndpointId,
+        snapshot: Box<crate::protocol::endpoint::EndpointShellSnapshot>,
+    ) {
+        let crate::protocol::endpoint::EndpointShellSnapshot {
+            projection,
+            hidden_agents,
+        } = *snapshot;
+        self.cache_endpoint_snapshot_with_surface(
+            endpoint_id,
+            None,
+            Box::new(projection),
+            hidden_agents,
+            true,
+        );
+        self.apply_cached_endpoint_snapshot(endpoint_id);
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_endpoint_snapshot_for_generation(
         &mut self,
         endpoint_id: &ClientEndpointId,
@@ -680,6 +761,26 @@ impl ClientShellState {
         snapshot: Box<ClientShellSnapshot>,
     ) {
         self.cache_endpoint_snapshot_for_generation(endpoint_id, generation, snapshot);
+        self.apply_cached_endpoint_snapshot(endpoint_id);
+    }
+
+    pub(crate) fn set_endpoint_shell_snapshot_for_generation(
+        &mut self,
+        endpoint_id: &ClientEndpointId,
+        generation: u64,
+        snapshot: Box<crate::protocol::endpoint::EndpointShellSnapshot>,
+    ) {
+        let crate::protocol::endpoint::EndpointShellSnapshot {
+            projection,
+            hidden_agents,
+        } = *snapshot;
+        self.cache_endpoint_snapshot_with_surface(
+            endpoint_id,
+            Some(generation),
+            Box::new(projection),
+            hidden_agents,
+            true,
+        );
         self.apply_cached_endpoint_snapshot(endpoint_id);
     }
 
@@ -722,6 +823,7 @@ pub(super) fn local_endpoint() -> ClientShellEndpoint {
         label: "Local".into(),
         status: ClientEndpointStatus::Online,
         snapshot: None,
+        hidden_agents: Vec::new(),
         snapshot_generation: None,
         agent_recency: HashMap::new(),
         agent_presentation: Default::default(),

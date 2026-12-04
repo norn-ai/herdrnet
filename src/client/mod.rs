@@ -2044,7 +2044,11 @@ async fn run_client_loop(
                         let activation_progress = activation_message
                             .then(|| {
                                 pending_activation.as_mut().map(|pending| {
-                                    pending.receive_snapshot(&endpoint_id, generation, &snapshot)
+                                    pending.receive_snapshot(
+                                        &endpoint_id,
+                                        generation,
+                                        &snapshot.projection,
+                                    )
                                 })
                             })
                             .flatten();

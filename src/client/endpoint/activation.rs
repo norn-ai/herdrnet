@@ -1184,7 +1184,10 @@ impl PendingEndpointActivation {
             _ => return false,
         };
         match &self.focus {
-            Some(crate::client::shell::ClientEndpointFocusTarget::Pane(pane_id)) => {
+            Some(
+                crate::client::shell::ClientEndpointFocusTarget::Pane(pane_id)
+                | crate::client::shell::ClientEndpointFocusTarget::HiddenAgent(pane_id),
+            ) => {
                 evidence.focused_pane_id.as_deref() == Some(pane_id)
                     && surface
                         .panes

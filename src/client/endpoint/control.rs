@@ -11,7 +11,7 @@ pub(crate) enum EndpointControlMessage {
     Notification(crate::protocol::endpoint::TargetedNotification),
     AgentViewProjection(DecodedAgentViewProjection),
     AgentCompletions(crate::protocol::endpoint::EndpointAgentCompletions),
-    Snapshot(Box<crate::protocol::ClientShellSnapshot>),
+    Snapshot(Box<crate::protocol::endpoint::EndpointShellSnapshot>),
     Ignored,
 }
 
@@ -189,6 +189,66 @@ mod tests {
                 .as_deref(),
             Some("unsupported mandatory endpoint snapshot codec \"shell.snapshot.v2\"")
         );
+    }
+
+    #[test]
+    fn endpoint_snapshot_control_preserves_optional_hidden_agents() {
+        let projection = crate::protocol::ClientShellSnapshot {
+            boot_id: "boot-1".into(),
+            revision: 1,
+            config_diagnostic: None,
+            product_announcement: None,
+            update_available: None,
+            update_install_command: "herdr update".into(),
+            server_keybindings_toml: None,
+            latest_release_notes_available: false,
+            integration_updates_available: false,
+            worktree_directory: String::new(),
+            release_notes: None,
+            focused_workspace_id: None,
+            focused_tab_id: None,
+            focused_pane_id: None,
+            tab_bar_right: Vec::new(),
+            tab_bar_right_separator: String::new(),
+            agent_view_label: None,
+            agent_order: Vec::new(),
+            workspaces: Vec::new(),
+            tabs: Vec::new(),
+            panes: Vec::new(),
+            agents: Vec::new(),
+            commands: Vec::new(),
+        };
+        let mut snapshot = crate::protocol::endpoint::EndpointShellSnapshot {
+            projection,
+            hidden_agents: vec![crate::protocol::endpoint::HiddenAgent {
+                pane_id: "w9:p1".into(),
+                name: Some("helper".into()),
+                agent: Some("pi".into()),
+                agent_status: crate::api::schema::AgentStatus::Working,
+                workspace_label: "job".into(),
+            }],
+        };
+        let crate::protocol::ServerMessage::EndpointControl { kind, data } =
+            crate::protocol::endpoint::snapshot_message(&snapshot).unwrap()
+        else {
+            panic!("expected endpoint snapshot control");
+        };
+        let EndpointControlMessage::Snapshot(decoded) =
+            decode_endpoint_control(&kind, &data).unwrap()
+        else {
+            panic!("expected decoded endpoint snapshot");
+        };
+        assert_eq!(decoded.hidden_agents, snapshot.hidden_agents);
+        assert_eq!(decoded.projection, snapshot.projection);
+
+        snapshot.hidden_agents.clear();
+        let legacy = serde_json::to_string(&snapshot.projection).unwrap();
+        let EndpointControlMessage::Snapshot(decoded_legacy) =
+            decode_endpoint_control(&kind, &legacy).unwrap()
+        else {
+            panic!("expected decoded legacy snapshot");
+        };
+        assert!(decoded_legacy.hidden_agents.is_empty());
     }
 
     #[test]

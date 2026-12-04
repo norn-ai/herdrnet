@@ -405,10 +405,10 @@ pub(super) fn navigator_rows(
                                 stale,
                                 current: endpoint.endpoint_id == *active_endpoint_id
                                     && snapshot.focused_pane_id.as_deref() == Some(&pane.pane_id),
-                                target: ClientNavigatorTarget::Pane {
+                                target: Some(ClientNavigatorTarget::Pane {
                                     endpoint_id: endpoint.endpoint_id.clone(),
                                     pane_id: pane.pane_id.clone(),
-                                },
+                                }),
                             });
                         }
                     }
@@ -426,14 +426,23 @@ pub(super) fn navigator_rows(
                         status: None,
                         stale,
                         current: false,
-                        target: ClientNavigatorTarget::Workspace {
+                        target: Some(ClientNavigatorTarget::Workspace {
                             endpoint_id: endpoint.endpoint_id.clone(),
                             workspace_id: workspace.workspace_id.clone(),
-                        },
+                        }),
                     });
                     endpoint_rows.extend(children);
                 }
             }
+            append_hidden_agent_rows(
+                endpoint,
+                depth_offset,
+                stale,
+                endpoint_query_matches,
+                &filter,
+                &text,
+                &mut endpoint_rows,
+            );
         }
         if !filtering || endpoint_query_matches || !endpoint_rows.is_empty() {
             if federated {
@@ -446,9 +455,9 @@ pub(super) fn navigator_rows(
                     status: None,
                     stale,
                     current: false,
-                    target: ClientNavigatorTarget::Machine {
+                    target: Some(ClientNavigatorTarget::Machine {
                         endpoint_id: endpoint.endpoint_id.clone(),
-                    },
+                    }),
                 });
             }
             rows.extend(endpoint_rows);
@@ -457,16 +466,120 @@ pub(super) fn navigator_rows(
     rows
 }
 
+fn hidden_agent_row_label(hidden: &crate::protocol::endpoint::HiddenAgent) -> String {
+    let display_name = hidden
+        .name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .or_else(|| hidden.agent.as_deref().filter(|agent| !agent.is_empty()))
+        .unwrap_or("agent");
+    if hidden.workspace_label.is_empty() || hidden.workspace_label == display_name {
+        display_name.to_owned()
+    } else {
+        format!("{display_name} · {}", hidden.workspace_label)
+    }
+}
+
+fn append_hidden_agent_rows(
+    endpoint: &ClientShellEndpoint,
+    depth_offset: u8,
+    stale: bool,
+    endpoint_query_matches: bool,
+    filter: &impl Fn(crate::api::schema::AgentStatus) -> bool,
+    text: &impl Fn(&str) -> bool,
+    endpoint_rows: &mut Vec<ClientNavigatorRow>,
+) {
+    if endpoint.hidden_agents.is_empty() || !endpoint.supports_method("agent.show") {
+        return;
+    }
+    let mut hidden_rows = Vec::new();
+    for hidden in &endpoint.hidden_agents {
+        let label = hidden_agent_row_label(hidden);
+        if filter(hidden.agent_status)
+            && (endpoint_query_matches
+                || text(&label)
+                || hidden.name.as_deref().is_some_and(text)
+                || hidden.agent.as_deref().is_some_and(text)
+                || text(&hidden.workspace_label)
+                || text(&hidden.pane_id))
+        {
+            hidden_rows.push(ClientNavigatorRow {
+                depth: 1 + depth_offset,
+                label,
+                meta: hidden.workspace_label.clone(),
+                detail: format!("{} / {}", hidden.workspace_label, hidden.pane_id),
+                agent: hidden.agent.clone(),
+                status: Some(hidden.agent_status),
+                stale,
+                current: false,
+                target: Some(ClientNavigatorTarget::HiddenAgent {
+                    endpoint_id: endpoint.endpoint_id.clone(),
+                    pane_id: hidden.pane_id.clone(),
+                }),
+            });
+        }
+    }
+    if hidden_rows.is_empty() {
+        return;
+    }
+    endpoint_rows.push(ClientNavigatorRow {
+        depth: depth_offset,
+        label: "Hidden agents".into(),
+        meta: String::new(),
+        detail: String::new(),
+        agent: None,
+        status: None,
+        stale,
+        current: false,
+        target: None,
+    });
+    endpoint_rows.extend(hidden_rows);
+}
+
 pub(super) fn navigator_selected_index(
     rows: &[ClientNavigatorRow],
     navigator: &ClientNavigatorOverlay,
 ) -> Option<usize> {
     match navigator.selected.as_ref() {
-        Some(target) => rows.iter().position(|row| row.target == *target),
+        Some(target) => rows
+            .iter()
+            .position(|row| row.target.as_ref() == Some(target)),
         None => rows
             .iter()
-            .position(|row| matches!(row.target, ClientNavigatorTarget::Pane { .. }))
-            .or_else(|| (!rows.is_empty()).then_some(0)),
+            .position(|row| {
+                matches!(
+                    row.target,
+                    Some(
+                        ClientNavigatorTarget::Pane { .. }
+                            | ClientNavigatorTarget::HiddenAgent { .. }
+                    )
+                )
+            })
+            .or_else(|| rows.iter().position(|row| row.target.is_some())),
+    }
+}
+
+pub(super) fn step_navigator_selection(
+    rows: &[ClientNavigatorRow],
+    selected: usize,
+    delta: isize,
+) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    let next = (selected as isize + delta).clamp(0, rows.len().saturating_sub(1) as isize) as usize;
+    if rows[next].target.is_some() {
+        return Some(next);
+    }
+    if delta >= 0 {
+        (next + 1..rows.len())
+            .find(|&index| rows[index].target.is_some())
+            .or_else(|| (0..next).rev().find(|&index| rows[index].target.is_some()))
+    } else {
+        (0..next)
+            .rev()
+            .find(|&index| rows[index].target.is_some())
+            .or_else(|| (next + 1..rows.len()).find(|&index| rows[index].target.is_some()))
     }
 }
 
@@ -474,5 +587,5 @@ pub(super) fn selected_navigator_target(
     rows: &[ClientNavigatorRow],
     navigator: &ClientNavigatorOverlay,
 ) -> Option<ClientNavigatorTarget> {
-    navigator_selected_index(rows, navigator).map(|index| rows[index].target.clone())
+    navigator_selected_index(rows, navigator).and_then(|index| rows[index].target.clone())
 }

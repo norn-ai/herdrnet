@@ -463,6 +463,12 @@ impl ClientShellState {
             ClientEndpointFocusTarget::Pane(pane_id) => {
                 crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget { pane_id })
             }
+            ClientEndpointFocusTarget::HiddenAgent(pane_id) => {
+                crate::api::schema::Method::AgentShow(crate::api::schema::AgentShowParams {
+                    target: pane_id,
+                    focus: true,
+                })
+            }
         };
         let mut outcome = ClientShellInput::default();
         self.push_endpoint_method(method, &mut outcome);

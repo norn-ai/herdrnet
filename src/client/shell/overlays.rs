@@ -736,7 +736,14 @@ fn render_navigator_overlay(
     };
     let terminal_count = rows
         .iter()
-        .filter(|row| matches!(row.target, ClientNavigatorTarget::Pane { .. }))
+        .filter(|row| {
+            matches!(
+                row.target,
+                Some(
+                    ClientNavigatorTarget::Pane { .. } | ClientNavigatorTarget::HiddenAgent { .. }
+                )
+            )
+        })
         .count();
     let count = format!(
         "{terminal_count} {}",
@@ -820,17 +827,16 @@ fn render_navigator_overlay(
         .take(body.height as usize)
     {
         let rect = Rect::new(body.x, body.y + (ix - scroll) as u16, row_width, 1);
-        row_hits.push((rect, r.target.clone()));
+        if let Some(target) = &r.target {
+            row_hits.push((rect, target.clone()));
+        }
+        let is_selected = r.target.is_some() && ix == selected;
         let st = if r.stale {
             Style::default()
                 .fg(p.overlay0)
-                .bg(if ix == selected {
-                    p.surface0
-                } else {
-                    p.panel_bg
-                })
+                .bg(if is_selected { p.surface0 } else { p.panel_bg })
                 .add_modifier(Modifier::DIM)
-        } else if ix == selected {
+        } else if is_selected {
             Style::default()
                 .fg(contrast(p))
                 .bg(p.accent)
@@ -838,7 +844,7 @@ fn render_navigator_overlay(
         } else {
             Style::default()
                 .fg(
-                    if matches!(r.target, ClientNavigatorTarget::Machine { .. }) {
+                    if matches!(r.target, None | Some(ClientNavigatorTarget::Machine { .. })) {
                         p.subtext0
                     } else {
                         p.text
@@ -846,18 +852,29 @@ fn render_navigator_overlay(
                 )
                 .bg(p.panel_bg)
         };
-        let is_pane = matches!(r.target, ClientNavigatorTarget::Pane { .. });
-        let connector = if !is_pane {
+        let is_leaf = matches!(
+            r.target,
+            Some(ClientNavigatorTarget::Pane { .. } | ClientNavigatorTarget::HiddenAgent { .. })
+        );
+        let connector = if !is_leaf {
             ""
-        } else if rows
-            .get(ix + 1)
-            .is_some_and(|next| matches!(next.target, ClientNavigatorTarget::Pane { .. }))
-        {
+        } else if rows.get(ix + 1).is_some_and(|next| {
+            matches!(
+                (&r.target, &next.target),
+                (
+                    Some(ClientNavigatorTarget::Pane { .. }),
+                    Some(ClientNavigatorTarget::Pane { .. })
+                ) | (
+                    Some(ClientNavigatorTarget::HiddenAgent { .. }),
+                    Some(ClientNavigatorTarget::HiddenAgent { .. })
+                )
+            )
+        }) {
             "├─ "
         } else {
             "└─ "
         };
-        let padding = u16::from(r.depth.saturating_sub(u8::from(is_pane))) * 2 + 1;
+        let padding = u16::from(r.depth.saturating_sub(u8::from(is_leaf))) * 2 + 1;
         let connector_x = rect.x + padding;
         let indent = format!("{:width$}{connector}", "", width = usize::from(padding));
         let current = if r.current { "◆ " } else { "" };
@@ -889,14 +906,14 @@ fn render_navigator_overlay(
             &label,
             st,
         );
-        if is_pane {
+        if is_leaf {
             put_text(
                 b,
                 connector_x,
                 rect.y,
                 rect.right().saturating_sub(connector_x).min(2),
                 connector,
-                if r.stale || ix == selected {
+                if r.stale || is_selected {
                     st
                 } else {
                     st.fg(p.overlay0)
@@ -905,7 +922,7 @@ fn render_navigator_overlay(
         }
         if let Some(status) = r.status {
             let prefix = format!("{indent}{current}");
-            let status_style = if r.stale || ix == selected {
+            let status_style = if r.stale || is_selected {
                 st
             } else {
                 Style::default().fg(status_color(status, p)).bg(p.panel_bg)
@@ -918,7 +935,7 @@ fn render_navigator_overlay(
                 status_dot(status),
                 status_style,
             );
-            let meta_style = if r.stale || ix == selected {
+            let meta_style = if r.stale || is_selected {
                 st
             } else {
                 st.fg(p.overlay0)
@@ -939,7 +956,9 @@ fn render_navigator_overlay(
                     rect.right() - 11,
                     rect.y,
                     11,
-                    if r.agent.is_some() {
+                    if r.agent.is_some()
+                        || matches!(r.target, Some(ClientNavigatorTarget::HiddenAgent { .. }))
+                    {
                         status_text(status)
                     } else {
                         "shell"
@@ -949,10 +968,12 @@ fn render_navigator_overlay(
             }
         }
         let machine_status = match &r.target {
-            ClientNavigatorTarget::Machine { endpoint_id } if !endpoint_id.is_local() => endpoints
-                .iter()
-                .find(|endpoint| &endpoint.endpoint_id == endpoint_id)
-                .map(|endpoint| endpoint.status),
+            Some(ClientNavigatorTarget::Machine { endpoint_id }) if !endpoint_id.is_local() => {
+                endpoints
+                    .iter()
+                    .find(|endpoint| &endpoint.endpoint_id == endpoint_id)
+                    .map(|endpoint| endpoint.status)
+            }
             _ => None,
         };
         if let Some(status) = machine_status {
@@ -962,7 +983,7 @@ fn render_navigator_overlay(
             } else {
                 format!("{glyph} {state}")
             };
-            let signal_style = if ix == selected {
+            let signal_style = if is_selected {
                 st
             } else {
                 Style::default()

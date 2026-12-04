@@ -18,6 +18,10 @@ pub(super) fn focus_result_matches(
             Some(crate::client::shell::ClientEndpointFocusTarget::Tab(expected)),
             crate::api::schema::ResponseResult::TabInfo { tab },
         ) => tab.focused && &tab.tab_id == expected,
+        (
+            Some(crate::client::shell::ClientEndpointFocusTarget::HiddenAgent(expected)),
+            crate::api::schema::ResponseResult::AgentInfo { agent },
+        ) => !agent.hidden && agent.focused && &agent.pane_id == expected,
         _ => false,
     }
 }
@@ -179,6 +183,12 @@ pub(super) fn focus_request(
         crate::client::shell::ClientEndpointFocusTarget::Tab(tab_id) => {
             crate::api::schema::Method::TabFocus(crate::api::schema::TabTarget {
                 tab_id: tab_id.clone(),
+            })
+        }
+        crate::client::shell::ClientEndpointFocusTarget::HiddenAgent(pane_id) => {
+            crate::api::schema::Method::AgentShow(crate::api::schema::AgentShowParams {
+                target: pane_id.clone(),
+                focus: true,
             })
         }
     };

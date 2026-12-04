@@ -1479,10 +1479,12 @@ fn print_agent_help() {
     eprintln!("  herdr agent call --kind KIND [--name NAME] [--cwd PATH] [--to PANE] [--answer-requests] <text> [-- <agent-args...>]");
     eprintln!("  herdr agent rename <target> <name>|--clear");
     eprintln!("  herdr agent focus <target>");
+    eprintln!("  herdr agent hide <target>");
+    eprintln!("  herdr agent show <target> [--no-focus]");
     eprintln!("  herdr agent wait <target> [--until STATUS]... [--timeout MS]");
     eprintln!("  herdr agent attach <target> [--takeover]");
     eprintln!(
-        "  herdr agent start <name> --kind KIND (--pane ID | --cwd PATH) [--timeout MS] [-- <agent-args...>]"
+        "  herdr agent start <name> --kind KIND (--pane ID | --cwd PATH [--hidden] [--label LABEL]) [--timeout MS] [-- <agent-args...>]"
     );
     eprintln!("  herdr agent explain <target> [--json|--format text|json] [--verbose]");
     eprintln!(

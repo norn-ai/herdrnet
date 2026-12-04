@@ -1,21 +1,49 @@
-//! Making the Antigravity CLI (`agy`) trust the directory Herdr starts it in.
+//! The command line Herdr types into a pane to launch an agent.
 //!
-//! Antigravity asks "Do you trust the contents of this project?" whenever it
-//! starts in a directory that is not listed exactly in its `trustedWorkspaces`
-//! setting; a trusted parent directory does not cover its subfolders. The
-//! caller of `herdr agent start` has already chosen the directory, so Herdr
-//! adds it to the setting on the command line it types into the pane.
+//! Herdr adds a few arguments of its own for some agents, so that they start
+//! without stopping at a prompt and report to the pane they run in. Starting
+//! an agent (`agent start`, `agent call --kind`) and resuming one on restore
+//! both build their command through [`prepare_launch_argv`], so each rule
+//! lives here once.
 
 use std::path::Path;
 
 use serde_json::{json, Value};
 
 const ANTIGRAVITY_LABEL: &str = "agy";
+const CODEX_LABEL: &str = "codex";
 const SETTINGS_FLAG: &str = "--settings";
 const TRUSTED_WORKSPACES_KEY: &str = "trustedWorkspaces";
+const NO_DAEMON_FLAG: &str = "--no-daemon";
 
 /// Returns `argv`, the full command line of an agent launch (executable
-/// first), with `dir` trusted when the agent is Antigravity.
+/// first), with the arguments Herdr adds for the agent `agent_label`.
+///
+/// - Antigravity (`agy`) trusts `dir`, see [`trust_directory`].
+/// - Codex (`codex`) runs without the shared app-server daemon, see
+///   [`without_shared_daemon`].
+///
+/// Other agents are returned unchanged. `dir` is the directory the agent will
+/// run in, or `None` when it cannot be determined.
+pub(crate) fn prepare_launch_argv(
+    agent_label: &str,
+    argv: Vec<String>,
+    dir: Option<&Path>,
+) -> Vec<String> {
+    match agent_label {
+        ANTIGRAVITY_LABEL => trust_directory(argv, dir),
+        CODEX_LABEL => without_shared_daemon(argv),
+        _ => argv,
+    }
+}
+
+/// Makes Antigravity trust `dir`.
+///
+/// Antigravity asks "Do you trust the contents of this project?" whenever it
+/// starts in a directory that is not listed exactly in its `trustedWorkspaces`
+/// setting; a trusted parent directory does not cover its subfolders. The
+/// caller of `herdr agent start` has already chosen the directory, so Herdr
+/// lists it on the command line instead.
 ///
 /// Both `dir` as given and its canonical path (symlinks resolved) are listed,
 /// because the agent's shell may report either one. If `argv` already has
@@ -23,17 +51,8 @@ const TRUSTED_WORKSPACES_KEY: &str = "trustedWorkspaces";
 /// `trustedWorkspaces`, keeping its other keys and existing entries and adding
 /// no duplicates; if that value is not a JSON object, `argv` is returned
 /// untouched. Otherwise `--settings` is appended with only `trustedWorkspaces`.
-///
-/// Other agents, and a launch whose directory is unknown (`dir` is `None`),
-/// are returned unchanged.
-pub(crate) fn trust_launch_directory(
-    agent_label: &str,
-    mut argv: Vec<String>,
-    dir: Option<&Path>,
-) -> Vec<String> {
-    if agent_label != ANTIGRAVITY_LABEL {
-        return argv;
-    }
+/// A launch whose directory is unknown (`dir` is `None`) is left unchanged.
+fn trust_directory(mut argv: Vec<String>, dir: Option<&Path>) -> Vec<String> {
     let Some(dir) = dir else {
         return argv;
     };
@@ -55,6 +74,22 @@ pub(crate) fn trust_launch_directory(
                 argv[flag + 1] = merged;
             }
         }
+    }
+    argv
+}
+
+/// Makes Codex run its own app-server instead of attaching to a shared one.
+///
+/// Without `--no-daemon`, Codex attaches to an app-server daemon that another
+/// pane may have started. Codex's hooks then run with that other pane's Herdr
+/// environment, so the session, the replies and the approval requests of this
+/// agent are reported to the wrong pane, and `herdr agent replies` and call
+/// notices for it come back empty. The flag goes right after the executable,
+/// before any subcommand (`codex resume <id>`) and before a `--` that ends the
+/// options; if `argv` already has it, nothing is added.
+fn without_shared_daemon(mut argv: Vec<String>) -> Vec<String> {
+    if !argv.iter().any(|arg| arg == NO_DAEMON_FLAG) && !argv.is_empty() {
+        argv.insert(1, NO_DAEMON_FLAG.to_string());
     }
     argv
 }
@@ -121,7 +156,7 @@ mod tests {
 
     #[test]
     fn adds_a_settings_flag_when_there_is_none() {
-        let launched = trust_launch_directory(
+        let launched = prepare_launch_argv(
             "agy",
             argv(&["agy", "--model", "x"]),
             Some(Path::new("/nonexistent/work")),
@@ -138,7 +173,7 @@ mod tests {
     #[test]
     fn merges_into_an_existing_settings_flag_and_keeps_its_other_keys() {
         let existing = r#"{"trustedWorkspaces":["/a/b"],"toolPermission":"always-proceed"}"#;
-        let launched = trust_launch_directory(
+        let launched = prepare_launch_argv(
             "agy",
             argv(&["agy", "--settings", existing, "--model", "x"]),
             Some(Path::new("/nonexistent/work")),
@@ -156,7 +191,7 @@ mod tests {
 
     #[test]
     fn adds_trusted_workspaces_to_settings_that_have_none() {
-        let launched = trust_launch_directory(
+        let launched = prepare_launch_argv(
             "agy",
             argv(&[
                 "agy",
@@ -174,7 +209,7 @@ mod tests {
     #[test]
     fn does_not_duplicate_a_path_that_is_already_trusted() {
         let existing = r#"{"trustedWorkspaces":["/nonexistent/work"]}"#;
-        let launched = trust_launch_directory(
+        let launched = prepare_launch_argv(
             "agy",
             argv(&["agy", "--settings", existing]),
             Some(Path::new("/nonexistent/work")),
@@ -194,7 +229,7 @@ mod tests {
             "{\"trustedWorkspaces\":\"/a\"}",
         ] {
             let original = argv(&["agy", "--settings", value]);
-            let launched = trust_launch_directory(
+            let launched = prepare_launch_argv(
                 "agy",
                 original.clone(),
                 Some(Path::new("/nonexistent/work")),
@@ -203,7 +238,7 @@ mod tests {
         }
         let dangling = argv(&["agy", "--settings"]);
         assert_eq!(
-            trust_launch_directory(
+            prepare_launch_argv(
                 "agy",
                 dangling.clone(),
                 Some(Path::new("/nonexistent/work"))
@@ -216,13 +251,13 @@ mod tests {
     #[test]
     fn lists_the_given_and_the_canonical_path_once_each() {
         let (link, real) = dir_with_symlink("both");
-        let launched = trust_launch_directory("agy", argv(&["agy"]), Some(&link));
+        let launched = prepare_launch_argv("agy", argv(&["agy"]), Some(&link));
         assert_eq!(
             settings_of(&launched),
             json!({"trustedWorkspaces": [link.to_str().unwrap(), real.to_str().unwrap()]})
         );
 
-        let launched = trust_launch_directory("agy", argv(&["agy"]), Some(&real));
+        let launched = prepare_launch_argv("agy", argv(&["agy"]), Some(&real));
         assert_eq!(
             settings_of(&launched),
             json!({"trustedWorkspaces": [real.to_str().unwrap()]})
@@ -233,7 +268,7 @@ mod tests {
     fn leaves_other_agents_and_unknown_directories_unchanged() {
         let original = argv(&["claude", "--model", "x"]);
         assert_eq!(
-            trust_launch_directory(
+            prepare_launch_argv(
                 "claude",
                 original.clone(),
                 Some(Path::new("/nonexistent/work"))
@@ -241,9 +276,47 @@ mod tests {
             original
         );
         let original = argv(&["agy"]);
+        assert_eq!(prepare_launch_argv("agy", original.clone(), None), original);
+    }
+
+    #[test]
+    fn codex_gets_no_daemon_right_after_the_executable() {
+        let dir = Some(Path::new("/nonexistent/work"));
         assert_eq!(
-            trust_launch_directory("agy", original.clone(), None),
+            prepare_launch_argv("codex", argv(&["codex", "--model", "x", "fix it"]), dir),
+            argv(&["codex", "--no-daemon", "--model", "x", "fix it"])
+        );
+        assert_eq!(
+            prepare_launch_argv("codex", argv(&["codex", "resume", "abc"]), dir),
+            argv(&["codex", "--no-daemon", "resume", "abc"])
+        );
+        assert_eq!(
+            prepare_launch_argv("codex", argv(&["codex", "--", "--odd prompt"]), dir),
+            argv(&["codex", "--no-daemon", "--", "--odd prompt"])
+        );
+    }
+
+    #[test]
+    fn codex_keeps_a_no_daemon_flag_it_already_has() {
+        let original = argv(&["codex", "-m", "x", "--no-daemon"]);
+        assert_eq!(
+            prepare_launch_argv("codex", original.clone(), None),
             original
         );
+    }
+
+    #[test]
+    fn codex_gets_no_daemon_even_when_the_directory_is_unknown() {
+        assert_eq!(
+            prepare_launch_argv("codex", argv(&["codex"]), None),
+            argv(&["codex", "--no-daemon"])
+        );
+    }
+
+    #[test]
+    fn agy_does_not_get_no_daemon_and_codex_does_not_get_settings() {
+        let dir = Some(Path::new("/nonexistent/work"));
+        assert!(!prepare_launch_argv("agy", argv(&["agy"]), dir).contains(&"--no-daemon".into()));
+        assert!(!prepare_launch_argv("codex", argv(&["codex"]), dir).contains(&"--settings".into()));
     }
 }

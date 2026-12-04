@@ -338,8 +338,7 @@ fn resume_shell_command(
     plan: &crate::agent_resume::AgentResumePlan,
     cwd: &std::path::Path,
 ) -> Option<String> {
-    let argv =
-        crate::agent_trust::trust_launch_directory(&plan.agent, plan.argv.clone(), Some(cwd));
+    let argv = crate::agent_launch::prepare_launch_argv(&plan.agent, plan.argv.clone(), Some(cwd));
     shell_command_from_argv(&argv)
 }
 
@@ -884,6 +883,16 @@ mod tests {
             Some(
                 "agy --conversation abc --settings '{\"trustedWorkspaces\":[\"/nonexistent/work\"]}'"
             )
+        );
+
+        let codex = crate::agent_resume::AgentResumePlan {
+            agent: "codex".into(),
+            argv: vec!["codex".into(), "resume".into(), "abc".into()],
+            dedupe_key: "key".into(),
+        };
+        assert_eq!(
+            resume_shell_command(&codex, std::path::Path::new("/nonexistent/work")).as_deref(),
+            Some("codex --no-daemon resume abc")
         );
 
         let claude = crate::agent_resume::AgentResumePlan {

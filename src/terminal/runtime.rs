@@ -462,6 +462,10 @@ impl TerminalRuntime {
         self.0.encode_terminal_key(key)
     }
 
+    pub fn last_user_input_ms(&self) -> Option<crate::wall_clock::UnixMillis> {
+        self.0.last_user_input_ms()
+    }
+
     pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         self.0.try_send_bytes(bytes)
     }

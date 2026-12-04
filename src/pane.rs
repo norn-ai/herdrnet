@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::io;
 use std::path::Path;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
 };
 
@@ -1352,6 +1352,8 @@ pub struct PaneRuntime {
     full_lifecycle_authority_active: Arc<AtomicBool>,
     detect_reset_notify: Arc<Notify>,
     pending_release: Arc<Mutex<Option<PendingAgentRelease>>>,
+    /// When user input last reached the pane, in unix milliseconds. Zero means never.
+    last_user_input_ms: AtomicI64,
     preserve_processes_on_drop: bool,
     // Task handles for deterministic shutdown
     compression: TerminalCompressionTask,
@@ -2509,6 +2511,7 @@ impl PaneRuntime {
             full_lifecycle_authority_active,
             detect_reset_notify,
             pending_release,
+            last_user_input_ms: AtomicI64::new(0),
             preserve_processes_on_drop: true,
             compression,
             detect_handle: Some(detect_handle),
@@ -3104,6 +3107,7 @@ impl PaneRuntime {
             full_lifecycle_authority_active,
             detect_reset_notify,
             pending_release,
+            last_user_input_ms: AtomicI64::new(0),
             preserve_processes_on_drop: false,
             compression,
             detect_handle,
@@ -3474,7 +3478,24 @@ impl PaneRuntime {
     }
 
     pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
-        self.io.try_send_bytes(bytes)
+        let sent = self.io.try_send_bytes(bytes);
+        if sent.is_ok() {
+            self.record_user_input();
+        }
+        sent
+    }
+
+    fn record_user_input(&self) {
+        self.last_user_input_ms
+            .store(crate::wall_clock::now_unix_ms(), Ordering::Release);
+    }
+
+    /// When user input last reached this pane, if it ever did.
+    pub fn last_user_input_ms(&self) -> Option<crate::wall_clock::UnixMillis> {
+        match self.last_user_input_ms.load(Ordering::Acquire) {
+            0 => None,
+            input_ms => Some(input_ms),
+        }
     }
 
     pub fn queue_user_input_submission(
@@ -3484,8 +3505,13 @@ impl PaneRuntime {
         delay: std::time::Duration,
         deadline: Option<std::time::Instant>,
     ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
-        self.io
-            .queue_user_input_submission(text, enter, delay, deadline)
+        let queued = self
+            .io
+            .queue_user_input_submission(text, enter, delay, deadline);
+        if queued.is_ok() {
+            self.record_user_input();
+        }
+        queued
     }
 
     pub fn try_send_paste(&self, text: String) -> Result<(), mpsc::error::TrySendError<Bytes>> {
@@ -3813,6 +3839,7 @@ impl PaneRuntime {
                 full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),
                 detect_reset_notify: Arc::new(Notify::new()),
                 pending_release: Arc::new(Mutex::new(None)),
+                last_user_input_ms: AtomicI64::new(0),
                 preserve_processes_on_drop: true,
                 compression,
                 detect_handle: Some(tokio::spawn(async {}).abort_handle()),
@@ -3826,6 +3853,53 @@ impl PaneRuntime {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[tokio::test]
+    async fn a_runtime_that_received_no_input_has_no_input_time() {
+        let (runtime, _input) = PaneRuntime::test_with_channel(10, 3);
+        assert_eq!(runtime.last_user_input_ms(), None);
+    }
+
+    #[tokio::test]
+    async fn bytes_and_pastes_sent_to_the_pane_count_as_input() {
+        let (runtime, _input) = PaneRuntime::test_with_channel(10, 3);
+
+        crate::wall_clock::set_for_test(7_000);
+        runtime.try_send_bytes(Bytes::from_static(b"x")).unwrap();
+        assert_eq!(runtime.last_user_input_ms(), Some(7_000));
+
+        crate::wall_clock::set_for_test(8_000);
+        runtime.try_send_paste("pasted".into()).unwrap();
+        assert_eq!(runtime.last_user_input_ms(), Some(8_000));
+    }
+
+    #[tokio::test]
+    async fn a_queued_prompt_submission_counts_as_input() {
+        let (runtime, _input) = PaneRuntime::test_with_channel(10, 3);
+
+        crate::wall_clock::set_for_test(9_000);
+        runtime
+            .queue_user_input_submission(
+                Bytes::from_static(b"prompt"),
+                Bytes::from_static(b"\r"),
+                std::time::Duration::ZERO,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(runtime.last_user_input_ms(), Some(9_000));
+    }
+
+    #[tokio::test]
+    async fn input_that_could_not_be_sent_does_not_count() {
+        let (runtime, input) = PaneRuntime::test_with_channel(10, 3);
+        drop(input);
+
+        crate::wall_clock::set_for_test(7_000);
+        assert!(runtime.try_send_bytes(Bytes::from_static(b"x")).is_err());
+
+        assert_eq!(runtime.last_user_input_ms(), None);
+    }
 
     #[tokio::test]
     async fn clear_pane_preserves_wrapped_input_and_unfinished_vt_sequence() {
@@ -4981,6 +5055,7 @@ mod tests {
             full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),
             detect_reset_notify: Arc::new(Notify::new()),
             pending_release: Arc::new(Mutex::new(None)),
+            last_user_input_ms: AtomicI64::new(0),
             preserve_processes_on_drop: true,
             compression,
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
@@ -5020,6 +5095,7 @@ mod tests {
             full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),
             detect_reset_notify: Arc::new(Notify::new()),
             pending_release: Arc::new(Mutex::new(None)),
+            last_user_input_ms: AtomicI64::new(0),
             preserve_processes_on_drop: true,
             compression,
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),

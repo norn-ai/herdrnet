@@ -116,6 +116,10 @@ pub struct PaneSnapshot {
     pub agent_session: Option<PaneAgentSessionSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_argv: Option<Vec<String>>,
+    /// When the pane last saw activity, in unix milliseconds. Absent from
+    /// snapshots written before the activity time existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,6 +379,12 @@ fn capture_tab(
                     value: session.session_ref.value.clone(),
                 })
         });
+        let last_activity_ms = tab.panes.get(id).map(|pane| {
+            let input_ms = terminal_id
+                .and_then(|id| terminal_runtimes.get(id))
+                .and_then(|runtime| runtime.last_user_input_ms());
+            pane.last_activity_ms.max(input_ms.unwrap_or(0))
+        });
         panes.insert(
             id.raw(),
             PaneSnapshot {
@@ -384,6 +394,7 @@ fn capture_tab(
                 managed_agent_kind,
                 agent_session,
                 launch_argv,
+                last_activity_ms,
             },
         );
     }
@@ -397,10 +408,28 @@ fn capture_tab(
     }
 }
 
+fn remove_pane_activity_times(snapshot: &mut serde_json::Value) {
+    let panes = snapshot["workspaces"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .filter_map(|workspace| workspace["tabs"].as_array_mut())
+        .flatten()
+        .filter_map(|tab| tab["panes"].as_object_mut())
+        .flat_map(|panes| panes.values_mut());
+    for pane in panes {
+        if let Some(pane) = pane.as_object_mut() {
+            pane.remove("last_activity_ms");
+        }
+    }
+}
+
 pub(super) fn layout_fingerprint(snapshot: &SessionSnapshot) -> Option<String> {
     use sha2::{Digest, Sha256};
 
     let mut value = serde_json::to_value(snapshot).ok()?;
+    // Activity times change with every keystroke and are not layout.
+    remove_pane_activity_times(&mut value);
     // Sets serialize as arrays; normalize their order as well as JSON object keys.
     let mut collapsed: Vec<_> = snapshot.collapsed_space_keys.iter().collect();
     collapsed.sort_unstable();
@@ -729,6 +758,7 @@ mod tests {
                 managed_agent_kind: None,
                 agent_session: None,
                 launch_argv: None,
+                last_activity_ms: None,
             },
         );
         panes.insert(
@@ -740,6 +770,7 @@ mod tests {
                 managed_agent_kind: None,
                 agent_session: None,
                 launch_argv: None,
+                last_activity_ms: None,
             },
         );
 
@@ -1393,6 +1424,7 @@ mod tests {
                 managed_agent_kind: None,
                 agent_session: None,
                 launch_argv: None,
+                last_activity_ms: None,
             },
         );
         panes.insert(
@@ -1406,6 +1438,7 @@ mod tests {
                 managed_agent_kind: None,
                 agent_session: None,
                 launch_argv: None,
+                last_activity_ms: None,
             },
         );
 

@@ -342,12 +342,19 @@ impl App {
             Err(err) => return encode_error_body(id, err),
         };
         let ws_idx = self.set_agent_workspace_hidden(resolved.ws_idx, false);
+        self.record_pane_activity(ws_idx, resolved.pane_id);
         if params.focus {
             self.state.focus_pane_in_workspace(ws_idx, resolved.pane_id);
             self.state.mark_active_tab_seen();
             self.state.mode = crate::app::Mode::Terminal;
         }
         self.agent_visibility_response(id, ws_idx, resolved.pane_id)
+    }
+
+    fn record_pane_activity(&mut self, ws_idx: usize, pane_id: crate::layout::PaneId) {
+        if let Some(pane) = self.state.workspaces[ws_idx].pane_state_mut(pane_id) {
+            pane.record_activity(crate::wall_clock::now_unix_ms());
+        }
     }
 
     fn set_agent_workspace_hidden(&mut self, ws_idx: usize, hidden: bool) -> usize {

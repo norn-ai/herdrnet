@@ -258,3 +258,30 @@ async fn explicit_focus_reveals_a_hidden_workspace_at_its_new_index() {
         server.app.state.assert_invariants_for_test();
     }
 }
+
+#[test]
+fn showing_an_agent_counts_as_activity_on_its_pane() {
+    crate::wall_clock::set_for_test(1_000);
+    let mut server = test_headless_server_with_event_hub(api::EventHub::default());
+    let mut shared = Workspace::test_new("shared");
+    let target = shared.test_split(ratatui::layout::Direction::Horizontal);
+    server.app.state.workspaces = vec![shared];
+    server.app.state.active = Some(0);
+    server.app.state.ensure_test_terminals();
+    name_agent(&mut server, 0, target);
+    request(
+        &mut server,
+        "agent.hide",
+        serde_json::json!({"target": "helper"}),
+    );
+
+    crate::wall_clock::set_for_test(90_000);
+    request(
+        &mut server,
+        "agent.show",
+        serde_json::json!({"target": "helper", "focus": false}),
+    );
+
+    let (_, pane) = server.app.find_pane(target).unwrap();
+    assert_eq!(pane.last_activity_ms, 90_000);
+}

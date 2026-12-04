@@ -2004,6 +2004,9 @@ impl AppState {
             .iter_mut()
             .find_map(|tab| tab.panes.get_mut(&pane_id))?;
 
+        if change.previous_state != change.state {
+            pane.record_activity(crate::wall_clock::now_unix_ms());
+        }
         if change.state != AgentState::Idle {
             pane.seen = true;
         } else if !suppress_completion && is_completion_transition(change) {
@@ -3204,6 +3207,41 @@ mod tests {
         assert_eq!(state.workspaces.len(), 1);
         state.assert_invariants_for_test();
     }
+    #[test]
+    fn a_state_change_records_pane_activity_but_a_repeat_of_the_same_state_does_not() {
+        crate::wall_clock::set_for_test(1_000);
+        let mut state = app_with_workspaces(&["test"]);
+        let pane_id = *state.workspaces[0].panes.keys().next().unwrap();
+        let activity = |state: &AppState| {
+            state.workspaces[0]
+                .pane_state(pane_id)
+                .unwrap()
+                .last_activity_ms
+        };
+        let report = |state: &mut AppState, agent_state: AgentState| {
+            state.handle_app_event(AppEvent::StateChanged {
+                pane_id,
+                agent: Some(Agent::Pi),
+                state: agent_state,
+                visible_blocker: false,
+                visible_working: false,
+                input_open: false,
+                process_exited: false,
+                observed_at: std::time::Instant::now(),
+            });
+        };
+
+        crate::wall_clock::set_for_test(10_000);
+        report(&mut state, AgentState::Idle);
+        crate::wall_clock::set_for_test(20_000);
+        report(&mut state, AgentState::Working);
+        assert_eq!(activity(&state), 20_000);
+
+        crate::wall_clock::set_for_test(30_000);
+        report(&mut state, AgentState::Working);
+        assert_eq!(activity(&state), 20_000);
+    }
+
     #[test]
     fn state_changed_updates_pane() {
         let mut state = app_with_workspaces(&["test"]);

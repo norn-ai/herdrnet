@@ -268,7 +268,7 @@ pub struct SessionConfig {
     /// Resume supported AI-agent panes into their native conversation sessions
     /// when restoring a Herdr session. Default: true.
     pub resume_agents_on_restore: bool,
-    /// Days of inactivity after which an idle agent in a hidden workspace is
+    /// Days of inactivity after which an idle pane in a hidden workspace is
     /// closed. 0 never closes them. Allowed range: 0 to 365. Default: 3.
     pub hidden_idle_close_days: u32,
 }

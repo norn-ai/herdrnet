@@ -396,9 +396,10 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # a Herdr server restart. Requires official integrations that report session refs.
 # resume_agents_on_restore = true
 #
-# Close an agent in a hidden workspace after this many days without activity
-# (a state change, input sent to it, or being shown). Agents that are working,
-# blocked or answering a call are kept. 0 never closes them. Allowed: 0 to 365.
+# Close a pane in a hidden workspace after this many days without activity
+# (a state change, input sent to it, or being shown). Panes whose agent is
+# working, blocked, unknown or answering a call are kept. 0 never closes them.
+# Allowed: 0 to 365.
 # hidden_idle_close_days = 3
 
 [remote]

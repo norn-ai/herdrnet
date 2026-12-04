@@ -2748,6 +2748,10 @@ mod tests {
                 description: Some("deploy".into()),
             }],
         }));
+        assert_eq!(
+            encoded_sha256(&msg),
+            "84dcf4ce28300481123b8fe2309a09121611e8172143fbbc539286db8c7160a5"
+        );
         let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
         let (decoded, _): (ServerMessage, _) =
             bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();

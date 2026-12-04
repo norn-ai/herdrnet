@@ -65,10 +65,12 @@ herdr agent rename w1:p2 reviewer
 | Send terminal keys or modifier chords | `pane send-keys` |
 | Wait for text or a regular expression | `pane wait-output` |
 | Start a supported agent in an existing pane | `agent start` |
+| Start a supported agent in a new workspace, hidden if you ask | `agent start --cwd` |
 | Submit a prompt, optionally waiting for it | `agent prompt` |
 | Hand a task to another agent and be notified when it ends | `agent call` |
 | Send keys to an agent's interactive UI | `agent send-keys` |
 | Wait for agent lifecycle state | `agent wait` |
+| Hide an agent from the terminal UI, or show it again | `agent hide`, `agent show` |
 
 `agent prompt` submits text plus encoded Enter and honors the terminal's live bracketed-paste mode. It can prompt an agent that is already working. If the agent is already `blocked`, it returns `agent_blocked` without sending terminal input; inspect the dialog and use `agent send-keys` for a deliberate response. Use `agent send-keys` for interactions such as `esc`, `up`, `enter`, or `ctrl+c`; `escape` is accepted as an alias for `esc`. Use the pane input commands when you deliberately want raw terminal control.
 
@@ -114,15 +116,19 @@ To start a helper for the call, give `--kind` instead of a target:
 herdr agent call --kind codex "Write tests for src/auth.rs" -- -m gpt-5.4
 ```
 
-This splits the caller pane to the right without moving focus, starts the agent in the new pane exactly as `agent start` does, including the 30-second readiness wait, and then calls it. The new pane starts in `--cwd PATH`, or otherwise in the caller pane's working directory. Without `--name`, the agent is named `<kind>-<n>` with the smallest free number, such as `codex-1` or `codex-2`. The kind, the name, the text, the caller agent, and whether a live agent already uses the name (`agent_name_taken`) are all checked before the layout changes. The new pane stays open after the call, so the caller can send follow-up tasks with the first form, for example `herdr agent call codex-1 "Also cover the logout path"`. Close it with `herdr pane close <pane_id>` when the work is done.
+This opens a new hidden workspace for the helper in `--cwd PATH`, or otherwise in the caller pane's working directory, starts the agent in it exactly as `agent start --cwd PATH --hidden` does, including the 30-second readiness wait, and then calls it. Nothing is split, so the caller's layout and focus do not change, and the terminal UI does not show the helper (see [Concepts](/docs/concepts/#workspace)). The workspace is labelled with the helper's name. Without `--name`, the agent is named `<kind>-<n>` with the smallest free number, such as `codex-1` or `codex-2`. The kind, the name, the text, the caller agent, and whether a live agent already uses the name (`agent_name_taken`) are all checked before a workspace is opened. The helper stays after the call, so the caller can send follow-up tasks with the first form, for example `herdr agent call codex-1 "Also cover the logout path"`. Close it with `herdr pane close <pane_id>` when the work is done.
 
-If starting the agent or the call fails after the split, the command exits with status 1 and keeps the new pane. The JSON error on stderr also carries the new pane's `pane_id` and `agent_name`. For example, Codex that stops at its "Trust this folder?" dialog returns:
+A person looks at a hidden helper from the terminal UI or from a shell. In the UI, open the Goto picker (`prefix+g`): the helper is listed in the "Hidden agents" section, and choosing it shows its workspace and focuses it (see [Keyboard](/docs/keyboard/)). From a shell, `herdr agent show codex-1` does the same, `herdr agent show codex-1 --no-focus` only shows the workspace, and `herdr agent hide codex-1` puts it away again. The caller needs none of this: `agent read`, `agent prompt`, `agent call`, and the notices work on a hidden helper as on any agent.
+
+Hidden helpers that stay idle are closed. A pane in a hidden workspace is closed like a pane closed by hand when its agent is idle (or it has no agent), it is not the target of a live call, and it has had no activity for `hidden_idle_close_days` days (3 by default; `0` never closes). Its workspace goes away with its last pane. Input sent to the pane, a change of agent state, and showing the workspace count as activity, so a helper that still receives follow-up tasks stays. See [Closing idle hidden panes](/docs/configuration/#closing-idle-hidden-panes) for the exact rules.
+
+If starting the agent or the call fails after the workspace was opened, the command exits with status 1 and keeps the workspace. The JSON error on stderr also carries `workspace_id`, `pane_id`, and `agent_name`. For example, Codex that stops at its "Trust this folder?" dialog returns:
 
 ```json
-{"id":"cli:agent:start","error":{"code":"agent_not_ready","message":"agent codex-1 is blocked during startup and is not ready for prompts; the new pane w1:p2 (agent codex-1) stays open","pane_id":"w1:p2","agent_name":"codex-1"}}
+{"id":"cli:agent:start","error":{"code":"agent_not_ready","message":"agent codex-1 is blocked during startup and is not ready for prompts. The new workspace w2 remains open with pane w2:p1.","workspace_id":"w2","pane_id":"w2:p1","agent_name":"codex-1"}}
 ```
 
-Answer the dialog in that pane, or with `herdr agent send-keys`, then retry with the first form, `herdr agent call codex-1 "<task>"`. To give up instead, close the pane with `herdr pane close w1:p2`.
+Show the workspace with `herdr agent show codex-1` and answer the dialog there, or answer it with `herdr agent send-keys`, then retry with the first form, `herdr agent call codex-1 "<task>"`. To give up instead, close the pane with `herdr pane close w2:p1`.
 
 Each notice is one line that begins with `[herdr] call <id> <status>:`. It names the target, its pane, and the command to run next. It never contains the reply or the request content, so the caller fetches those itself:
 
@@ -171,7 +177,7 @@ herdr agent call --kind codex --name tester@cpu1 --cwd /home/me/project "Run the
 herdr agent start tester@cpu1 --kind codex --cwd /home/me/project
 ```
 
-The other machine has no pane of the caller to split, so its server opens a new workspace labelled `tester` in that directory and starts the agent there. `agent call --kind` then calls it. If the call fails after the agent started, the error names its pane as `PANE@MACHINE`. Close it with `herdr pane close PANE@cpu1` when the work is done.
+The other machine's server opens a new workspace labelled `tester` in that directory and starts the agent there. `agent call --kind` opens it hidden, while `agent start` opens a visible workspace unless you add `--hidden`. `agent call --kind` then calls it. If the call fails after the agent started, the error names its workspace and pane as `WORKSPACE@MACHINE` and `PANE@MACHINE`. Close it with `herdr pane close PANE@cpu1` when the work is done, or show it there with `herdr agent show tester@cpu1`.
 
 A request for a machine that is not connected fails at once with `machine_offline`, and one for a name that the relay does not know with `machine_unknown`; nothing is queued for later. Without a relay, every machine-qualified target fails with `relay_not_registered`. Calls between agents on the same machine never involve the relay. A call across machines works like a local one when both machines' servers have a relay: the notices arrive in the calling agent's pane, with the same rules, and name the target with its machine, so their commands work where the caller runs:
 

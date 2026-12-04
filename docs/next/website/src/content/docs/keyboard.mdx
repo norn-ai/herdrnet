@@ -64,6 +64,8 @@ The full keymap and the binding syntax live in the [keybinding reference](/docs/
 
 The Goto picker (`prefix+g`) lists each agent or terminal on its own row, grouped by workspace. Split tabs never hide their panes behind another row. Click a row or press Enter to jump directly to it. Press `/` to search names, agent kinds, tabs, workspaces, branches, or paths; use Up/Down or `j/k` to move between rows when not typing a search. Left/Right jumps to the first agent or terminal in the previous/next workspace section, without wrapping. While editing a search, Left/Right moves the text cursor instead. Outside search, `b/w/i/d` filter blocked, working, idle, or done agents, and `a` shows all terminals again. The selected destination's location and path appear below the list. When the list overflows, use the mouse wheel, click the scrollbar track, or drag its thumb to scroll without opening a destination.
 
+If agents are running in hidden workspaces, the picker adds a "Hidden agents" section after the workspaces of that machine. Each row shows the agent's name, or its kind when it has no name, with the label of its hidden workspace and its status. The section heading is not a destination. Click a row, or press Enter on it, to show the agent's workspace and focus the agent; the picker then closes. Search (`/`) and the status filters (`b/w/i/d`) apply to these rows too, and the section is left out when no row matches. It is also left out when no agent is hidden, and when the server you are connected to is too old to show hidden agents.
+
 ## Editing text fields
 
 Herdr's naming dialogs, worktree branch fields, filters, and copy-mode search support editing at the cursor. These shortcuts apply to Herdr-owned fields, not to the shell or agent inside a pane.

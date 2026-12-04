@@ -65,10 +65,12 @@ herdr agent rename w1:p2 reviewer
 | 发送终端按键或修饰键组合 | `pane send-keys` |
 | 等待文本或正则表达式 | `pane wait-output` |
 | 在现有窗格中启动受支持的智能体 | `agent start` |
+| 在新工作区中启动受支持的智能体，可按需隐藏 | `agent start --cwd` |
 | 提交提示,并可选择等待 | `agent prompt` |
 | 把任务交给另一个智能体，并在结束时收到通知 | `agent call` |
 | 向智能体交互界面发送按键 | `agent send-keys` |
 | 等待智能体生命周期状态 | `agent wait` |
+| 从终端界面隐藏智能体，或重新显示它 | `agent hide`、`agent show` |
 
 `agent prompt` 会先发送文本,短暂延迟后再发送编码后的 Enter,并遵循终端当前的 bracketed paste 模式。即使智能体正在 working 也可以提交。如果智能体已经是 `blocked`,它不会发送任何终端输入,而是返回 `agent_blocked`;请先检查对话框,再用 `agent send-keys` 明确作出响应。使用 `agent send-keys` 进行 `esc`、`up`、`enter`、`ctrl+c` 等交互;`escape` 也是 `esc` 的别名。只有在明确需要原始终端控制时才使用窗格输入命令。
 
@@ -112,15 +114,19 @@ herdr agent call reviewer "Review the current diff and list risky changes"
 herdr agent call --kind codex "Write tests for src/auth.rs" -- -m gpt-5.4
 ```
 
-这会在不移动焦点的情况下向右拆分调用方窗格，在新窗格中完全按照 `agent start` 的方式启动智能体（包括 30 秒的就绪等待），然后调用它。新窗格在 `--cwd PATH` 中启动；未指定时，在调用方窗格的工作目录中启动。省略 `--name` 时，智能体会得到 `<kind>-<n>` 形式的名称，其中 n 是最小的空闲编号，例如 `codex-1` 或 `codex-2`。kind、名称、文本、调用方智能体，以及该名称是否已被某个实时智能体使用（`agent_name_taken`），都会在改动布局之前检查。调用结束后新窗格保持打开，调用方可以用第一种形式继续发送后续任务，例如 `herdr agent call codex-1 "Also cover the logout path"`。工作完成后用 `herdr pane close <pane_id>` 关闭它。
+这会在 `--cwd PATH` 中（未指定时在调用方窗格的工作目录中）为辅助智能体打开一个新的隐藏工作区，完全按照 `agent start --cwd PATH --hidden` 的方式在其中启动智能体（包括 30 秒的就绪等待），然后调用它。它不拆分任何窗格，因此调用方的布局和焦点不会改变，终端界面也不显示这个辅助智能体（参见[核心概念](/zh-cn/docs/concepts/#工作区)）。工作区的标签是辅助智能体的名称。省略 `--name` 时，智能体会得到 `<kind>-<n>` 形式的名称，其中 n 是最小的空闲编号，例如 `codex-1` 或 `codex-2`。kind、名称、文本、调用方智能体，以及该名称是否已被某个实时智能体使用（`agent_name_taken`），都会在打开工作区之前检查。调用结束后辅助智能体继续保留，调用方可以用第一种形式继续发送后续任务，例如 `herdr agent call codex-1 "Also cover the logout path"`。工作完成后用 `herdr pane close <pane_id>` 关闭它。
 
-如果拆分之后启动智能体或调用失败，命令以退出状态 1 结束并保留新窗格。stderr 上的 JSON 错误还会带上新窗格的 `pane_id` 和 `agent_name`。例如，Codex 停在 "Trust this folder?" 对话框时会返回：
+人可以在终端界面或 shell 中查看隐藏的辅助智能体。在界面中，打开 Goto 选择器（`prefix+g`）：辅助智能体列在“Hidden agents”分区中，选择它就会显示它的工作区并聚焦它（参见[键盘](/zh-cn/docs/keyboard/)）。在 shell 中，`herdr agent show codex-1` 效果相同，`herdr agent show codex-1 --no-focus` 只显示工作区，`herdr agent hide codex-1` 再把它收起来。调用方不需要做这些：`agent read`、`agent prompt`、`agent call` 和通知对隐藏的辅助智能体与对任何智能体一样有效。
+
+长时间空闲的隐藏辅助智能体会被关闭。隐藏工作区中的窗格满足以下条件时，会像手动关闭窗格一样被关闭：它的智能体空闲（或没有智能体），它不是某个实时调用的目标，并且在 `hidden_idle_close_days` 天内没有任何活动（默认 3 天；`0` 表示从不关闭）。工作区在最后一个窗格消失后随之移除。发给窗格的输入、智能体状态的变化以及显示该工作区都算作活动，因此仍在接收后续任务的辅助智能体会被保留。具体规则参见[关闭长期空闲的隐藏窗格](/zh-cn/docs/configuration/#关闭长期空闲的隐藏窗格)。
+
+如果工作区打开之后启动智能体或调用失败，命令以退出状态 1 结束并保留该工作区。stderr 上的 JSON 错误还会带上 `workspace_id`、`pane_id` 和 `agent_name`。例如，Codex 停在 "Trust this folder?" 对话框时会返回：
 
 ```json
-{"id":"cli:agent:start","error":{"code":"agent_not_ready","message":"agent codex-1 is blocked during startup and is not ready for prompts; the new pane w1:p2 (agent codex-1) stays open","pane_id":"w1:p2","agent_name":"codex-1"}}
+{"id":"cli:agent:start","error":{"code":"agent_not_ready","message":"agent codex-1 is blocked during startup and is not ready for prompts. The new workspace w2 remains open with pane w2:p1.","workspace_id":"w2","pane_id":"w2:p1","agent_name":"codex-1"}}
 ```
 
-请在该窗格中回答对话框，或使用 `herdr agent send-keys` 回答，然后用第一种形式 `herdr agent call codex-1 "<task>"` 重试。如果要放弃，用 `herdr pane close w1:p2` 关闭该窗格。
+用 `herdr agent show codex-1` 显示该工作区并在其中回答对话框，或使用 `herdr agent send-keys` 回答，然后用第一种形式 `herdr agent call codex-1 "<task>"` 重试。如果要放弃，用 `herdr pane close w2:p1` 关闭该窗格。
 
 每条通知是一行以 `[herdr] call <id> <status>:` 开头的文本。它写明目标、目标所在窗格以及下一步要运行的命令。它从不包含回复或请求的内容，因此由调用方自己读取：
 
@@ -169,7 +175,7 @@ herdr agent call --kind codex --name tester@cpu1 --cwd /home/me/project "Run the
 herdr agent start tester@cpu1 --kind codex --cwd /home/me/project
 ```
 
-另一台机器上没有可以拆分的调用方窗格，因此它的服务器在该目录中打开一个标签为 `tester` 的新工作区，并在那里启动智能体。`agent call --kind` 随后调用它。如果智能体启动之后调用失败，错误会把它的窗格写作 `PANE@MACHINE`。工作完成后用 `herdr pane close PANE@cpu1` 关闭它。
+另一台机器的服务器在该目录中打开一个标签为 `tester` 的新工作区，并在那里启动智能体。`agent call --kind` 打开的是隐藏工作区，而 `agent start` 除非加上 `--hidden`，打开的是可见工作区。`agent call --kind` 随后调用它。如果智能体启动之后调用失败，错误会把它的工作区和窗格写作 `WORKSPACE@MACHINE` 和 `PANE@MACHINE`。工作完成后用 `herdr pane close PANE@cpu1` 关闭它，也可以用 `herdr agent show tester@cpu1` 在那里显示它。
 
 发往未连接机器的请求会立即以 `machine_offline` 失败，发往中继不认识的名称的请求以 `machine_unknown` 失败；请求不会排队等待稍后发送。没有中继时，所有带机器名的目标都以 `relay_not_registered` 失败。同一台机器上智能体之间的调用从不经过中继。当两台机器的服务器都有中继时，跨机器的调用与本地调用的工作方式相同：通知按同样的规则送到调用方智能体的窗格，并用带机器名的形式写出目标，所以通知中的命令在调用方所在的机器上可以直接使用：
 

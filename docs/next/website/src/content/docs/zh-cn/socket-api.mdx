@@ -103,7 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | 窗格 | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_agent_reply`、`pane.report_agent_tool_call`、`pane.report_agent_request`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.set_remote_answers`、`pane.close`、`pane.wait_for_output` |
 | 弹窗 | `popup.close` |
 | 布局 | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| 智能体 | `agent.list`、`agent.list_network`、`agent.get`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.start_in_new_workspace` |
+| 智能体 | `agent.list`、`agent.list_network`、`agent.get`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
 | 事件 | `events.subscribe`、`events.wait` |
 | 集成 | `integration.install`、`integration.uninstall` |
 | 插件 | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -111,6 +111,15 @@ herdr pane read w1:p2 --source recent --lines 50
 `agent.wait` 由服务器拥有并由事件驱动。它会固定到已解析的窗格占用者,因此替换后的智能体不能满足该等待。`agent.prompt` 接受可选的 `wait` 对象,其中包含 `until` 和 `timeout_ms`;这样可在一个请求中提交提示并开始等待,避免两个独立调用之间的竞态。如果解析出的智能体已经是 `blocked`,`agent.prompt` 不会发送输入或开始等待,而是返回 `agent_blocked`。`agent.call` 是一个独立的方法：它以不带 `wait` 的 `agent.prompt` 的方式提交任务，之后再通知调用方智能体，详见[智能体调用](#智能体调用)。它不会改变 `agent.prompt` 或 `agent.wait` 的行为。
 
 `workspace.move_block` 会将有序的 `workspace_ids` 原子地移动到 `before_workspace_id` 之前;省略锚点则将该块移动到末尾。id 必须唯一,且锚点不能属于被移动的块。响应包含服务器确认的有序工作区列表。
+
+工作区可以被隐藏。隐藏的工作区继续运行，所有 API 结果仍然包含它，但终端界面不显示它，其中的智能体也不会触发通知、声音、终端响铃或徽标。属于隐藏工作区的工作区、标签页、窗格和智能体记录带有 `hidden: true`，其他记录没有 `hidden` 字段。凡是出现这些记录的地方都会带上该字段，例如 `workspace.list`、`tab.list`、`pane.list`、`agent.list`、`agent.list_network`、`session.snapshot` 和工作区事件，因此忽略该字段的客户端不受影响。在工作区列表中，隐藏的工作区总是排在所有可见工作区之后；`workspace.move` 和 `workspace.move_block` 不会把可见工作区放到隐藏工作区之后，也不会把隐藏工作区放到可见工作区之前。
+
+`agent.hide` 和 `agent.show` 接受 `target`（与 `agent.focus` 一样，是智能体名称或窗格 ID），并以 `agent_info` 返回该智能体。`agent.hide` 隐藏智能体所在的工作区。如果该智能体与其他窗格共用一个工作区，它会先把该智能体的窗格移到一个只属于它的新工作区，窗格 ID 会像 `pane.move` 那样改变，所以之后请使用响应中的 `pane_id`。`agent.show` 让工作区可见，并且在 `focus` 为 `true`（默认值）时还会聚焦该智能体的窗格；传入 `"focus":false` 则只显示工作区。两者都接受带机器名的目标。
+
+```json
+{"id":"req_hide","method":"agent.hide","params":{"target":"helper"}}
+{"id":"req_show","method":"agent.show","params":{"target":"helper","focus":false}}
+```
 
 `session.snapshot` 为维护本地运行时缓存的客户端返回一次性引导快照。响应包含版本/协议元数据、当前聚焦的工作区/标签页/窗格 id、工作区记录、标签页记录、窗格记录、标签页布局快照和智能体记录。它不是订阅。初始化或恢复缓存时,应先建立订阅,再按下文事件订阅部分的说明读取服务器当前状态并核对、更新缓存。事件表示缓存可能过期,不能无条件重放到快照上。重新连接后或本地缓存可能已过期时,再次调用 `session.snapshot`。工作区记录也包含关联 worktree 的来源信息。完整的仓库 worktree 发现仍使用 `worktree.list`。
 
@@ -717,7 +726,7 @@ Herdr 只把通知投递给发起调用的智能体，并在其窗格移动时�
 
 | 方法 | 字段 |
 | --- | --- |
-| `agent.get`、`agent.read`、`agent.replies`、`agent.history`、`agent.requests`、`agent.answer`、`agent.prompt`、`agent.call` | `target` |
+| `agent.get`、`agent.read`、`agent.replies`、`agent.history`、`agent.requests`、`agent.answer`、`agent.prompt`、`agent.call`、`agent.hide`、`agent.show` | `target` |
 | `agent.start_in_new_workspace` | `name` |
 | `pane.close` | `pane_id`，用于关闭在另一台机器上启动的智能体的窗格 |
 
@@ -774,10 +783,10 @@ Herdr 只把通知投递给发起调用的智能体，并在其窗格移动时�
 `agent.start_in_new_workspace` 在某个目录中打开一个新工作区，并在其 shell 中启动智能体。它是为另一台机器上的调用方准备的，因为它们在目标机器上没有可以拆分的窗格，但在任何服务器上都可以使用：
 
 ```json
-{"id":"req_start","method":"agent.start_in_new_workspace","params":{"name":"helper","kind":"codex","cwd":"/home/me/project","args":["-m","gpt-5.4"],"timeout_ms":30000}}
+{"id":"req_start","method":"agent.start_in_new_workspace","params":{"name":"helper","kind":"codex","cwd":"/home/me/project","hidden":true,"label":"nightly review","args":["-m","gpt-5.4"],"timeout_ms":30000}}
 ```
 
-`name`、`kind`、`args` 和 `timeout_ms` 的含义与 `agent.start` 相同；`name` 同时成为工作区的标签。`cwd` 必须是服务器所在机器上一个已存在目录的绝对路径。工作区打开时不获取焦点。随后服务器按 `herdr agent start` 的方式启动智能体，包括新 shell 启动期间的重试，并在智能体可以接受提示后响应，结果与 `agent.start` 相同，为 `agent_started`，其中 `agent` 带有新的 `workspace_id` 和 `pane_id`。
+`name`、`kind`、`args` 和 `timeout_ms` 的含义与 `agent.start` 相同；`name` 同时成为工作区的标签，除非 `label` 另外指定。`hidden`（默认 `false`）让工作区以隐藏状态创建，`label` 是工作区标签的可选文本。两者默认都省略，因此现有调用方不受影响；在这些参数出现之前的服务器会忽略它们，并打开一个可见的工作区。`cwd` 必须是服务器所在机器上一个已存在目录的绝对路径。工作区打开时不获取焦点。随后服务器按 `herdr agent start` 的方式启动智能体，包括新 shell 启动期间的重试，并在智能体可以接受提示后响应，结果与 `agent.start` 相同，为 `agent_started`，其中 `agent` 带有新的 `workspace_id` 和 `pane_id`。
 
 不需要工作区的检查最先进行，失败时不会留下任何东西：`unsupported_agent_kind`、`invalid_agent_name`、`cwd` 不是绝对路径或不是目录时的 `agent_cwd_not_found`，以及 `agent_name_taken`。如果 `agent.start` 拒绝启动，例如返回 `invalid_agent_timeout` 或 `agent_pane_busy`，工作区会再次关闭并返回该错误。如果智能体已经启动但没有就绪，例如停在信任对话框时的 `agent_not_ready`、`agent_kind_mismatch`、`agent_start_failed` 或 `timeout`，工作区保持打开，以便有人在那里处理该智能体；错误中带有它的 `workspace_id` 和 `pane_id`，错误消息也会写明它们。
 

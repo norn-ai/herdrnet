@@ -103,7 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | ペイン | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_agent_reply`、`pane.report_agent_tool_call`、`pane.report_agent_request`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.set_remote_answers`、`pane.close`、`pane.wait_for_output` |
 | ポップアップ | `popup.close` |
 | レイアウト | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| エージェント | `agent.list`、`agent.list_network`、`agent.get`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.start_in_new_workspace` |
+| エージェント | `agent.list`、`agent.list_network`、`agent.get`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
 | イベント | `events.subscribe`、`events.wait` |
 | インテグレーション | `integration.install`、`integration.uninstall` |
 | プラグイン | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -111,6 +111,15 @@ herdr pane read w1:p2 --source recent --lines 50
 `agent.wait` はサーバー所有でイベント駆動です。解決したペイン占有者に固定されるため、置換されたエージェントが待機を満たすことはありません。`agent.prompt` は `until` と `timeout_ms` を持つ省略可能な `wait` オブジェクトを受け付けます。これにより、プロンプト送信と待機開始を 1 つのリクエストで行い、別々の呼び出し間の競合を避けられます。解決したエージェントがすでに `blocked` の場合、`agent.prompt` は入力を送信せず、待機も開始せずに `agent_blocked` を返します。`agent.call` は別のメソッドです。`wait` なしの `agent.prompt` と同じ方法でタスクを送信し、後で呼び出し元のエージェントに通知します。詳しくは [エージェント呼び出し](#エージェント呼び出し) を参照してください。`agent.prompt` と `agent.wait` の動作は変わりません。
 
 `workspace.move_block` は、順序付きの `workspace_ids` を `before_workspace_id` の前へアトミックに移動します。アンカーを省略するとブロックを末尾へ移動します。id は一意である必要があり、アンカーをブロックに含めることはできません。レスポンスにはサーバーが確定した順序付きワークスペース一覧が含まれます。
+
+ワークスペースは非表示にできます。非表示のワークスペースは動き続け、API の結果にも引き続き含まれますが、ターミナル UI は表示せず、その中のエージェントは通知、音、ターミナルベル、バッジを出しません。非表示のワークスペースに属するワークスペース、タブ、ペイン、エージェントのレコードには `hidden: true` が付き、それ以外のレコードには `hidden` フィールドがありません。このフィールドはそれらのレコードが現れる場所すべてに付きます。たとえば `workspace.list`、`tab.list`、`pane.list`、`agent.list`、`agent.list_network`、`session.snapshot`、ワークスペースのイベントです。フィールドを無視するクライアントはそのまま動きます。ワークスペース一覧では、非表示のワークスペースは常にすべての表示中のワークスペースの後ろに並びます。`workspace.move` と `workspace.move_block` は、表示中のワークスペースを非表示のものの後ろに置くことも、非表示のワークスペースを表示中のものの前に置くこともありません。
+
+`agent.hide` と `agent.show` は `target`（`agent.focus` と同じく、エージェント名またはペイン ID）を受け取り、そのエージェントを `agent_info` として返します。`agent.hide` はエージェントのワークスペースを非表示にします。エージェントが他のペインとワークスペースを共有している場合は、まずそのエージェントのペインをそのエージェントだけの新しいワークスペースへ移します。このときペイン ID は `pane.move` と同じように変わるので、以後はレスポンスの `pane_id` を使ってください。`agent.show` はワークスペースを表示し、`focus` が `true`（デフォルト）ならエージェントのペインにもフォーカスします。`"focus":false` ならワークスペースを表示するだけです。どちらもマシン名付きのターゲットを受け付けます。
+
+```json
+{"id":"req_hide","method":"agent.hide","params":{"target":"helper"}}
+{"id":"req_show","method":"agent.show","params":{"target":"helper","focus":false}}
+```
 
 `session.snapshot` は、独自のローカルランタイムキャッシュを持つクライアント向けに、一度限りのブートストラップスナップショットを返します。レスポンスには、バージョン/プロトコルメタデータ、フォーカス中のワークスペース/タブ/ペイン id、ワークスペース、タブ、ペイン、タブレイアウト、エージェントの各レコードが含まれます。これは購読ではありません。キャッシュの初期化と復旧では、先に購読を開始し、後述のイベント購読セクションの手順でサーバーから現在の状態を読み取り、キャッシュを照合・更新します。イベントはキャッシュの無効化を知らせるものであり、スナップショットに無条件で再適用できるものではありません。再接続後やキャッシュが古い可能性がある場合は、`session.snapshot` を再度呼び出します。ワークスペースレコードには、関連付けられた worktree の出自情報も含まれます。リポジトリ全体の worktree 検出には引き続き `worktree.list` を使います。
 
@@ -721,7 +730,7 @@ Herdr は通知を、呼び出しを行ったエージェントにだけ届け�
 
 | メソッド | フィールド |
 | --- | --- |
-| `agent.get`、`agent.read`、`agent.replies`、`agent.history`、`agent.requests`、`agent.answer`、`agent.prompt`、`agent.call` | `target` |
+| `agent.get`、`agent.read`、`agent.replies`、`agent.history`、`agent.requests`、`agent.answer`、`agent.prompt`、`agent.call`、`agent.hide`、`agent.show` | `target` |
 | `agent.start_in_new_workspace` | `name` |
 | `pane.close` | `pane_id`。他のマシンで起動したエージェントのペインを閉じるときに使います |
 
@@ -778,10 +787,10 @@ Herdr は通知を、呼び出しを行ったエージェントにだけ届け�
 `agent.start_in_new_workspace` は、あるディレクトリで新しいワークスペースを開き、そのシェルでエージェントを起動します。ターゲットのマシンに分割できるペインを持たない、他のマシンの呼び出し元のためのメソッドですが、どのサーバーでも使えます:
 
 ```json
-{"id":"req_start","method":"agent.start_in_new_workspace","params":{"name":"helper","kind":"codex","cwd":"/home/me/project","args":["-m","gpt-5.4"],"timeout_ms":30000}}
+{"id":"req_start","method":"agent.start_in_new_workspace","params":{"name":"helper","kind":"codex","cwd":"/home/me/project","hidden":true,"label":"nightly review","args":["-m","gpt-5.4"],"timeout_ms":30000}}
 ```
 
-`name`、`kind`、`args`、`timeout_ms` の意味は `agent.start` と同じで、`name` はワークスペースのラベルにもなります。`cwd` はサーバーのマシン上にある既存のディレクトリの絶対パスでなければなりません。ワークスペースはフォーカスを取らずに開きます。続いてサーバーは、新しいシェルの起動中の再試行も含めて `herdr agent start` と同じ方法でエージェントを起動し、エージェントがプロンプトを受け付けられるようになってから応答します。結果は `agent.start` と同じ `agent_started` で、その `agent` には新しい `workspace_id` と `pane_id` が入ります。
+`name`、`kind`、`args`、`timeout_ms` の意味は `agent.start` と同じで、`name` はワークスペースのラベルにもなりますが、`label` を指定した場合はそちらが使われます。`hidden`（デフォルトは `false`）はワークスペースを非表示で作り、`label` はワークスペースのラベルとなる任意のテキストです。どちらも既定では省略されるので、既存の呼び出し元は影響を受けません。これらのパラメーターが加わる前のサーバーは無視して、表示されるワークスペースを開きます。`cwd` はサーバーのマシン上にある既存のディレクトリの絶対パスでなければなりません。ワークスペースはフォーカスを取らずに開きます。続いてサーバーは、新しいシェルの起動中の再試行も含めて `herdr agent start` と同じ方法でエージェントを起動し、エージェントがプロンプトを受け付けられるようになってから応答します。結果は `agent.start` と同じ `agent_started` で、その `agent` には新しい `workspace_id` と `pane_id` が入ります。
 
 ワークスペースを必要としない確認が先に行われ、失敗しても何も残りません: `unsupported_agent_kind`、`invalid_agent_name`、`cwd` が絶対パスでないかディレクトリでないときの `agent_cwd_not_found`、`agent_name_taken` です。`agent.start` が起動を拒否した場合（たとえば `invalid_agent_timeout` や `agent_pane_busy`）、ワークスペースは再び閉じられ、そのエラーが返ります。エージェントは起動したものの準備ができなかった場合（たとえば信頼ダイアログで止まったときの `agent_not_ready`、`agent_kind_mismatch`、`agent_start_failed`、`timeout`）、そこでエージェントに対処できるようにワークスペースは開いたまま残ります。エラーにはその `workspace_id` と `pane_id` が入り、メッセージにも書かれます。
 

@@ -107,7 +107,7 @@ Raw socket method names use dot notation:
 | Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.graphics.info`, `pane.graphics.set`, `pane.graphics.clear`, `pane.graphics.stream`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_agent_reply`, `pane.report_agent_tool_call`, `pane.report_agent_request`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.set_remote_answers`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
-| Agent | `agent.list`, `agent.list_network`, `agent.get`, `agent.replies`, `agent.history`, `agent.tool_calls`, `agent.requests`, `agent.answer`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.call`, `agent.deliver_call_notice`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.start_in_new_workspace`, `agent.view.set`, `agent.view.clear` |
+| Agent | `agent.list`, `agent.list_network`, `agent.get`, `agent.replies`, `agent.history`, `agent.tool_calls`, `agent.requests`, `agent.answer`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.call`, `agent.deliver_call_notice`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.hide`, `agent.show`, `agent.start`, `agent.start_in_new_workspace`, `agent.view.set`, `agent.view.clear` |
 | Events | `events.subscribe`, `events.wait` |
 | Integrations | `integration.install`, `integration.uninstall` |
 | Plugins | `plugin.link`, `plugin.list`, `plugin.unlink`, `plugin.enable`, `plugin.disable`, `plugin.action.list`, `plugin.action.invoke`, `plugin.log.list`, `plugin.pane.open`, `plugin.pane.focus`, `plugin.pane.close` |
@@ -115,6 +115,15 @@ Raw socket method names use dot notation:
 `agent.wait` is server-owned and event-driven. It pins the resolved pane occupant so a replacement cannot satisfy the wait. `agent.prompt` accepts an optional `wait` object with `until` and `timeout_ms`; this submits the prompt and starts the wait in one request, avoiding a race between separate calls. If the resolved agent is already `blocked`, `agent.prompt` returns `agent_blocked` without sending input or starting the wait. `agent.call` is a separate method: it submits a task the way `agent.prompt` without `wait` does and later notifies the calling agent, as described under [Agent calls](#agent-calls). It does not change `agent.prompt` or `agent.wait`.
 
 `workspace.move_block` atomically moves the ordered `workspace_ids` before `before_workspace_id`; omit the anchor to move the block to the end. The ids must be unique and the anchor cannot be part of the block. The response contains the authoritative ordered workspace list.
+
+A workspace can be hidden. A hidden workspace keeps running and every API result still includes it, but the terminal UI does not show it and its agents raise no notification, sound, terminal bell, or badge. Workspace, tab, pane, and agent records that belong to a hidden workspace have `hidden: true`; other records have no `hidden` field. The field appears wherever these records appear, such as `workspace.list`, `tab.list`, `pane.list`, `agent.list`, `agent.list_network`, `session.snapshot`, and the workspace events, so a client that ignores it keeps working. In the workspace list, hidden workspaces always come after all visible workspaces; `workspace.move` and `workspace.move_block` never put a visible workspace after a hidden one or a hidden workspace before a visible one.
+
+`agent.hide` and `agent.show` take a `target`, an agent name or pane ID as for `agent.focus`, and return the agent as `agent_info`. `agent.hide` hides the agent's workspace. When the agent shares its workspace with other panes, it first moves the agent's pane into a new workspace of its own, which changes the pane ID as `pane.move` does, so use the `pane_id` in the response afterwards. `agent.show` makes the workspace visible and, when `focus` is `true` (the default), also focuses the agent's pane; with `"focus":false` it only shows the workspace. Both accept a machine-qualified target.
+
+```json
+{"id":"req_hide","method":"agent.hide","params":{"target":"helper"}}
+{"id":"req_show","method":"agent.show","params":{"target":"helper","focus":false}}
+```
 
 `session.snapshot` returns a one-time bootstrap snapshot for clients that keep
 their own local runtime cache. The response includes version/protocol metadata,
@@ -1065,7 +1074,7 @@ A target written `<target>@<machine>` names an agent on the machine called `<mac
 
 | Method | Field |
 | --- | --- |
-| `agent.get`, `agent.read`, `agent.replies`, `agent.history`, `agent.requests`, `agent.answer`, `agent.prompt`, `agent.call` | `target` |
+| `agent.get`, `agent.read`, `agent.replies`, `agent.history`, `agent.requests`, `agent.answer`, `agent.prompt`, `agent.call`, `agent.hide`, `agent.show` | `target` |
 | `agent.start_in_new_workspace` | `name` |
 | `pane.close` | `pane_id`, for closing the pane of an agent that was started on another machine |
 
@@ -1122,10 +1131,10 @@ A live handoff of the target's server carries its calls from other machines with
 `agent.start_in_new_workspace` opens a new workspace in a directory and starts an agent in its shell. It exists for callers on other machines, which have no pane on the target machine to split, but works on any server:
 
 ```json
-{"id":"req_start","method":"agent.start_in_new_workspace","params":{"name":"helper","kind":"codex","cwd":"/home/me/project","args":["-m","gpt-5.4"],"timeout_ms":30000}}
+{"id":"req_start","method":"agent.start_in_new_workspace","params":{"name":"helper","kind":"codex","cwd":"/home/me/project","hidden":true,"label":"nightly review","args":["-m","gpt-5.4"],"timeout_ms":30000}}
 ```
 
-`name`, `kind`, `args`, and `timeout_ms` mean what they mean for `agent.start`; `name` also becomes the workspace's label. `cwd` must be the absolute path of an existing directory on the server's machine. The workspace opens without taking focus. The server then starts the agent the way `herdr agent start` does, including the retries while the new shell starts up, and responds once the agent is ready for prompts, with the same `agent_started` result as `agent.start`, whose `agent` carries the new `workspace_id` and `pane_id`.
+`name`, `kind`, `args`, and `timeout_ms` mean what they mean for `agent.start`; `name` also becomes the workspace's label, unless `label` gives another one. `hidden` (`false` by default) creates the workspace hidden, and `label` is an optional text for the workspace's label. Both are left out by default, so existing callers are unchanged; a server from before these params existed ignores them and opens a visible workspace. `cwd` must be the absolute path of an existing directory on the server's machine. The workspace opens without taking focus. The server then starts the agent the way `herdr agent start` does, including the retries while the new shell starts up, and responds once the agent is ready for prompts, with the same `agent_started` result as `agent.start`, whose `agent` carries the new `workspace_id` and `pane_id`.
 
 Checks that need no workspace come first and leave nothing behind: `unsupported_agent_kind`, `invalid_agent_name`, `agent_cwd_not_found` when `cwd` is not absolute or not a directory, and `agent_name_taken`. If `agent.start` refuses the start, for example with `invalid_agent_timeout` or `agent_pane_busy`, the workspace is closed again and its error is returned. If the agent was launched but does not become ready, for example `agent_not_ready` when it is blocked at a trust dialog, `agent_kind_mismatch`, `agent_start_failed`, or `timeout`, the workspace stays open so that a person can deal with the agent there, and the error carries its `workspace_id` and `pane_id`, which its message also names.
 

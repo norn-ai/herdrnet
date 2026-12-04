@@ -11,6 +11,10 @@ A workspace is the top-level project container. Use one workspace per repo, task
 
 A workspace owns tabs and panes. Its sidebar state rolls up from the agents inside it, so you can see which project needs attention.
 
+A workspace can be hidden. A hidden workspace keeps running and the API still lists it, marked `hidden: true`, but the terminal UI does not draw it: it has no sidebar entry or workspace number, and workspace and agent switching skip it. Agents inside a hidden workspace do not notify you, so there is no toast, sound, terminal bell, or badge for them. Programs use hidden workspaces for agents that nobody needs to watch, such as the helpers that `herdr agent call --kind` starts. To look at one, choose it in the Goto picker (see [Keyboard](/docs/keyboard/)) or run `herdr agent show`. Focusing a hidden workspace, or one of its tabs, panes, or agents, through the CLI or API shows it first.
+
+Herdr keeps every hidden workspace after all visible workspaces in the workspace list. Hiding a workspace moves it to the end of the list, and showing it moves it to the end of the visible workspaces, so the numbers of the workspaces after it change, as they do when you close a workspace. Hidden state belongs to the session, so every attached client sees the same visible workspaces, and it survives a server restart and a live handoff.
+
 ## Tab
 
 A tab is a layout inside a workspace. Use tabs to separate views like `agents`, `logs`, `server`, or `review`.

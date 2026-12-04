@@ -65,10 +65,12 @@ herdr agent rename w1:p2 reviewer
 | ターミナルキーや修飾キーの組み合わせを送る | `pane send-keys` |
 | 文字列や正規表現を待つ | `pane wait-output` |
 | 既存のペインで対応済みエージェントを起動する | `agent start` |
+| 新しいワークスペースで対応済みエージェントを起動する（指定すれば非表示） | `agent start --cwd` |
 | プロンプトを送信し、必要なら完了を待つ | `agent prompt` |
 | 別のエージェントにタスクを渡し、終わったら通知を受ける | `agent call` |
 | エージェントの対話 UI にキーを送る | `agent send-keys` |
 | エージェントのライフサイクル状態を待つ | `agent wait` |
+| エージェントをターミナル UI から隠す、または再び表示する | `agent hide`、`agent show` |
 
 `agent prompt` はテキストを送信し、短い遅延の後にエンコード済み Enter を送信します。ターミナルの現在の bracketed paste モードを尊重します。working 中のエージェントにも送信できます。エージェントがすでに `blocked` の場合は、ターミナル入力を送信せずに `agent_blocked` を返します。ダイアログを確認し、意図した応答には `agent send-keys` を使ってください。`esc`、`up`、`enter`、`ctrl+c` のような操作には `agent send-keys` を使います。`escape` も `esc` のエイリアスとして使えます。意図的に生のターミナルを操作したい場合は、ペイン入力コマンドを使ってください。
 
@@ -112,15 +114,19 @@ herdr agent call reviewer "Review the current diff and list risky changes"
 herdr agent call --kind codex "Write tests for src/auth.rs" -- -m gpt-5.4
 ```
 
-これは呼び出し元のペインをフォーカスを移さずに右へ分割し、`agent start` とまったく同じように（30 秒の準備待機を含めて）新しいペインでエージェントを起動してから、そのエージェントを呼び出します。新しいペインは `--cwd PATH` で始まり、指定がなければ呼び出し元ペインの作業ディレクトリで始まります。`--name` を省略すると、エージェントには空いている最小の番号を使った `<kind>-<n>`（`codex-1`、`codex-2` など）という名前が付きます。kind、名前、テキスト、呼び出し元のエージェント、その名前がほかのライブエージェントに使われていないか（`agent_name_taken`）は、すべてレイアウトを変更する前に確認されます。新しいペインは呼び出しの後も開いたままなので、呼び出し元は `herdr agent call codex-1 "Also cover the logout path"` のように 1 つ目の形式で続きのタスクを送れます。作業が終わったら `herdr pane close <pane_id>` で閉じてください。
+これは `--cwd PATH`（指定がなければ呼び出し元ペインの作業ディレクトリ）に補助エージェント用の新しい非表示ワークスペースを開き、そこで `agent start --cwd PATH --hidden` とまったく同じように（30 秒の準備待機を含めて）エージェントを起動してから、そのエージェントを呼び出します。ペインは分割しないので、呼び出し元のレイアウトとフォーカスは変わらず、ターミナル UI には補助エージェントが表示されません（[コンセプト](/ja/docs/concepts/#ワークスペース)を参照）。ワークスペースのラベルは補助エージェントの名前です。`--name` を省略すると、エージェントには空いている最小の番号を使った `<kind>-<n>`（`codex-1`、`codex-2` など）という名前が付きます。kind、名前、テキスト、呼び出し元のエージェント、その名前がほかのライブエージェントに使われていないか（`agent_name_taken`）は、すべてワークスペースを開く前に確認されます。補助エージェントは呼び出しの後も残るので、呼び出し元は `herdr agent call codex-1 "Also cover the logout path"` のように 1 つ目の形式で続きのタスクを送れます。作業が終わったら `herdr pane close <pane_id>` で閉じてください。
 
-分割の後でエージェントの起動または呼び出しに失敗した場合、コマンドは終了コード 1 で終了し、新しいペインを残します。stderr の JSON エラーには、新しいペインの `pane_id` と `agent_name` も含まれます。たとえば、Codex が "Trust this folder?" ダイアログで止まった場合は次のようになります:
+非表示の補助エージェントは、ターミナル UI からもシェルからも見られます。UI では Goto ピッカー（`prefix+g`）を開きます。補助エージェントは「Hidden agents」セクションに並び、選ぶとそのワークスペースが表示されてフォーカスされます（[キーボード](/ja/docs/keyboard/)を参照）。シェルからは、`herdr agent show codex-1` が同じことをし、`herdr agent show codex-1 --no-focus` はワークスペースを表示するだけで、`herdr agent hide codex-1` で再びしまえます。呼び出し元はこれらを使う必要がありません。`agent read`、`agent prompt`、`agent call`、通知は、非表示の補助エージェントに対しても他のエージェントと同じように動きます。
+
+アイドル状態が続く非表示の補助エージェントは閉じられます。非表示ワークスペース内のペインは、エージェントがアイドル（またはエージェントがいない）で、実行中の呼び出しのターゲットではなく、`hidden_idle_close_days` 日のあいだ何のアクティビティもなければ（デフォルトは 3 日、`0` で閉じない）、手動で閉じた場合と同じように閉じられます。最後のペインがなくなると、ワークスペースも消えます。ペインへの入力、エージェント状態の変化、ワークスペースの表示がアクティビティに数えられるので、続きのタスクを受け取っている補助エージェントは残ります。正確な規則は[アイドル状態の非表示ペインを閉じる](/ja/docs/configuration/#アイドル状態の非表示ペインを閉じる)を参照してください。
+
+ワークスペースを開いた後でエージェントの起動または呼び出しに失敗した場合、コマンドは終了コード 1 で終了し、そのワークスペースを残します。stderr の JSON エラーには、`workspace_id`、`pane_id`、`agent_name` も含まれます。たとえば、Codex が "Trust this folder?" ダイアログで止まった場合は次のようになります:
 
 ```json
-{"id":"cli:agent:start","error":{"code":"agent_not_ready","message":"agent codex-1 is blocked during startup and is not ready for prompts; the new pane w1:p2 (agent codex-1) stays open","pane_id":"w1:p2","agent_name":"codex-1"}}
+{"id":"cli:agent:start","error":{"code":"agent_not_ready","message":"agent codex-1 is blocked during startup and is not ready for prompts. The new workspace w2 remains open with pane w2:p1.","workspace_id":"w2","pane_id":"w2:p1","agent_name":"codex-1"}}
 ```
 
-そのペインで、または `herdr agent send-keys` でダイアログに答えてから、1 つ目の形式 `herdr agent call codex-1 "<task>"` で再試行してください。やめる場合は `herdr pane close w1:p2` でペインを閉じます。
+`herdr agent show codex-1` でワークスペースを表示してそこでダイアログに答えるか、`herdr agent send-keys` で答えてから、1 つ目の形式 `herdr agent call codex-1 "<task>"` で再試行してください。やめる場合は `herdr pane close w2:p1` でペインを閉じます。
 
 各通知は `[herdr] call <id> <status>:` で始まる 1 行です。通知にはターゲット、そのペイン、次に実行するコマンドが書かれます。返信やリクエストの内容は含まれないため、呼び出し元が自分で取得します:
 
@@ -169,7 +175,7 @@ herdr agent call --kind codex --name tester@cpu1 --cwd /home/me/project "Run the
 herdr agent start tester@cpu1 --kind codex --cwd /home/me/project
 ```
 
-他のマシンには分割できる呼び出し元のペインがないので、そのマシンのサーバーがそのディレクトリで `tester` というラベルの新しいワークスペースを開き、そこでエージェントを起動します。続いて `agent call --kind` がそれを呼び出します。エージェントの起動後に呼び出しが失敗した場合、エラーはそのペインを `PANE@MACHINE` と書きます。作業が終わったら `herdr pane close PANE@cpu1` で閉じてください。
+他のマシンのサーバーがそのディレクトリで `tester` というラベルの新しいワークスペースを開き、そこでエージェントを起動します。`agent call --kind` は非表示で開き、`agent start` は `--hidden` を付けない限り表示されるワークスペースを開きます。続いて `agent call --kind` がそれを呼び出します。エージェントの起動後に呼び出しが失敗した場合、エラーはそのワークスペースとペインを `WORKSPACE@MACHINE` と `PANE@MACHINE` と書きます。作業が終わったら `herdr pane close PANE@cpu1` で閉じるか、`herdr agent show tester@cpu1` でそのマシン上で表示してください。
 
 接続されていないマシンへのリクエストはすぐに `machine_offline` で、リレーが知らない名前へのリクエストは `machine_unknown` で失敗します。後で送るために溜められることはありません。リレーがなければ、マシン名付きのターゲットはすべて `relay_not_registered` で失敗します。同じマシンのエージェント同士の呼び出しはリレーを通りません。両方のマシンのサーバーにリレーがあれば、マシンをまたぐ呼び出しはローカルの呼び出しと同じように動きます。通知は同じ規則で呼び出し元エージェントのペインに届き、ターゲットをマシン付きの名前で示すので、通知の中のコマンドは呼び出し元が動いているマシンで使えます:
 

@@ -165,6 +165,8 @@ herdr workspace create --cwd ~/project --label api --no-focus
 
 工作区是顶层项目或工作上下文。创建工作区也会创建第一个标签页和根窗格。JSON 响应中的 `.result.workspace.workspace_id`、`.result.tab.tab_id` 和 `.result.root_pane.pane_id` 是对应 ID。
 
+终端界面不显示的工作区称为隐藏工作区。它在 `workspace list` 和 `workspace get` 中带有 `hidden: true`；可见工作区没有这个字段。在列表中，隐藏的工作区总是排在可见工作区之后。`workspace create` 没有隐藏选项：用 `agent start --cwd PATH --hidden` 启动智能体，或用 `agent hide` 隐藏某个智能体所在的工作区。参见[核心概念](/zh-cn/docs/concepts/#工作区)。
+
 ## Worktree
 
 ```bash
@@ -326,23 +328,25 @@ herdr agent call <target> <text> [--to PANE] [--answer-requests]
 herdr agent call --kind KIND [--name NAME[@MACHINE]] [--cwd PATH] [--to PANE] [--answer-requests] <text> [-- <agent-args...>]
 herdr agent rename <target> <name>|--clear
 herdr agent focus <target>
+herdr agent hide <target>
+herdr agent show <target> [--no-focus]
 herdr agent wait <target> [--until STATUS]... [--timeout MS]
 herdr agent attach <target> [--takeover]
 herdr agent start <name> --kind KIND --pane ID [--timeout MS] [-- <agent-args...>]
-herdr agent start <name>[@MACHINE] --kind KIND --cwd PATH [--timeout MS] [-- <agent-args...>]
+herdr agent start <name>[@MACHINE] --kind KIND --cwd PATH [--hidden] [--label LABEL] [--timeout MS] [-- <agent-args...>]
 herdr agent explain <target> [--json|--verbose]
 herdr agent explain --file PATH --agent LABEL [--json|--verbose]
 ```
 
 智能体目标只能是唯一的实时智能体名称,或当前承载该智能体的窗格 ID。终端 ID 和单独的智能体 kind 标签不能作为目标。通过 `agent start` 启动的智能体必须有名称;手动启动的智能体保持未命名,通过窗格 ID 寻址。
 
-`agent get`、`agent read`、`agent replies`、`agent history`、`agent requests`、`agent answer`、`agent prompt`、`agent call` 和 `pane close` 也接受另一台机器上的目标，写作 `<target>@<machine>`，例如 `reviewer@cpu1` 或 `w2:p1@cpu1`。服务器把这样的请求交给它的中继（连接各台机器服务器的进程），并打印另一台机器的服务器给出的回答。机器名是本服务器自己所在机器的目标在这里处理，如同没有后缀；不带后缀的目标行为不变。没有注册中继时，带机器名的目标以 `relay_not_registered` 失败；中继不认识的机器以 `machine_unknown` 失败，当前未连接的机器以 `machine_offline` 失败。对另一台机器上智能体的 `agent call` 会把调用的通知送回这里的调用方智能体，通知把目标写成 `<target>@<machine>`，所以通知中的命令在这里可以使用。协议见[其他机器上的智能体](/zh-cn/docs/socket-api/#其他机器上的智能体)。这与 `--machine` 不同，后者是在已保存的 SSH 机器上运行整条命令。
+`agent get`、`agent read`、`agent replies`、`agent history`、`agent requests`、`agent answer`、`agent prompt`、`agent call`、`agent hide`、`agent show` 和 `pane close` 也接受另一台机器上的目标，写作 `<target>@<machine>`，例如 `reviewer@cpu1` 或 `w2:p1@cpu1`。服务器把这样的请求交给它的中继（连接各台机器服务器的进程），并打印另一台机器的服务器给出的回答。机器名是本服务器自己所在机器的目标在这里处理，如同没有后缀；不带后缀的目标行为不变。没有注册中继时，带机器名的目标以 `relay_not_registered` 失败；中继不认识的机器以 `machine_unknown` 失败，当前未连接的机器以 `machine_offline` 失败。对另一台机器上智能体的 `agent call` 会把调用的通知送回这里的调用方智能体，通知把目标写成 `<target>@<machine>`，所以通知中的命令在这里可以使用。协议见[其他机器上的智能体](/zh-cn/docs/socket-api/#其他机器上的智能体)。这与 `--machine` 不同，后者是在已保存的 SSH 机器上运行整条命令。
 
-`agent list` 列出本服务器的智能体。加上 `--network` 时，它列出中继能到达的每台机器上的智能体，每个都带有 `machine` 字段。
+`agent list` 列出本服务器的智能体。加上 `--network` 时，它列出中继能到达的每台机器上的智能体，每个都带有 `machine` 字段。位于隐藏工作区中的智能体带有 `hidden: true`；可见工作区中的智能体没有这个字段。`workspace list`、`tab list`、`pane list` 和 `herdr api snapshot` 以同样的方式标记其中隐藏的条目。
 
 `agent start` 会在现有可用 shell 窗格中启动智能体:交互式 shell 必须占用前台,不能有正在前台运行的命令、编辑器或智能体。拓扑必须单独创建。名称在实时智能体中必须唯一,并匹配 `[a-z][a-z0-9_-]{0,31}`。支持的 kind 是 `pi`、`claude`、`codex`、`gemini`、`cursor`、`devin`、`agy`、`cline`、`omp`、`mastracode`、`opencode`、`copilot`、`kimi`、`kiro`、`droid`、`amp`、`grok`、`hermes`、`kilo`、`qodercli`、`qwen`、`letta`、`maki` 和 `muse`。名称属于当前窗格占用者,在该智能体退出、release 或被替换时清除;短暂的检测不确定不会清除它。
 
-用 `--cwd PATH` 代替 `--pane` 时，服务器在该目录中打开一个以名称为标签的新工作区（不移动焦点），并在其 shell 中启动智能体。`PATH` 必须是运行该智能体的机器上一个已存在目录的绝对路径（否则返回 `agent_cwd_not_found`）。被拒绝的启动（例如名称已被占用）不会留下工作区。如果智能体已经启动但没有就绪，工作区保持打开，JSON 错误中带有它的 `workspace_id` 和 `pane_id`。`<name>@<machine>` 通过中继在另一台机器上启动智能体；此时 `--cwd` 指的是那台机器上的目录。
+用 `--cwd PATH` 代替 `--pane` 时，服务器在该目录中打开一个新工作区（不移动焦点），并在其 shell 中启动智能体。工作区的标签是智能体名称；传入 `--label LABEL` 时则使用该标签。加上 `--hidden` 后，工作区以隐藏状态创建：它继续运行，API 会列出它，但终端界面不显示它（参见[核心概念](/zh-cn/docs/concepts/#工作区)）。`--hidden` 和 `--label` 只能与 `--cwd` 一起使用。`PATH` 必须是运行该智能体的机器上一个已存在目录的绝对路径（否则返回 `agent_cwd_not_found`）。被拒绝的启动（例如名称已被占用）不会留下工作区。如果智能体已经启动但没有就绪，工作区保持打开，JSON 错误中带有它的 `workspace_id` 和 `pane_id`。`<name>@<machine>` 通过中继在另一台机器上启动智能体；此时 `--cwd` 指的是那台机器上的目录，`--hidden` 和 `--label` 作用于那里的工作区。
 
 成功的 start 只有在预期智能体占用同一终端并可接受交互输入后才返回。如果启动期间检测到 `blocked`,命令会立即返回 `agent_not_ready`。该名称仍可用于 `agent read` 和 `agent send-keys`,检测变为 `idle` 后即可用于发送提示。默认启动超时是 30000 毫秒;显式值必须大于 3000 且不超过 300000。
 
@@ -354,9 +358,11 @@ herdr agent explain --file PATH --agent LABEL [--json|--verbose]
 
 `agent call` 把一项任务交给另一个智能体，之后由 Herdr 告诉调用方智能体任务的结果。调用方智能体是 `--to PANE` 所指窗格中的智能体；未指定时，是运行该命令的窗格（`HERDR_PANE_ID`）中的智能体。两者都没有时，命令按用法错误处理。使用 `--machine` 时不会使用 `HERDR_PANE_ID`，因此请传入 `--to`。目标必须处于 `idle` 或 `done`，并且不能运行在调用方窗格中；每个目标同一时间只接受一个调用，正在处理某个轮次或另一个调用的目标会返回 `agent_working`。Herdr 以与 `agent prompt` 相同的方式提交文本，文本到达目标终端后命令即返回。输出是 `agent.call` 的响应，调用 ID 位于 `.result.call_id`，目标位于 `.result.agent`。当目标的轮次结束、目标等待输入以及目标离开时，服务器会在调用方智能体变为 idle 后，向它提交一行以 `[herdr] call <id>` 开头的通知。通知写明目标、状态和下一步要运行的命令，例如读取回复的 `herdr agent replies <target> --after <seq>`；它从不包含回复或请求的内容。`--answer-requests` 会在调用期间为目标打开远程应答（remote answers），调用方即可用 `agent requests` 和 `agent answer` 回答目标的权限请求和提问。CLI 只负责发起调用，通知由服务器投递。通知状态和完整行为见[智能体调用](/zh-cn/docs/agent-automation/#智能体调用)。
 
-使用 `--kind` 时，`agent call` 会先在调用方旁边启动一个新智能体。在改动布局之前，它会检查 kind、名称以及文本是否为空（用法错误，退出状态为 2），然后检查调用方窗格是否运行着已识别的智能体（`caller_not_agent`），以及 `--name` 是否已被某个实时智能体使用（`agent_name_taken`）。随后，它在不移动焦点的情况下向右拆分调用方窗格，在新窗格中完全按照 `agent start <name> --kind KIND --pane <new pane> -- <agent-args...>` 的方式启动智能体（包括同样的 30 秒就绪等待），再调用它。新窗格在 `--cwd PATH` 中启动；未指定时，在调用方窗格的工作目录中启动，即前台进程的目录（`pane get` 中的 `foreground_cwd`）；该目录未知时，使用窗格的 `cwd`。省略 `--name` 时，智能体会得到 `<kind>-<n>` 形式的名称，其中 n 是最小的空闲编号，例如 `codex-1`。调用结束后该窗格保持打开，调用方可以用第一种形式继续发送后续任务；工作完成后用 `pane close <pane_id>` 关闭它。如果拆分之后启动智能体或调用失败，命令以退出状态 1 结束并保留新窗格，同时在 stderr 上 JSON 的 `error` 对象中加入该窗格的 `pane_id` 和 `agent_name`。
+使用 `--kind` 时，`agent call` 会先在一个专属的新隐藏工作区中启动一个新智能体。它不拆分任何窗格，因此调用方的布局和焦点保持不变。在打开任何东西之前，它会检查 kind、名称以及文本是否为空（用法错误，退出状态为 2），然后检查调用方窗格是否运行着已识别的智能体（`caller_not_agent`）。随后，它完全按照 `agent start <name> --kind KIND --cwd <directory> --hidden --label <name> -- <agent-args...>` 的方式启动智能体（包括同样的 30 秒就绪等待），再调用它。名称已被某个实时智能体使用时，会在创建任何工作区之前以 `agent_name_taken` 失败。目录是 `--cwd PATH`；未指定时，是调用方窗格的工作目录，即前台进程的目录（`pane get` 中的 `foreground_cwd`），该目录未知时使用窗格的 `cwd`。省略 `--name` 时，智能体会得到 `<kind>-<n>` 形式的名称，其中 n 是最小的空闲编号，例如 `codex-1`。工作区的标签是该名称。调用结束后工作区保持打开，调用方可以用第一种形式继续发送后续任务；想查看辅助智能体时运行 `agent show <name>`，工作完成后用 `pane close <pane_id>` 关闭它。如果工作区打开之后启动智能体或调用失败，命令以退出状态 1 结束并保留该工作区，同时在 stderr 上 JSON 的 `error` 对象中加入 `workspace_id`、`pane_id` 和 `agent_name`。
 
-使用 `--name NAME@MACHINE` 时，新智能体在另一台机器上启动。那台机器上没有可以拆分的调用方窗格，因此它的服务器在 `--cwd PATH` 中为智能体打开一个工作区；这时 `--cwd` 是必需的，指的是那台机器上的目录，效果与 `agent start NAME@MACHINE --cwd PATH` 相同。命令先检查调用方，再启动智能体，然后调用 `NAME@MACHINE`。如果智能体启动之后调用失败，错误中的 `pane_id` 写作 `PANE@MACHINE`，用它执行 `pane close` 即可关闭那台机器上的智能体。
+使用 `--name NAME@MACHINE` 时，新智能体在另一台机器上启动。那台机器的服务器在 `--cwd PATH` 中打开隐藏工作区；这时 `--cwd` 是必需的，指的是那台机器上的目录，效果与 `agent start NAME@MACHINE --cwd PATH --hidden` 相同。命令先检查调用方，再启动智能体，然后调用 `NAME@MACHINE`。如果智能体启动之后调用失败，错误中的 `workspace_id` 和 `pane_id` 写作 `WORKSPACE@MACHINE` 和 `PANE@MACHINE`，用该窗格执行 `pane close` 即可关闭那台机器上的智能体，用 `agent show NAME@MACHINE` 则可在那里显示它。
+
+`agent hide` 隐藏智能体所在的工作区。智能体继续运行，终端界面不再显示它。如果该智能体与其他窗格共用一个工作区，`agent hide` 会先把它的窗格移到一个只属于它的新工作区，这样不会连带隐藏其他窗格；窗格保留原来的终端和智能体，窗格 ID 会像 `pane move` 那样改变。`agent show` 让工作区重新可见，除非传入 `--no-focus`，否则还会聚焦该智能体。两者都在 `.result.agent` 中打印该智能体，`agent hide` 之后它带有 `hidden: true`。它们的目标与其他智能体目标的写法相同，包括 `<target>@<machine>`。你也可以在 Goto 选择器中选择隐藏的智能体（参见[键盘](/zh-cn/docs/keyboard/)）。
 
 `agent send-keys` 发送 `enter`、`up`、`esc`、`ctrl+c` 等逻辑按键。Herdr 会在写入任何字节前验证所有按键。`agent read` 读取解析出的终端流,`agent rename` 为已检测到的智能体命名。
 

@@ -2980,8 +2980,14 @@ mod tests {
             .into();
         state.ensure_test_terminals();
         state.active = Some(0);
-        state.set_workspace_hidden(3, true);
-        state.set_workspace_hidden(3, true);
+        for name in ["hidden 1", "hidden 2"] {
+            let index = state
+                .workspaces
+                .iter()
+                .position(|workspace| workspace.custom_name.as_deref() == Some(name))
+                .unwrap();
+            state.set_workspace_hidden(index, true);
+        }
         let a = state.workspaces[0].id.clone();
         let hidden = state.workspaces[4].id.clone();
         assert!(state.move_workspace_block(&[a, hidden], None));

@@ -128,6 +128,7 @@ pub(super) fn snapshot_with_completions(
             }
         })
         .collect();
+    // Tabs and panes follow workspace order, so entries for hidden workspaces come last.
     let tabs = snapshot
         .tabs
         .into_iter()

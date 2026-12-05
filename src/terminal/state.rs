@@ -128,6 +128,16 @@ struct RecentAgentProcessExit {
     observed_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingBackgroundWork {
+    agent_label: String,
+    /// True once screen detection has observed `Idle` after a stop reported
+    /// `background_work_pending: true`. When screen detection later returns to
+    /// `Working`, the continuation turn has visibly started and this hold is
+    /// cleared so a subsequent user interruption cannot leave the pane stuck.
+    observed_idle: bool,
+}
+
 /// Pure state for a server-owned terminal.
 ///
 /// During the migration this is still one-to-one with a pane-backed PTY, but
@@ -143,6 +153,7 @@ pub struct TerminalState {
     /// When screen detection first saw the live input prompt that it still
     /// sees; see [`TerminalState::input_open_since`].
     fallback_input_open_since: Option<Instant>,
+    pending_background_work: Option<PendingBackgroundWork>,
     pub hook_authority: Option<HookAuthority>,
     pub agent_metadata: HashMap<String, AgentMetadata>,
     pub metadata_tokens: crate::metadata_tokens::MetadataTokens,
@@ -193,6 +204,7 @@ impl TerminalState {
             fallback_visible_blocker: false,
             fallback_observed_at: None,
             fallback_input_open_since: None,
+            pending_background_work: None,
             hook_authority: None,
             agent_metadata: HashMap::new(),
             metadata_tokens: crate::metadata_tokens::MetadataTokens::default(),
@@ -443,6 +455,27 @@ impl TerminalState {
         }
         self.fallback_state = fallback_state;
         self.fallback_visible_blocker = visible_blocker && fallback_state == AgentState::Blocked;
+        if process_exited
+            || self
+                .pending_background_work
+                .as_ref()
+                .is_some_and(|pending| {
+                    crate::detect::parse_agent_label(&pending.agent_label)
+                        .is_some_and(|pending_agent| agent != Some(pending_agent))
+                })
+        {
+            self.pending_background_work = None;
+        } else if let Some(pending) = &mut self.pending_background_work {
+            if fallback_state == AgentState::Idle {
+                pending.observed_idle = true;
+            } else if fallback_state == AgentState::Working && pending.observed_idle {
+                self.pending_background_work = None;
+            }
+        }
+        let input_open = input_open
+            || (!process_exited
+                && fallback_state == AgentState::Idle
+                && self.pending_background_work_active());
         if !input_open {
             self.fallback_input_open_since = None;
         } else if self.fallback_input_open_since.is_none() {
@@ -1460,6 +1493,25 @@ impl TerminalState {
         seq: Option<u64>,
         session_start_source: Option<String>,
     ) -> Option<TerminalStateMutation> {
+        self.set_agent_session_ref_with_background_work(
+            source,
+            agent_label,
+            session_ref,
+            seq,
+            session_start_source,
+            None,
+        )
+    }
+
+    pub fn set_agent_session_ref_with_background_work(
+        &mut self,
+        source: String,
+        agent_label: String,
+        session_ref: Option<crate::agent_resume::AgentSessionRef>,
+        seq: Option<u64>,
+        session_start_source: Option<String>,
+        background_work_pending: Option<bool>,
+    ) -> Option<TerminalStateMutation> {
         let session_ref = session_ref?;
         let known_agent = crate::detect::parse_agent_label(&agent_label);
         let process_present = known_agent.is_some()
@@ -1675,6 +1727,29 @@ impl TerminalState {
         if previous_session.is_some() && previous_session != current_session {
             // Rebinding can expose a cached Working screen; only a fresh report ends acquisition.
             self.agent_process_acquisition_pending = true;
+            self.pending_background_work = None;
+        }
+        match background_work_pending {
+            Some(true) => {
+                let agent_label = self
+                    .persisted_agent_session
+                    .as_ref()
+                    .map(|session| session.agent.clone())
+                    .unwrap_or_default();
+                self.pending_background_work = Some(PendingBackgroundWork {
+                    agent_label,
+                    observed_idle: self.fallback_state == AgentState::Idle,
+                });
+                if self.fallback_state == AgentState::Idle
+                    && self.fallback_input_open_since.is_none()
+                {
+                    self.fallback_input_open_since = Some(now);
+                }
+            }
+            Some(false) => {
+                self.pending_background_work = None;
+            }
+            None => {}
         }
         Some(TerminalStateMutation {
             effective_state_change: self.recompute_effective_state(
@@ -1856,6 +1931,7 @@ impl TerminalState {
             self.clear_agent_name();
         }
         self.hook_authority = None;
+        self.pending_background_work = None;
         if !preserve_foreign_persisted_session {
             self.persisted_agent_session = None;
         }
@@ -2161,6 +2237,7 @@ impl TerminalState {
         self.fallback_visible_blocker = false;
         self.fallback_observed_at = None;
         self.fallback_input_open_since = None;
+        self.pending_background_work = None;
         self.hook_authority = None;
         self.persisted_agent_session = None;
         self.agent_metadata.clear();
@@ -2401,6 +2478,16 @@ impl TerminalState {
         })
     }
 
+    fn pending_background_work_active(&self) -> bool {
+        self.pending_background_work
+            .as_ref()
+            .is_some_and(|pending| {
+                self.recent_agent_process_exit.is_none()
+                    && crate::detect::parse_agent_label(&pending.agent_label)
+                        .is_none_or(|agent| self.detected_agent == Some(agent))
+            })
+    }
+
     fn recompute_effective_state(
         &mut self,
         previous_agent_label: Option<String>,
@@ -2411,12 +2498,16 @@ impl TerminalState {
     ) -> Option<EffectiveStateChange> {
         let state = if self.visible_blocker_overrides_hook() {
             AgentState::Blocked
+        } else if let Some(authority) = self
+            .hook_authority
+            .as_ref()
+            .filter(|authority| self.hook_authority_is_effective(authority))
+        {
+            authority.state
+        } else if self.fallback_state == AgentState::Idle && self.pending_background_work_active() {
+            AgentState::Working
         } else {
-            self.hook_authority
-                .as_ref()
-                .filter(|authority| self.hook_authority_is_effective(authority))
-                .map(|authority| authority.state)
-                .unwrap_or(self.fallback_state)
+            self.fallback_state
         };
         let agent_label = self.effective_agent_label().map(str::to_string);
         let known_agent = self.effective_known_agent();

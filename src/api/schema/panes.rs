@@ -473,6 +473,11 @@ pub struct PaneReportAgentSessionParams {
     pub agent_session_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_start_source: Option<String>,
+    /// True when the agent stopped a model invocation while finite background
+    /// work is still running; false when a stop confirms no finite background
+    /// work remains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_work_pending: Option<bool>,
 }
 
 /// Final assistant reply reported by an agent integration hook.

@@ -3,7 +3,7 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=antigravity_cli
-# HERDR_INTEGRATION_VERSION=4
+# HERDR_INTEGRATION_VERSION=5
 
 # `session` runs on PreInvocation and reports the Antigravity conversation so
 # Herdr can resume the pane. `reply` runs on Stop and reports the conversation
@@ -197,24 +197,32 @@ if action == "tool-end":
     raise SystemExit(0)
 
 # Reporting the conversation on Stop too guarantees Herdr has it by the end of
-# the first turn, before the reply that must match it.
-seq = time.time_ns()
-send(
-    "pane.report_agent_session",
-    {
-        "pane_id": os.environ["HERDR_PANE_ID"],
-        "source": source,
-        "agent": "agy",
-        "seq": seq,
-        "agent_session_id": session_id,
-        "agent_session_path": transcript_path,
-    },
-    0.5,
+# the first turn, before the reply that must match it. When Stop fires with
+# fullyIdle=false on a normal stop, finite background work is still running and
+# agy will resume automatically when it completes, so report pending background
+# work and withhold the intermediate progress text as a final reply.
+waiting_background = (
+    action == "reply"
+    and payload.get("terminationReason") == "NO_TOOL_CALL"
+    and payload.get("fullyIdle") is False
 )
+seq = time.time_ns()
+session_params = {
+    "pane_id": os.environ["HERDR_PANE_ID"],
+    "source": source,
+    "agent": "agy",
+    "seq": seq,
+    "agent_session_id": session_id,
+    "agent_session_path": transcript_path,
+}
+if action == "reply":
+    session_params["background_work_pending"] = waiting_background
+send("pane.report_agent_session", session_params, 0.5)
 
-# Errors and other early stops have no final reply. Declined or interrupted
-# turns fire no Stop at all.
-if action != "reply" or payload.get("terminationReason") != "NO_TOOL_CALL":
+# Errors, other early stops, and intermediate stops while finite background
+# work is still running have no final reply. Declined or interrupted turns fire
+# no Stop at all.
+if action != "reply" or payload.get("terminationReason") != "NO_TOOL_CALL" or waiting_background:
     raise SystemExit(0)
 
 reply = final_reply(transcript_path)

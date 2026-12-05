@@ -1646,6 +1646,7 @@ impl App {
             session_start_source: crate::agent_resume::normalize_session_start_source(
                 params.session_start_source,
             ),
+            background_work_pending: params.background_work_pending,
         });
 
         encode_success(id, ResponseResult::Ok {})

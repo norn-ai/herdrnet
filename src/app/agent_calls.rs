@@ -2379,4 +2379,218 @@ mod tests {
         assert!(carried.remote_calls.is_empty());
         assert!(carried.remote_notices.is_empty());
     }
+
+    fn report_agy_session(
+        state: &mut AppState,
+        pane: PaneId,
+        seq: u64,
+        session_id: &str,
+        background_work_pending: Option<bool>,
+    ) {
+        state.handle_app_event(AppEvent::AgentSessionReported {
+            pane_id: pane,
+            source: "herdr:antigravity_cli".into(),
+            agent_label: "agy".into(),
+            seq: Some(seq),
+            session_ref: crate::agent_resume::AgentSessionRef::id(session_id),
+            session_start_source: None,
+            background_work_pending,
+        });
+    }
+
+    fn agy_reply(state: &mut AppState, pane: PaneId, seq: u64, session_id: &str, text: &str) {
+        let recorded = state.record_agent_reply(
+            pane,
+            crate::terminal::agent_replies::AgentReplyReport {
+                source: "herdr:antigravity_cli".into(),
+                agent_label: "agy".into(),
+                seq: Some(seq),
+                agent_session_id: Some(session_id.into()),
+                text: text.into(),
+                truncated: false,
+            },
+        );
+        assert!(recorded.is_some(), "agy reply should be accepted");
+    }
+
+    fn two_agy_agents() -> (AppState, PaneId, PaneId) {
+        let mut state = AppState::test_new();
+        let mut ws = Workspace::test_new("agy-calls");
+        let caller = ws.tabs[0].root_pane;
+        let callee = ws.test_split(Direction::Horizontal);
+        state.workspaces.push(ws);
+        state.active = Some(0);
+        state.ensure_test_terminals();
+        set_state(&mut state, caller, Agent::Antigravity, AgentState::Idle);
+        set_state(&mut state, callee, Agent::Antigravity, AgentState::Idle);
+        terminal_mut(&mut state, callee).set_agent_name("worker".into());
+        (state, caller, callee)
+    }
+
+    #[test]
+    fn agy_background_work_keeps_call_open_until_continuation_finishes() {
+        let (mut state, caller, callee) = two_agy_agents();
+        let call_id = state.register_agent_call(NewAgentCall {
+            caller: CallCaller::Pane {
+                pane: caller,
+                agent: Agent::Antigravity,
+            },
+            callee_pane: callee,
+            callee_agent: Agent::Antigravity,
+            answer_requests: false,
+            turns_remote_answers_off: false,
+        });
+
+        set_state(&mut state, callee, Agent::Antigravity, AgentState::Working);
+        report_agy_session(&mut state, callee, 1, "agy-session-1", None);
+
+        // Intermediate Stop with fullyIdle=false: reports pending background work
+        // and withholds the progress text as a final reply.
+        report_agy_session(&mut state, callee, 2, "agy-session-1", Some(true));
+        set_state(&mut state, callee, Agent::Antigravity, AgentState::Idle);
+
+        // Effective state remains working (not done), input remains open for
+        // terminal readiness, and advancing well past CALL_REPLY_GRACE does not
+        // close the call.
+        assert_eq!(terminal_mut(&mut state, callee).state, AgentState::Working);
+        assert!(terminal_mut(&mut state, callee)
+            .last_agent_completion_seq
+            .is_none());
+        assert!(terminal_mut(&mut state, callee)
+            .input_open_since()
+            .is_some());
+        state.advance_agent_calls(Instant::now() + CALL_REPLY_GRACE * 6);
+        assert_eq!(state.agent_call_of_callee(callee), Some(call_id));
+        assert!(notices(&state, caller).is_empty());
+
+        // Blocked prompts still surface while background work is pending.
+        set_state(&mut state, callee, Agent::Antigravity, AgentState::Blocked);
+        assert_eq!(terminal_mut(&mut state, callee).state, AgentState::Blocked);
+        assert_eq!(notices(&state, caller).len(), 1);
+        assert!(notices(&state, caller)[0].contains("blocked"));
+
+        // Automatic continuation after background command completes.
+        set_state(&mut state, callee, Agent::Antigravity, AgentState::Working);
+        report_agy_session(&mut state, callee, 3, "agy-session-1", None);
+        report_agy_session(&mut state, callee, 4, "agy-session-1", Some(false));
+        agy_reply(&mut state, callee, 5, "agy-session-1", "FINAL_RESULT");
+        set_state(&mut state, callee, Agent::Antigravity, AgentState::Idle);
+
+        assert_eq!(terminal_mut(&mut state, callee).state, AgentState::Idle);
+        assert!(state.agent_call_of_callee(callee).is_none());
+        let all = notices(&state, caller);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all[1].contains(&format!("[herdr] call {call_id} finished:")));
+        assert!(all[1].contains("ended its turn with a reply"));
+    }
+
+    #[test]
+    fn agy_background_work_delays_missing_reply_grace_until_settled_and_handles_cancel_or_exit() {
+        let (mut state, caller, callee) = two_agy_agents();
+        let call_id = state.register_agent_call(NewAgentCall {
+            caller: CallCaller::Pane {
+                pane: caller,
+                agent: Agent::Antigravity,
+            },
+            callee_pane: callee,
+            callee_agent: Agent::Antigravity,
+            answer_requests: false,
+            turns_remote_answers_off: false,
+        });
+
+        set_state(&mut state, callee, Agent::Antigravity, AgentState::Working);
+        report_agy_session(&mut state, callee, 1, "agy-session-2", Some(true));
+        set_state(&mut state, callee, Agent::Antigravity, AgentState::Idle);
+
+        // Even if the screen never showed a spinner for a fast continuation,
+        // grace begins only after background_work_pending=false arrives.
+        state.advance_agent_calls(Instant::now() + CALL_REPLY_GRACE * 6);
+        assert_eq!(state.agent_call_of_callee(callee), Some(call_id));
+
+        report_agy_session(&mut state, callee, 2, "agy-session-2", Some(false));
+        assert_eq!(terminal_mut(&mut state, callee).state, AgentState::Idle);
+        assert_eq!(state.agent_call_of_callee(callee), Some(call_id));
+        state.advance_agent_calls(Instant::now() + CALL_REPLY_GRACE + Duration::from_secs(1));
+        assert!(state.agent_call_of_callee(callee).is_none());
+        assert!(notices(&state, caller)
+            .iter()
+            .any(|n| n.contains("finished without reply")));
+
+        // Cancellation during continuation (Working -> Idle with no Stop)
+        // settles cleanly instead of staying stuck in Working.
+        let cancel_id = state.register_agent_call(NewAgentCall {
+            caller: CallCaller::Pane {
+                pane: caller,
+                agent: Agent::Antigravity,
+            },
+            callee_pane: callee,
+            callee_agent: Agent::Antigravity,
+            answer_requests: false,
+            turns_remote_answers_off: false,
+        });
+        set_state(&mut state, callee, Agent::Antigravity, AgentState::Working);
+        report_agy_session(&mut state, callee, 3, "agy-session-2", Some(true));
+        set_state(&mut state, callee, Agent::Antigravity, AgentState::Idle);
+        assert_eq!(terminal_mut(&mut state, callee).state, AgentState::Working);
+        // Continuation starts on screen, then user interrupts with Esc (no Stop).
+        set_state(&mut state, callee, Agent::Antigravity, AgentState::Working);
+        set_state(&mut state, callee, Agent::Antigravity, AgentState::Idle);
+        assert_eq!(terminal_mut(&mut state, callee).state, AgentState::Idle);
+        state.advance_agent_calls(Instant::now() + CALL_REPLY_GRACE + Duration::from_secs(1));
+        assert!(state.agent_call_of_callee(callee).is_none());
+        assert!(notices(&state, caller)
+            .iter()
+            .any(|n| n.contains(&format!("[herdr] call {cancel_id} finished without reply"))));
+
+        // Process exit while background work is pending closes the call as gone.
+        let exit_id = state.register_agent_call(NewAgentCall {
+            caller: CallCaller::Pane {
+                pane: caller,
+                agent: Agent::Antigravity,
+            },
+            callee_pane: callee,
+            callee_agent: Agent::Antigravity,
+            answer_requests: false,
+            turns_remote_answers_off: false,
+        });
+        set_state(&mut state, callee, Agent::Antigravity, AgentState::Working);
+        report_agy_session(&mut state, callee, 4, "agy-session-2", Some(true));
+        set_state(&mut state, callee, Agent::Antigravity, AgentState::Idle);
+        state.publish_pane_process_exit_if_agent(callee, false);
+        assert!(state.agent_call_of_callee(callee).is_none());
+        assert!(notices(&state, caller)
+            .iter()
+            .any(|n| n.contains(&format!("[herdr] call {exit_id} gone:"))));
+    }
+
+    #[test]
+    fn agy_remote_call_waits_for_background_work_and_daemon_finishes_immediately() {
+        let (mut state, _, callee) = two_agy_agents();
+        let remote_id = state.register_agent_call(NewAgentCall {
+            caller: CallCaller::Remote(RemoteCallCaller {
+                machine: "cpu2".into(),
+                pane_id: "w1:p1".into(),
+                agent: Agent::Claude,
+                target_machine: "cpu1".into(),
+            }),
+            callee_pane: callee,
+            callee_agent: Agent::Antigravity,
+            answer_requests: false,
+            turns_remote_answers_off: false,
+        });
+
+        set_state(&mut state, callee, Agent::Antigravity, AgentState::Working);
+        report_agy_session(&mut state, callee, 1, "agy-session-3", Some(true));
+        set_state(&mut state, callee, Agent::Antigravity, AgentState::Idle);
+        state.advance_agent_calls(Instant::now() + CALL_REPLY_GRACE * 6);
+        assert!(state.take_remote_agent_call_notices().is_empty());
+
+        // Final Stop with fullyIdle=true (same signal emitted for a daemon).
+        report_agy_session(&mut state, callee, 2, "agy-session-3", Some(false));
+        agy_reply(&mut state, callee, 3, "agy-session-3", "REMOTE_DONE");
+        let notices = state.take_remote_agent_call_notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].call_id, remote_id);
+        assert!(notices[0].text.contains("finished:"));
+    }
 }

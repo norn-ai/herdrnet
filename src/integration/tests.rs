@@ -3577,11 +3577,12 @@ fn bundled_integration_asset_versions_match_expected_versions() {
     }
 
     // Reply reporting on Stop shipped with Claude 11, Codex 9, and Antigravity
-    // CLI 4. Both platform assets carry the marker even though Windows does not
-    // report replies yet.
+    // CLI 4; Antigravity CLI 5 also reports background work that a stop leaves
+    // running. Both platform assets carry the marker even though Windows does
+    // not report replies yet.
     assert_eq!(CLAUDE_INTEGRATION_VERSION, 11);
     assert_eq!(CODEX_INTEGRATION_VERSION, 9);
-    assert_eq!(ANTIGRAVITY_CLI_INTEGRATION_VERSION, 4);
+    assert_eq!(ANTIGRAVITY_CLI_INTEGRATION_VERSION, 5);
     for (name, asset, expected_version) in [
         (
             "antigravity_cli sh",
@@ -4894,11 +4895,12 @@ fn antigravity_cli_v3_install_is_outdated_until_reinstalled() {
     let agy_dir = base.join(".gemini").join("config");
     let hook_dir = agy_dir.join("hooks");
     fs::create_dir_all(&hook_dir).unwrap();
-    // v3 reported only the conversation; v4 adds the Stop reply hook.
+    // v3 reported only the conversation; v4 adds the Stop reply hook; v5
+    // reports background work that a stop leaves running.
     fs::write(
         hook_dir.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME),
         ANTIGRAVITY_CLI_HOOK_ASSET
-            .replace("HERDR_INTEGRATION_VERSION=4", "HERDR_INTEGRATION_VERSION=3"),
+            .replace("HERDR_INTEGRATION_VERSION=5", "HERDR_INTEGRATION_VERSION=3"),
     )
     .unwrap();
     std::env::set_var(ANTIGRAVITY_CLI_CONFIG_DIR_ENV_VAR, &agy_dir);
@@ -4912,7 +4914,7 @@ fn antigravity_cli_v3_install_is_outdated_until_reinstalled() {
     let outdated = status();
     assert_eq!(outdated.state, IntegrationStatusKind::Outdated);
     assert_eq!(outdated.installed_version, Some(3));
-    assert_eq!(outdated.expected_version, 4);
+    assert_eq!(outdated.expected_version, 5);
 
     install_antigravity_cli().unwrap();
     assert_eq!(status().state, IntegrationStatusKind::Current);

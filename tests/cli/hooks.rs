@@ -1032,7 +1032,41 @@ fn antigravity_reply_hook_reports_no_reply_for_turns_that_did_not_end_normally()
             "{case}: requests {:?}",
             run.raw_requests
         );
+        assert_eq!(
+            run.params("pane.report_agent_session")["background_work_pending"],
+            serde_json::json!(false),
+            "{case}: requests {:?}",
+            run.raw_requests
+        );
     }
+}
+
+#[test]
+fn antigravity_reply_hook_withholds_progress_reply_while_background_work_is_pending() {
+    let brain = AgyBrain::new();
+    let transcript = brain.write(
+        AGY_MAIN_CONVERSATION,
+        &agy_main_transcript(agy_final_reply(4, "Waiting for background command.")),
+    );
+    let mut stop = agy_stop(AGY_MAIN_CONVERSATION, &transcript, "NO_TOOL_CALL");
+    stop["fullyIdle"] = serde_json::json!(false);
+
+    let run = AntigravityHook::new("reply", stop).run();
+    assert_eq!(run.methods(), ["pane.report_agent_session"]);
+    let session = run.params("pane.report_agent_session");
+    assert_eq!(session["agent_session_id"], AGY_MAIN_CONVERSATION);
+    assert_eq!(session["background_work_pending"], serde_json::json!(true));
+
+    // A canceled or errored stop clears pending background work even if
+    // fullyIdle is false.
+    let mut canceled = agy_stop(AGY_MAIN_CONVERSATION, &transcript, "USER_CANCELED");
+    canceled["fullyIdle"] = serde_json::json!(false);
+    let canceled_run = AntigravityHook::new("reply", canceled).run();
+    assert_eq!(canceled_run.methods(), ["pane.report_agent_session"]);
+    assert_eq!(
+        canceled_run.params("pane.report_agent_session")["background_work_pending"],
+        serde_json::json!(false)
+    );
 }
 
 #[test]

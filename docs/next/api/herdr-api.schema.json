@@ -3663,6 +3663,13 @@
                 "null"
               ]
             },
+            "background_work_pending": {
+              "description": "True when the agent stopped a model invocation while finite background\nwork is still running; false when a stop confirms no finite background\nwork remains.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "pane_id": {
               "type": "string"
             },

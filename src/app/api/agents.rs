@@ -1590,6 +1590,7 @@ mod tests {
                     agent_session_id: Some(session_id.into()),
                     agent_session_path: None,
                     session_start_source: None,
+                    background_work_pending: None,
                 },
             ),
         );

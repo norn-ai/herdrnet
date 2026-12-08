@@ -39,6 +39,11 @@ pub(crate) struct AgentStartRequest {
     pub(crate) pane_id: String,
     pub(crate) agent_args: Vec<String>,
     pub(crate) timeout_ms: Option<u64>,
+    /// Whether this start created the pane moments ago. Between fork and
+    /// exec the pane child is still a copy of the Herdr process, so it does
+    /// not yet look like a shell; such a pane is waited for instead of being
+    /// refused as busy.
+    pub(crate) pane_just_created: bool,
 }
 
 /// How starting an agent ended.
@@ -87,6 +92,7 @@ pub(crate) fn start_agent_in_pane(
         pane_id,
         agent_args,
         timeout_ms,
+        pane_just_created,
     } = request;
     let timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_AGENT_START_TIMEOUT_MS));
     let retryable_timeout = timeout > crate::app::AGENT_START_SETTLE_DELAY
@@ -101,7 +107,12 @@ pub(crate) fn start_agent_in_pane(
             let retry_expired = retry_deadline.is_some_and(|deadline| Instant::now() >= deadline);
             if retry_expired
                 || pane_terminal_id(api, &pane_request_id, pane_id)? != pinned_terminal_id
-                || !pane_shell_is_initializing(api, &process_info_request_id, pane_id)?
+                || !pane_shell_is_initializing(
+                    api,
+                    &process_info_request_id,
+                    pane_id,
+                    *pane_just_created,
+                )?
             {
                 return Ok(AgentStartEnd::Refused(previous_busy_response.clone()));
             }
@@ -124,7 +135,12 @@ pub(crate) fn start_agent_in_pane(
             || !retryable_timeout
             || pinned_terminal_id.is_none()
             || pane_terminal_id(api, &pane_request_id, pane_id)? != pinned_terminal_id
-            || !pane_shell_is_initializing(api, &process_info_request_id, pane_id)?
+            || !pane_shell_is_initializing(
+                api,
+                &process_info_request_id,
+                pane_id,
+                *pane_just_created,
+            )?
         {
             return Ok(AgentStartEnd::Refused(response));
         }
@@ -224,6 +240,7 @@ pub(crate) fn start_agent_in_new_workspace(
         pane_id: pane_id.to_owned(),
         agent_args: params.args.clone(),
         timeout_ms: params.timeout_ms,
+        pane_just_created: true,
     };
     let response = match start_agent_in_pane(api, request_id, &start)? {
         AgentStartEnd::Ready(response) => response,
@@ -445,6 +462,7 @@ fn pane_shell_is_initializing(
     api: &mut impl ApiRequests,
     request_id: &str,
     pane_id: &str,
+    pane_just_created: bool,
 ) -> std::io::Result<bool> {
     let response = api.send(&Request {
         id: request_id.into(),
@@ -452,9 +470,9 @@ fn pane_shell_is_initializing(
             pane_id: Some(pane_id.to_owned()),
         }),
     })?;
-    Ok(process_info_shows_shell_initialization(
-        &response["result"]["process_info"],
-    ))
+    let process_info = &response["result"]["process_info"];
+    Ok(process_info_shows_shell_initialization(process_info)
+        || (pane_just_created && process_info_shows_pane_child_before_exec(process_info)))
 }
 
 #[cfg(unix)]
@@ -482,6 +500,35 @@ fn process_info_shows_shell_initialization(process_info: &Value) -> bool {
         })
 }
 
+/// Whether the pane child is the only foreground process and has not yet
+/// become a shell, which is how a pane looks between fork and exec.
+///
+/// This is only meaningful for a pane that was created moments ago: in any
+/// other pane the same picture is a program running directly as the pane
+/// child, which is busy.
+#[cfg(unix)]
+fn process_info_shows_pane_child_before_exec(process_info: &Value) -> bool {
+    let Some(shell_pid) = process_info["shell_pid"].as_u64() else {
+        return false;
+    };
+    if process_info["foreground_process_group_id"].as_u64() != Some(shell_pid) {
+        return false;
+    }
+    process_info["foreground_processes"]
+        .as_array()
+        .is_some_and(|processes| {
+            !processes.is_empty()
+                && processes
+                    .iter()
+                    .all(|process| process["pid"].as_u64() == Some(shell_pid))
+        })
+}
+
+#[cfg(not(unix))]
+fn process_info_shows_pane_child_before_exec(_process_info: &Value) -> bool {
+    false
+}
+
 // Windows exposes no foreground process group, so shell initialization is not
 // observable and a busy `agent.start` is not retried there.
 #[cfg(not(unix))]
@@ -495,4 +542,176 @@ fn agent_name_lost_error(request_id: &str, expected_name: &str) -> Value {
         "agent_name_not_found",
         format!("named agent {expected_name} no longer owns the target terminal"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::{HashMap, VecDeque};
+
+    /// Answers each method from a queue of canned responses; the last
+    /// response of a queue is repeated once the queue is down to it.
+    struct ScriptedApi {
+        responses: HashMap<&'static str, VecDeque<Value>>,
+        methods_seen: Vec<String>,
+    }
+
+    impl ScriptedApi {
+        fn new(responses: Vec<(&'static str, Vec<Value>)>) -> Self {
+            Self {
+                responses: responses
+                    .into_iter()
+                    .map(|(method, queue)| (method, queue.into()))
+                    .collect(),
+                methods_seen: Vec::new(),
+            }
+        }
+
+        fn count(&self, method: &str) -> usize {
+            self.methods_seen.iter().filter(|m| *m == method).count()
+        }
+    }
+
+    impl ApiRequests for ScriptedApi {
+        fn send(&mut self, request: &Request) -> std::io::Result<Value> {
+            let value = serde_json::to_value(request).unwrap();
+            let method = value["method"].as_str().unwrap().to_owned();
+            self.methods_seen.push(method.clone());
+            let queue = self
+                .responses
+                .iter_mut()
+                .find(|(name, _)| **name == method)
+                .map(|(_, queue)| queue)
+                .unwrap_or_else(|| panic!("unexpected request {method}"));
+            let mut response = if queue.len() > 1 {
+                queue.pop_front().unwrap()
+            } else {
+                queue.front().unwrap().clone()
+            };
+            response["id"] = value["id"].clone();
+            Ok(response)
+        }
+
+        fn poll(&mut self, request: &Request) -> std::io::Result<Value> {
+            self.send(request)
+        }
+    }
+
+    fn busy_error() -> Value {
+        json!({ "error": { "code": "agent_pane_busy", "message": "not an available shell" } })
+    }
+
+    fn process_info(shell_pid: u64, processes: Value) -> Value {
+        json!({ "result": { "type": "pane_process_info", "process_info": {
+            "pane_id": "w1:p1",
+            "shell_pid": shell_pid,
+            "foreground_process_group_id": shell_pid,
+            "foreground_processes": processes,
+        } } })
+    }
+
+    /// The pane child after fork and before exec: still the herdr image.
+    fn pre_exec_process_info() -> Value {
+        process_info(10, json!([{ "pid": 10, "name": "herdr" }]))
+    }
+
+    fn ready_agent() -> Value {
+        json!({ "result": { "type": "agent_info", "agent": {
+            "terminal_id": "term_1",
+            "name": "reviewer",
+            "agent": "pi",
+            "agent_status": "idle",
+            "interactive_ready": true,
+        } } })
+    }
+
+    fn started() -> Value {
+        json!({ "result": { "type": "agent_started", "agent": { "terminal_id": "term_1" } } })
+    }
+
+    fn new_workspace_api(
+        agent_start: Vec<Value>,
+        process_info_responses: Vec<Value>,
+    ) -> ScriptedApi {
+        ScriptedApi::new(vec![
+            ("agent.list", vec![json!({ "result": { "agents": [] } })]),
+            (
+                "agent.start_in_new_workspace",
+                vec![json!({ "result": {
+                    "workspace": { "workspace_id": "w1" },
+                    "root_pane": { "pane_id": "w1:p1" },
+                } })],
+            ),
+            (
+                "pane.get",
+                vec![json!({ "result": { "pane": { "terminal_id": "term_1" } } })],
+            ),
+            ("agent.start", agent_start),
+            ("pane.process_info", process_info_responses),
+            ("agent.get", vec![ready_agent()]),
+            ("workspace.close", vec![json!({ "result": {} })]),
+        ])
+    }
+
+    fn new_workspace_params() -> AgentStartInNewWorkspaceParams {
+        AgentStartInNewWorkspaceParams {
+            name: "reviewer".into(),
+            kind: "pi".into(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            hidden: true,
+            label: None,
+            args: Vec::new(),
+            timeout_ms: None,
+        }
+    }
+
+    #[test]
+    fn new_workspace_start_waits_for_a_pane_that_has_not_exec_d_its_shell() {
+        let mut api =
+            new_workspace_api(vec![busy_error(), started()], vec![pre_exec_process_info()]);
+
+        let response =
+            start_agent_in_new_workspace(&mut api, "req", &new_workspace_params()).unwrap();
+
+        assert!(response.get("error").is_none(), "{response}");
+        assert_eq!(api.count("agent.start"), 2);
+        assert_eq!(api.count("workspace.close"), 0);
+    }
+
+    #[test]
+    fn new_workspace_start_still_refuses_a_pane_with_other_foreground_processes() {
+        let mut api = new_workspace_api(
+            vec![busy_error()],
+            vec![process_info(
+                10,
+                json!([{ "pid": 10, "name": "herdr" }, { "pid": 11, "name": "helper" }]),
+            )],
+        );
+
+        let response =
+            start_agent_in_new_workspace(&mut api, "req", &new_workspace_params()).unwrap();
+
+        assert_eq!(response["error"]["code"], "agent_pane_busy");
+        assert_eq!(api.count("agent.start"), 1);
+        assert_eq!(api.count("workspace.close"), 1);
+    }
+
+    #[test]
+    fn start_in_an_existing_pane_still_refuses_a_non_shell_pane_child() {
+        let mut api = new_workspace_api(vec![busy_error()], vec![pre_exec_process_info()]);
+        let request = AgentStartRequest {
+            name: "reviewer".into(),
+            kind: "pi".into(),
+            pane_id: "w1:p1".into(),
+            agent_args: Vec::new(),
+            timeout_ms: None,
+            pane_just_created: false,
+        };
+
+        let end = start_agent_in_pane(&mut api, "req", &request).unwrap();
+
+        assert!(matches!(end, AgentStartEnd::Refused(_)), "{end:?}");
+        assert_eq!(api.count("agent.start"), 1);
+    }
 }

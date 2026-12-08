@@ -439,6 +439,7 @@ fn parse_agent_start_args(args: &[String]) -> Result<AgentStartArgs, i32> {
             pane_id,
             agent_args,
             timeout_ms,
+            pane_just_created: false,
         })),
         (None, Some(cwd)) => Ok(AgentStartArgs::InNewWorkspace(
             AgentStartInNewWorkspaceParams {

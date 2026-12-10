@@ -4,6 +4,7 @@ mod agent_relay;
 mod agent_transport;
 mod agent_wait;
 mod agents;
+mod agy;
 mod harness;
 mod hooks;
 mod panes;

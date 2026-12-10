@@ -973,3 +973,43 @@ line_regex = ['^\s*[⠁-⣿]+\s+\S']
         );
     });
 }
+
+// Screens of Antigravity CLI 1.5.28 as `herdr agent read --source detection
+// --format text` returned them on 2026-12-10, from scratch agents that
+// `herdr agent start --kind agy --cwd <dir> --hidden` started with the
+// settings the chat bridge passes. Only the account email was replaced.
+// Hand-written screens are how a startup race and a wait for background work
+// went unnoticed, so the agy tests read these against the bundled manifest.
+const AGY_STARTUP: &str =
+    include_str!("../../../tests/fixtures/agent-screens/agy-1.5.28/startup.txt");
+const AGY_READY: &str = include_str!("../../../tests/fixtures/agent-screens/agy-1.5.28/ready.txt");
+const AGY_READY_WITH_NOTICE: &str =
+    include_str!("../../../tests/fixtures/agent-screens/agy-1.5.28/ready-with-notice.txt");
+const AGY_WORKING: &str =
+    include_str!("../../../tests/fixtures/agent-screens/agy-1.5.28/working.txt");
+
+#[test]
+fn agy_does_not_read_idle_before_it_draws_its_input_box() {
+    with_manifest_dirs("agy-startup", || {
+        // agy 1.5.28 draws nothing for its first seconds; the screen still
+        // shows the shell line that launched it, and text typed then is lost.
+        // The screen must not decide agy's state, so the pane keeps the
+        // unknown state it got when the agy process was detected.
+        let startup = detect(Agent::Antigravity, AGY_STARTUP);
+        assert_eq!(startup.state, AgentState::Unknown);
+        assert!(startup.skip_state_update);
+
+        for (name, screen) in [
+            ("ready", AGY_READY),
+            ("ready with a notice", AGY_READY_WITH_NOTICE),
+        ] {
+            let ready = detect(Agent::Antigravity, screen);
+            assert_eq!(ready.state, AgentState::Idle, "{name}");
+            assert!(!ready.skip_state_update, "{name}");
+        }
+        assert_eq!(
+            detect(Agent::Antigravity, AGY_WORKING).state,
+            AgentState::Working
+        );
+    });
+}

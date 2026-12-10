@@ -116,3 +116,21 @@ region = "bottom_non_empty_lines(5)"
 visible_working = true
 line_regex = ['(?i)·\s*[1-9][0-9]*\s+task']
 
+# Antigravity CLI 1.5.28 draws nothing for its first seconds (3 s usually,
+# over 5 s on a busy machine), so the screen still ends with the shell line
+# that launched it. Text typed then is lost: agy takes input only once it has
+# drawn its input box between two rules above the footer with "ctx (N%)".
+# Without this rule such a screen would read idle and the agent would count
+# as ready. The rule leaves the state as it was, unknown since the agy process
+# was detected, and has the lowest priority, so any other agy screen decides.
+[[rules]]
+id = "startup_before_input_box"
+state = "unknown"
+priority = 1
+region = "bottom_non_empty_lines(6)"
+skip_state_update = true
+line_regex = ['(?:^|[\s/])agy(?:\s|$)']
+not = [
+  { line_regex = ['^\s*─{8,}'] },
+  { regex = ['ctx \([0-9]+%\)'] },
+]

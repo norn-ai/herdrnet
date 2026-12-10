@@ -1,0 +1,2 @@
+agy --settings '{"toolPermission":"always-proceed","trustedWorkspaces":["/tmp/agy-scratch-XSm7gC"]}'
+ /tmp/agy-scratch-XSm7gC  agy --settings '{"toolPermission":"always-proceed","trustedWorkspaces":["/tmp/agy-scratch-XSm7gC"]}'                   ✔  17:49:43

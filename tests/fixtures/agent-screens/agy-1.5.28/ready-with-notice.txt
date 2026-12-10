@@ -1,0 +1,17 @@
+agy --settings '{"toolPermission":"always-proceed","trustedWorkspaces":["/tmp/agy-scratch-XSm7gC"]}'
+ /tmp/agy-scratch-XSm7gC  agy --settings '{"toolPermission":"always-proceed","trustedWorkspaces":["/tmp/agy-scratch-XSm7gC"]}'                   ✔  17:49:43
+
+      ▄▀▀▄        Antigravity CLI 1.5.28
+     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (Medium)
+   ▄▀▀    ▀▀▄     /tmp/agy-scratch-XSm7gC
+  ▄▀▀      ▀▀▄
+
+
+ ┃ Auto is now the default agent mode
+ ┃ Press Shift+Tab to switch agent modes, or change Agent Mode in /config.
+ ┃ esc to dismiss
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Gemini 4 Neon (Medium) | 5h (16%) @20:07 | 7d (50%) @周日 06:07 | ctx (0%) 0

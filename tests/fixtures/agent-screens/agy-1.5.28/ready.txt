@@ -1,0 +1,13 @@
+agy --settings '{"toolPermission":"always-proceed","trustedWorkspaces":["/tmp/agy-scratch-XSm7gC"]}'
+ /tmp/agy-scratch-XSm7gC  agy --settings '{"toolPermission":"always-proceed","trustedWorkspaces":["/tmp/agy-scratch-XSm7gC"]}'                   ✔  17:49:43
+
+      ▄▀▀▄        Antigravity CLI 1.5.28
+     ▀▀▀▀▀▀       user@example.com
+    ▀▀▀▀▀▀▀▀      /tmp/agy-scratch-XSm7gC
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Gemini 4 Neon (Medium) | ctx (0%) 0

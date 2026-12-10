@@ -103,6 +103,20 @@ This repository is norn-ai/herdrnet, a fork of herdrdev/herdr. Machines that run
 - Before the first handoff on a machine, check how its server was started. If a service manager kills the whole process group or control group when the main process exits (for example a systemd unit with the default `KillMode`), a plain handoff closes every pane; first rehearse the handoff on a throwaway named session.
 - This fork's version string stays at the upstream version it is based on. Identify a build by its commit or checksum, not by `herdr --version`.
 
+### Agent detection rules
+
+Servers fetch detection rules from this repository, not from herdr.dev: `DEFAULT_CATALOG_URL` in `src/detect/manifest_update.rs` points at `distribution/agent-detection/index.toml` on `master` through raw.githubusercontent.com. Servers check at start and every 30 minutes, so a push to `master` that changes `distribution/agent-detection/` reaches every running server within about 30 minutes. Treat that push as a deploy.
+
+- agy (`antigravity.toml`) is maintained here. Never take upstream's agy changes.
+- Every other agent follows upstream: its bundled and published manifests stay byte-identical to upstream's, so a server that cached upstream's copy sees the same version with the same content. Any change to a published manifest needs a new `version`; a server rejects the same version with different content.
+
+Sync upstream's rule changes periodically by cherry-picking them:
+
+1. `git fetch upstream` (`https://github.com/herdrdev/herdr.git`), then list what differs: `git diff --stat master upstream/master -- src/detect/manifests distribution/agent-detection ':(exclude)**/antigravity.toml'`. Nothing listed means nothing to sync.
+2. Find the upstream commits behind those differences with `git log --reverse --format='%h %ad %s' --date=short upstream/master -- <differing files>`; the ones already taken carry `(cherry picked from commit <id>)` in this repository's log. Upstream sometimes rewrites history, so match by subject when an id is not found.
+3. Cherry-pick each one oldest first with `git cherry-pick -x`. When a commit also touches agy, use `-n`, restore the agy files with `git checkout HEAD -- src/detect/manifests/antigravity.toml distribution/agent-detection/antigravity.toml`, and say so in the message. When a rule change depends on engine code, take the engine change only if it is small and self-contained; otherwise skip the commit and leave that agent behind until it can be taken.
+4. Check: the `git diff` from step 1 prints nothing besides agents left behind in step 3, `python3 scripts/agent_detection_manifest_check.py --require-published` passes, and `cargo test --locked --bin herdr detect::` passes. Then push `master`.
+
 ## Maintainer Workflow
 
 This section applies only to verified maintainers as defined under Scope and

@@ -934,3 +934,42 @@ contains = ["active"]
 "#;
     assert!(parse_manifest(manifest).is_err());
 }
+
+/// The version of the agy manifest that machines running this fork cached
+/// from the upstream catalog on 2026-10-05. A cached catalog manifest that is
+/// not older than the bundled one replaces it, rules and all.
+const AGY_CATALOG_VERSION: &str = "2026.10.05.1";
+
+#[test]
+fn bundled_agy_manifest_is_newer_than_the_catalog_copy_machines_cached() {
+    with_manifest_dirs("agy-catalog-copy", || {
+        let path = crate::detect::manifest_update::remote_manifest_path(Agent::Antigravity);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+id = "agy"
+version = "{AGY_CATALOG_VERSION}"
+min_engine_version = 1
+
+[[rules]]
+id = "spinner_working"
+state = "working"
+region = "bottom_non_empty_lines(12)"
+line_regex = ['^\s*[⠁-⣿]+\s+\S']
+"#
+            ),
+        )
+        .unwrap();
+        reload_manifests();
+
+        let explain = explain(Agent::Antigravity, "");
+
+        assert!(
+            matches!(explain.source, Some(ManifestSource::Bundled)),
+            "the cached catalog copy {AGY_CATALOG_VERSION} replaced the bundled agy manifest {:?}",
+            explain.manifest_version
+        );
+    });
+}

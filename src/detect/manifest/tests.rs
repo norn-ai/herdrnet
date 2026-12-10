@@ -1013,3 +1013,42 @@ fn agy_does_not_read_idle_before_it_draws_its_input_box() {
         );
     });
 }
+
+const AGY_BACKGROUND_COMMAND_RUNNING: &str =
+    include_str!("../../../tests/fixtures/agent-screens/agy-1.5.28/background-command-running.txt");
+const AGY_BACKGROUND_COMMAND_FINISHED: &str = include_str!(
+    "../../../tests/fixtures/agent-screens/agy-1.5.28/background-command-finished.txt"
+);
+const AGY_BACKGROUND_TIMER_RUNNING: &str =
+    include_str!("../../../tests/fixtures/agent-screens/agy-1.5.28/background-timer-running.txt");
+const AGY_BACKGROUND_TIMER_FINISHED: &str =
+    include_str!("../../../tests/fixtures/agent-screens/agy-1.5.28/background-timer-finished.txt");
+
+#[test]
+fn agy_reads_working_while_a_background_task_runs() {
+    with_manifest_dirs("agy-background", || {
+        for (name, running, finished) in [
+            (
+                "command",
+                AGY_BACKGROUND_COMMAND_RUNNING,
+                AGY_BACKGROUND_COMMAND_FINISHED,
+            ),
+            (
+                "timer",
+                AGY_BACKGROUND_TIMER_RUNNING,
+                AGY_BACKGROUND_TIMER_FINISHED,
+            ),
+        ] {
+            assert_eq!(
+                detect(Agent::Antigravity, running).state,
+                AgentState::Working,
+                "{name} running"
+            );
+            assert_eq!(
+                detect(Agent::Antigravity, finished).state,
+                AgentState::Idle,
+                "{name} finished"
+            );
+        }
+    });
+}

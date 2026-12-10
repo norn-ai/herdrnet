@@ -1,0 +1,23 @@
+agy --settings '{"toolPermission":"always-proceed","trustedWorkspaces":["/tmp/agy-scratch-XSm7gC"]}'
+ /tmp/agy-scratch-XSm7gC  agy --settings '{"toolPermission":"always-proceed","trustedWorkspaces":["/tmp/agy-scratch-XSm7gC"]}'                   ✔  17:49:43
+
+      ▄▀▀▄        Antigravity CLI 1.5.28
+     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (Medium)
+   ▄▀▀    ▀▀▄     /tmp/agy-scratch-XSm7gC
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Run the shell command 'sleep 30 && echo finished' as a background command, wait for it to finish, and then reply with its output. Do not do anything else.
+
+○ Thought for 5.5s (Initial execution parameters target background process initiation via delayed wait thresholds. Re-evaluating timeout configurations to e...)
+● Running (sleep 30 && echo finished) (ctrl+o to expand)
+
+  Running sleep 30 && echo finished in the background; waiting for it to complete.
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ● [17:53:27] sleep 30 && echo finished running
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Gemini 4 Neon (Medium) | 5h (17%) @20:07 | 7d (50%) @周日 06:07 | ctx (2%) 13k

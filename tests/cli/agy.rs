@@ -5,6 +5,10 @@
 use super::harness::*;
 
 const READY: &str = include_str!("../fixtures/agent-screens/agy-1.5.28/ready.txt");
+const BACKGROUND_COMMAND_RUNNING: &str =
+    include_str!("../fixtures/agent-screens/agy-1.5.28/background-command-running.txt");
+const BACKGROUND_COMMAND_FINISHED: &str =
+    include_str!("../fixtures/agent-screens/agy-1.5.28/background-command-finished.txt");
 
 struct FakeAgy {
     bin: PathBuf,
@@ -18,7 +22,9 @@ struct FakeAgy {
 /// matters to Herdr. For `startup_seconds` it draws nothing, so the screen
 /// still shows the shell line that launched it, and it discards whatever was
 /// typed meanwhile, as agy loses a prompt typed before its input box is
-/// live. Then it draws agy's input box and records each line it reads.
+/// live. Then it draws agy's input box and records each line it reads; the
+/// line `background` draws agy's screen while a background command runs and
+/// `finish` the screen after that command finished.
 fn write_fake_agy(base: &Path, startup_seconds: u32) -> FakeAgy {
     use std::os::unix::fs::PermissionsExt;
 
@@ -34,6 +40,8 @@ fn write_fake_agy(base: &Path, startup_seconds: u32) -> FakeAgy {
         .collect::<Vec<_>>()
         .join("\n");
     fs::write(screens.join("ready.txt"), ready_box + "\n").unwrap();
+    fs::write(screens.join("running.txt"), BACKGROUND_COMMAND_RUNNING).unwrap();
+    fs::write(screens.join("finished.txt"), BACKGROUND_COMMAND_FINISHED).unwrap();
 
     let drawn = base.join("agy-drawn");
     let prompts = base.join("agy-prompts");
@@ -47,6 +55,10 @@ python3 -c 'import sys, termios; termios.tcflush(sys.stdin.fileno(), termios.TCI
 cat '{screens}/ready.txt'
 while IFS= read -r line; do
   printf '%s\n' "$line" >> '{prompts}'
+  case "$line" in
+    background) printf '\033[H\033[2J'; cat '{screens}/running.txt' ;;
+    finish) printf '\033[H\033[2J'; cat '{screens}/finished.txt' ;;
+  esac
 done
 "#,
         drawn = drawn.display(),
@@ -81,6 +93,13 @@ fn start_agy(socket_path: &Path, name: &str, cwd: &Path) -> serde_json::Value {
     )
 }
 
+fn agent_status(socket_path: &Path, name: &str) -> String {
+    run_cli_json(socket_path, &["agent", "get", name])["result"]["agent"]["agent_status"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
 fn prompts_read(fake: &FakeAgy) -> String {
     fs::read_to_string(&fake.prompts).unwrap_or_default()
 }
@@ -111,6 +130,51 @@ fn agent_start_reports_a_slow_agy_ready_only_once_its_input_box_is_drawn() {
         }),
         "the prompt sent right after agent start did not reach agy: {:?}",
         prompts_read(&fake)
+    );
+
+    cleanup_spawned_herdr(herdr, base);
+}
+
+#[test]
+fn agy_stays_working_while_its_background_command_runs() {
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let socket_path = runtime_dir.join("herdr.sock");
+    let fake = write_fake_agy(&base, 0);
+    let herdr = spawn_herdr_with_path(&config_home, &runtime_dir, &socket_path, Some(&fake.bin));
+    wait_for_socket(&socket_path, Duration::from_secs(5));
+    start_agy(&socket_path, "tester", &base);
+
+    run_cli_json(&socket_path, &["agent", "prompt", "tester", "background"]);
+    assert!(
+        wait_until(Duration::from_secs(5), Duration::from_millis(25), || {
+            prompts_read(&fake).contains("background")
+        }),
+        "agy did not get the prompt"
+    );
+    // The screen now shows "● [17:53:27] sleep 30 && echo finished running"
+    // under agy's input box, and nothing else changes on it.
+    let mut statuses = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        statuses.push(agent_status(&socket_path, "tester"));
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        statuses[statuses.len() / 2..]
+            .iter()
+            .all(|status| status == "working"),
+        "agy was not reported working while its background command ran: {statuses:?}"
+    );
+
+    run_cli_json(&socket_path, &["agent", "prompt", "tester", "finish"]);
+    assert!(
+        wait_until(Duration::from_secs(5), Duration::from_millis(50), || {
+            agent_status(&socket_path, "tester") == "done"
+        }),
+        "agy was not reported done once its background command finished: {}",
+        agent_status(&socket_path, "tester")
     );
 
     cleanup_spawned_herdr(herdr, base);

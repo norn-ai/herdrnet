@@ -64,7 +64,7 @@ Herdr 首先检测每个窗格的前台进程。之后,每个窗格有且只有�
 
 ## 检测清单
 
-内置清单打包在 Herdr 内部。Herdr 还会向 herdr.dev 检查远程清单更新,并自动应用有效的按智能体规则更新,不需要重启 Herdr。远程清单存放在 Herdr 的状态目录中。设置 `[update] manifest_check = false` 可以禁用后台远程清单检查。
+内置清单打包在 Herdr 内部。Herdr 还会检查 norn-ai/herdrnet 发布的清单目录里的远程清单更新,并自动应用有效的按智能体规则更新,不需要重启 Herdr。清单目录是这个仓库 `master` 分支上的 `distribution/agent-detection/`,通过 `https://raw.githubusercontent.com/norn-ai/herdrnet/master/distribution/agent-detection/index.toml` 读取;设置 `HERDR_AGENT_DETECTION_MANIFEST_CATALOG_URL` 可以改读别的清单目录。远程清单存放在 Herdr 的状态目录中。设置 `[update] manifest_check = false` 可以禁用后台远程清单检查。
 
 本地覆盖可以从平台配置目录替换远程或内置清单:
 

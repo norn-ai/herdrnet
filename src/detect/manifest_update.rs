@@ -13,7 +13,11 @@ use serde::{Deserialize, Serialize};
 use super::{agent_label, parse_agent_label, Agent};
 
 pub(crate) const MANIFEST_ENGINE_VERSION: u32 = 3;
-const DEFAULT_CATALOG_URL: &str = "https://herdr.dev/agent-detection/index.toml";
+// This fork keeps its own agent detection rules (agy differs from upstream),
+// so it serves its own catalog instead of herdr.dev's. Upstream rule changes
+// reach it by cherry-picking them into distribution/agent-detection.
+const DEFAULT_CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/norn-ai/herdrnet/master/distribution/agent-detection/index.toml";
 const CATALOG_URL_ENV: &str = "HERDR_AGENT_DETECTION_MANIFEST_CATALOG_URL";
 const MAX_FETCH_BYTES: usize = 256 * 1024;
 
@@ -633,6 +637,20 @@ contains = ["{contains}"]
         crate::detect::manifest::reload_manifests();
         let _ = fs::remove_dir_all(&dir);
         result
+    }
+
+    // Servers fetch the catalog straight from this repository's master branch,
+    // so pushing distribution/agent-detection to master is what publishes it.
+    #[test]
+    fn default_catalog_is_the_catalog_this_repository_publishes() {
+        let repository_file = DEFAULT_CATALOG_URL
+            .strip_prefix("https://raw.githubusercontent.com/norn-ai/herdrnet/master/")
+            .expect("default catalog should be served from this repository's master branch");
+
+        assert_eq!(repository_file, "distribution/agent-detection/index.toml");
+        assert!(Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(repository_file)
+            .is_file());
     }
 
     #[test]

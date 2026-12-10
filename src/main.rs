@@ -130,7 +130,8 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Check herdr.dev for new Herdr versions in the background.
 # version_check = true
 
-# Check herdr.dev for remote agent-detection manifest updates in the background.
+# Check the agent-detection catalog this fork publishes on GitHub for remote
+# manifest updates in the background.
 # manifest_check = true
 
 [keys]

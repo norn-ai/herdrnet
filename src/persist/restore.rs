@@ -700,10 +700,15 @@ fn restore_tab(
                     (Some(_), None) => {}
                     (None, _) => {}
                 }
+                // Only an agent carried over by a live handoff gets here; a
+                // restart resumes agents above. It keeps running, so its state
+                // is unknown until this server sees it. Reporting it idle
+                // would make an agent that still works look as if its turn
+                // ended once the restore counts as its state change.
                 if let Some(agent) = initial_restore_agent {
                     let _ = terminal.set_detected_state_with_screen_signals_at(
                         Some(agent),
-                        AgentState::Idle,
+                        AgentState::Unknown,
                         false,
                         false,
                         false,

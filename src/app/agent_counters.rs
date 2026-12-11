@@ -70,6 +70,23 @@ impl AppState {
         self.agent_calls
             .continue_call_ids_after(recorded.call_id.max(now));
     }
+
+    /// Counts a restore as a state change of every agent it brought back,
+    /// all with one new seq. A client compares an agent's state change seq
+    /// with the one the agent had before the handoff or restart, which this
+    /// server does not know, so each agent needs a seq above every earlier
+    /// one. The restore is no completed turn, so no agent gets a
+    /// `completion_seq`. Call it after `continue_agent_counters`.
+    pub(crate) fn count_restore_as_a_state_change_of_every_agent(&mut self) {
+        self.next_agent_state_change_seq += 1;
+        let seq = self.next_agent_state_change_seq;
+        for terminal in self.terminals.values_mut() {
+            if terminal.is_agent_terminal() {
+                terminal.last_agent_state_change_seq = Some(seq);
+                terminal.last_agent_completion_seq = None;
+            }
+        }
+    }
 }
 
 /// Makes the next value of `counter`, which holds the last value handed out,
@@ -138,6 +155,53 @@ mod tests {
         state.continue_agent_counters(Some(counters(NOW as u64 + 1_000)));
 
         assert_eq!(state.agent_counters(), counters(NOW as u64 + 5_000));
+    }
+
+    #[test]
+    fn a_restore_is_one_state_change_of_every_agent_and_no_completed_turn() {
+        crate::wall_clock::set_for_test(NOW);
+        let mut state = AppState::test_new();
+        let mut workspace = crate::workspace::Workspace::test_new("restored");
+        let agent_pane = workspace.tabs[0].root_pane;
+        let other_agent_pane = workspace.test_split(ratatui::layout::Direction::Horizontal);
+        let shell_pane = workspace.test_split(ratatui::layout::Direction::Vertical);
+        state.workspaces = vec![workspace];
+        state.ensure_test_terminals();
+        for pane in [agent_pane, other_agent_pane] {
+            let terminal = terminal_of(&mut state, pane);
+            terminal.set_detected_state(
+                Some(crate::detect::Agent::Claude),
+                crate::detect::AgentState::Idle,
+            );
+            terminal.last_agent_completion_seq = Some(7);
+        }
+        state.continue_agent_counters(None);
+
+        state.count_restore_as_a_state_change_of_every_agent();
+
+        let restore_seq = NOW as u64 + 1;
+        assert_eq!(state.agent_counters().state_change_seq, restore_seq);
+        for pane in [agent_pane, other_agent_pane] {
+            let terminal = terminal_of(&mut state, pane);
+            assert_eq!(terminal.last_agent_state_change_seq, Some(restore_seq));
+            assert_eq!(terminal.last_agent_completion_seq, None);
+        }
+        assert_eq!(
+            terminal_of(&mut state, shell_pane).last_agent_state_change_seq,
+            None
+        );
+    }
+
+    fn terminal_of(
+        state: &mut AppState,
+        pane: crate::layout::PaneId,
+    ) -> &mut crate::terminal::TerminalState {
+        let terminal_id = state.workspaces[0]
+            .pane_state(pane)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        state.terminals.get_mut(&terminal_id).unwrap()
     }
 
     #[test]

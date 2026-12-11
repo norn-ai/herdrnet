@@ -553,6 +553,7 @@ impl App {
         // whether or not a snapshot was saved. Test apps start them at zero.
         if policy.restore_session {
             state.continue_agent_counters(recorded_agent_counters);
+            state.count_restore_as_a_state_change_of_every_agent();
         }
 
         for ws_idx in 0..state.workspaces.len() {
@@ -698,6 +699,7 @@ impl App {
         app.restore_public_pane_aliases(public_pane_aliases);
         // Before the calls, which count their replies from the reply counter.
         app.state.continue_agent_counters(snapshot.agent_counters);
+        app.state.count_restore_as_a_state_change_of_every_agent();
         app.state
             .restore_agent_calls_after_handoff(agent_calls, Instant::now());
         app.seed_public_pane_aliases_from_launch_env(|child_pid| {

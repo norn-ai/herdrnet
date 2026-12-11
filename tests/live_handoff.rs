@@ -1683,6 +1683,12 @@ fn live_handoff_keeps_remote_answers_of_the_pane_agent() {
 
 /// Starts a fake pi agent in `pane_id` and waits until Herdr detects it.
 fn start_fake_pi(api_socket: &Path, base: &Path, pane_id: &str, name: &str) {
+    start_fake_pi_running(api_socket, base, pane_id, name, "/bin/sleep 30");
+}
+
+/// Starts a fake pi agent in `pane_id` that runs the shell commands `then`
+/// once started, and waits until Herdr detects it.
+fn start_fake_pi_running(api_socket: &Path, base: &Path, pane_id: &str, name: &str, then: &str) {
     use std::os::unix::fs::PermissionsExt;
 
     let started_marker = base.join(format!("{name}-started"));
@@ -1690,7 +1696,7 @@ fn start_fake_pi(api_socket: &Path, base: &Path, pane_id: &str, name: &str) {
     fs::write(
         &fake_pi,
         format!(
-            "#!/bin/sh\nexport HERDR_AGENT=pi\necho started > {}\n/bin/sleep 30\n:\n",
+            "#!/bin/sh\nexport HERDR_AGENT=pi\necho started > {}\n{then}\n:\n",
             started_marker.display()
         ),
     )
@@ -1838,6 +1844,57 @@ fn live_handoff_keeps_an_agent_call_and_delivers_its_notice() {
         serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
     );
     cleanup_test_base(&base);
+}
+
+/// Reports a state of the fake pi agent in `pane_id` through pi's own
+/// integration, with the native session the agent runs. A live handoff
+/// restores an agent that has a session the way it restores Claude Code and
+/// Codex.
+fn report_pi_session_state(
+    api_socket: &Path,
+    pane_id: &str,
+    session: &Path,
+    state: &str,
+    seq: u64,
+) {
+    if seq == 1 {
+        assert_ok(request(
+            api_socket,
+            serde_json::json!({
+                "id": "test:agent:session",
+                "method": "pane.report_agent_session",
+                "params": {
+                    "pane_id": pane_id,
+                    "source": "herdr:pi",
+                    "agent": "pi",
+                    "seq": 1,
+                    "agent_session_path": session,
+                    "session_start_source": "startup"
+                }
+            }),
+        ));
+    }
+    assert_ok(request(
+        api_socket,
+        serde_json::json!({
+            "id": "test:agent:report",
+            "method": "pane.report_agent",
+            "params": {
+                "pane_id": pane_id,
+                "source": "herdr:pi",
+                "agent": "pi",
+                "state": state,
+                "seq": seq + 1,
+                "agent_session_path": session
+            }
+        }),
+    ));
+    wait_for_agent(
+        api_socket,
+        pane_id,
+        "reported state was not applied",
+        |response| response["result"]["agent"]["agent_status"] == state,
+    );
 }
 
 /// What `agent.get` reports of the agent in `pane_id`.
@@ -1993,6 +2050,126 @@ fn live_handoff_hands_out_agent_seqs_above_those_of_the_previous_server() {
         ("reply seq", reply_before, reply_after),
         ("tool call seq", tool_call_before, tool_call_after),
     ]);
+
+    let _ = request(
+        &api_socket,
+        serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
+    );
+    cleanup_test_base(&base);
+}
+
+#[test]
+fn live_handoff_reports_restored_agents_above_their_state_change_seq_without_ending_a_turn() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("herdr.sock");
+    let state_home = base.join("state");
+    fs::create_dir_all(&base).unwrap();
+
+    let spawned = spawn_server_with_env(
+        &config_home,
+        &runtime_dir,
+        &api_socket,
+        &[("XDG_STATE_HOME", state_home.to_str().unwrap())],
+    );
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    register_runtime_dir(&runtime_dir);
+    let created = request(
+        &api_socket,
+        serde_json::json!({
+            "id": "test:workspace:create",
+            "method": "workspace.create",
+            "params": {"cwd": "/tmp", "focus": true}
+        }),
+    );
+    let idle = created["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let split = request(
+        &api_socket,
+        serde_json::json!({
+            "id": "test:pane:split",
+            "method": "pane.split",
+            "params": {"target_pane_id": idle, "direction": "right"}
+        }),
+    );
+    let busy = split["result"]["pane"]["pane_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("split failed: {split}"))
+        .to_string();
+
+    // One agent finishes its turn before the handoff and stays idle.
+    start_fake_pi(&api_socket, &base, &idle, "idle");
+    let idle_session = base.join("idle-session.jsonl");
+    report_pi_session_state(&api_socket, &idle, &idle_session, "working", 1);
+    report_pi_session_state(&api_socket, &idle, &idle_session, "idle", 2);
+    let idle_before = state_change_seq(&api_socket, &idle);
+
+    // The other takes input and is still working on it during the handoff;
+    // its screen shows that it works.
+    start_fake_pi_running(
+        &api_socket,
+        &base,
+        &busy,
+        "busy",
+        // A child process carries the agent's environment for detection.
+        "/bin/sh -c 'read line; echo Working...; exec /bin/sleep 30'",
+    );
+    let busy_session = base.join("busy-session.jsonl");
+    report_pi_session_state(&api_socket, &busy, &busy_session, "idle", 1);
+    let busy_input = state_change_seq(&api_socket, &busy);
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({
+            "id": "test:pane:input",
+            "method": "pane.send_input",
+            "params": {"pane_id": busy, "text": "go", "keys": ["Enter"]}
+        }),
+    ));
+    wait_for_output(&api_socket, &busy, "Working...");
+    report_pi_session_state(&api_socket, &busy, &busy_session, "working", 2);
+    let busy_before = state_change_seq(&api_socket, &busy);
+
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({"id":"test:handoff","method":"server.live_handoff","params":{}}),
+    ));
+    drop(spawned);
+    wait_for_api(&api_socket, Duration::from_secs(10));
+
+    // A client waits for idle and a state change seq above the one it
+    // recorded. Each agent must never report a seq below the one it had,
+    // the idle agent must end up idle above it, and the busy agent must not
+    // look idle above the seq recorded at its input while it still works.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let idle_agent = agent_info(&api_socket, &idle);
+        let busy_agent = agent_info(&api_socket, &busy);
+        for (agent, before) in [(&idle_agent, idle_before), (&busy_agent, busy_before)] {
+            if let Some(seq) = agent["state_change_seq"].as_u64() {
+                assert!(
+                    seq > before,
+                    "state change seq went from {before} to {seq}: {agent}"
+                );
+            }
+        }
+        let busy_seq = busy_agent["state_change_seq"].as_u64().unwrap_or(0);
+        assert!(
+            !(busy_agent["agent_status"] == "idle" && busy_seq > busy_input),
+            "the busy agent looks done: {busy_agent}"
+        );
+        if idle_agent["agent_status"] == "idle" && busy_agent["agent_status"] == "working" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "agents were not seen again: {idle_agent} {busy_agent}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
 
     let _ = request(
         &api_socket,

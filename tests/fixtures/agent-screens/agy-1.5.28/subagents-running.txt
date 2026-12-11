@@ -1,0 +1,26 @@
+agy --settings '{"toolPermission":"always-proceed","trustedWorkspaces":["/tmp/agy-scratch-Q1f7xW"]}'
+ /tmp/agy-scratch-Q1f7xW  agy --settings '{"toolPermission":"always-proceed","trustedWorkspaces":["/tmp/agy-scratch-Q1
+f7xW"]}'
+
+      ▄▀▀▄        Antigravity CLI 1.5.28
+     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (Medium)
+   ▄▀▀    ▀▀▄     /tmp/agy-scratch-Q1f7xW
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Start two subagents at the same time. Each subagent runs the shell command 'sleep 40' and then replies with the
+  single word ok. Do not wait for them: as soon as both are started, reply with the word started and end your turn.
+  When their replies arrive, answer with the single word finished. Do not do anything else.
+
+● Spawned 2 subagents (ctrl+o to expand)
+
+  started
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ● Agent(self: Sleeper Two) · Gemini 4 Neon  Generating · 20s
+  ● Agent(self: Sleeper One) · Gemini 4 Neon  Generating · 22s
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Gemini 4 Neon (Medium) | 5h (4%) @16:07 | 7d (53%) @周日 06:07 | ctx (2%) 14k

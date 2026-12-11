@@ -1176,3 +1176,37 @@ fn agy_reads_working_while_a_background_task_runs() {
         }
     });
 }
+
+const AGY_SUBAGENTS_RUNNING: &str =
+    include_str!("../../../tests/fixtures/agent-screens/agy-1.5.28/subagents-running.txt");
+const AGY_SUBAGENT_RUNNING_AFTER_REPLY: &str = include_str!(
+    "../../../tests/fixtures/agent-screens/agy-1.5.28/subagent-running-after-reply.txt"
+);
+const AGY_SUBAGENTS_FINISHED: &str =
+    include_str!("../../../tests/fixtures/agent-screens/agy-1.5.28/subagents-finished.txt");
+
+#[test]
+fn agy_reads_working_while_a_subagent_runs() {
+    with_manifest_dirs("agy-subagents", || {
+        // agy has ended its turn and drawn its prompt, and the only sign of
+        // the subagents it started is the panel under its input box.
+        for (name, screen) in [
+            ("two subagents running", AGY_SUBAGENTS_RUNNING),
+            (
+                "one subagent running after agy replied",
+                AGY_SUBAGENT_RUNNING_AFTER_REPLY,
+            ),
+        ] {
+            assert_eq!(
+                detect(Agent::Antigravity, screen).state,
+                AgentState::Working,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            detect(Agent::Antigravity, AGY_SUBAGENTS_FINISHED).state,
+            AgentState::Idle,
+            "subagents finished"
+        );
+    });
+}

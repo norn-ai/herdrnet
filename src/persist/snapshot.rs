@@ -31,6 +31,11 @@ pub struct SessionSnapshot {
     /// snapshots saved before it existed, which keep their layout fingerprint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_workspace_number: Option<usize>,
+    /// The last value of each counter that clients compare over time, so the
+    /// next server hands out greater ones. Absent from snapshots saved before
+    /// it existed; `capture` leaves it to the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_counters: Option<crate::app::agent_counters::AgentCounters>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -200,6 +205,8 @@ struct RawSessionSnapshot {
     collapsed_space_keys: std::collections::HashSet<String>,
     #[serde(default)]
     next_workspace_number: Option<usize>,
+    #[serde(default)]
+    agent_counters: Option<crate::app::agent_counters::AgentCounters>,
 }
 
 fn migrate_snapshot(raw: RawSessionSnapshot) -> Result<SessionSnapshot, String> {
@@ -216,6 +223,7 @@ fn migrate_snapshot(raw: RawSessionSnapshot) -> Result<SessionSnapshot, String> 
         sidebar_section_split: raw.sidebar_section_split,
         collapsed_space_keys: raw.collapsed_space_keys,
         next_workspace_number: raw.next_workspace_number,
+        agent_counters: raw.agent_counters,
     })
 }
 
@@ -288,6 +296,7 @@ pub fn capture(
         sidebar_section_split: None,
         collapsed_space_keys: std::collections::HashSet::new(),
         next_workspace_number: Some(crate::workspace::next_workspace_number()),
+        agent_counters: None,
     }
 }
 
@@ -430,6 +439,10 @@ pub(super) fn layout_fingerprint(snapshot: &SessionSnapshot) -> Option<String> {
     let mut value = serde_json::to_value(snapshot).ok()?;
     // Activity times change with every keystroke and are not layout.
     remove_pane_activity_times(&mut value);
+    // Neither are counters, which change with every agent event.
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("agent_counters");
+    }
     // Sets serialize as arrays; normalize their order as well as JSON object keys.
     let mut collapsed: Vec<_> = snapshot.collapsed_space_keys.iter().collect();
     collapsed.sort_unstable();
@@ -671,6 +684,46 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_session_keeps_the_agent_counters() {
+        let mut snapshot = parse_snapshot(include_str!(
+            "../../tests/fixtures/session/current-herdr-session.json"
+        ))
+        .unwrap();
+        assert_eq!(snapshot.agent_counters, None);
+        let counters = crate::app::agent_counters::AgentCounters {
+            state_change_seq: 3485,
+            reply_seq: 70,
+            request_id: 5,
+            tool_call_seq: 900,
+            call_id: 4,
+        };
+        snapshot.agent_counters = Some(counters);
+
+        let saved = serde_json::to_string(&snapshot).unwrap();
+
+        assert_eq!(
+            parse_snapshot(&saved).unwrap().agent_counters,
+            Some(counters)
+        );
+    }
+
+    #[test]
+    fn agent_counters_do_not_change_the_layout_fingerprint() {
+        let mut snapshot = parse_snapshot(include_str!(
+            "../../tests/fixtures/session/current-herdr-session.json"
+        ))
+        .unwrap();
+        let without_counters = layout_fingerprint(&snapshot);
+
+        snapshot.agent_counters = Some(crate::app::agent_counters::AgentCounters {
+            state_change_seq: 3485,
+            ..Default::default()
+        });
+
+        assert_eq!(layout_fingerprint(&snapshot), without_counters);
+    }
+
+    #[test]
     fn capture_records_the_workspace_id_counter() {
         let state = AppState::test_with_adversarial_identity_state();
 
@@ -715,6 +768,7 @@ mod tests {
             sidebar_section_split: Some(0.5),
             collapsed_space_keys: std::collections::HashSet::new(),
             next_workspace_number: None,
+            agent_counters: None,
         };
         let json = serde_json::to_string(&snap).unwrap();
         let restored = parse_snapshot(&json).unwrap();
@@ -806,6 +860,7 @@ mod tests {
             sidebar_section_split: Some(0.5),
             collapsed_space_keys: std::collections::HashSet::new(),
             next_workspace_number: None,
+            agent_counters: None,
             version: SNAPSHOT_VERSION,
         };
 
@@ -1475,6 +1530,7 @@ mod tests {
             sidebar_section_split: Some(0.5),
             collapsed_space_keys: std::collections::HashSet::new(),
             next_workspace_number: None,
+            agent_counters: None,
         };
 
         let json = serde_json::to_string(&snap).unwrap();

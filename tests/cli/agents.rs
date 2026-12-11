@@ -228,36 +228,45 @@ fn agent_replies_returns_final_replies_reported_by_the_claude_stop_hook() {
         run_cli_json(socket_path, &["agent", "get", &pane_id])["result"]["agent"]["reply_seq"]
             .as_u64()
     };
-    for (turn, text) in ["第一轮 **完成**", "second turn"].into_iter().enumerate() {
+    // Seqs continue those of earlier servers, so only their order is known.
+    let mut seqs = Vec::new();
+    for text in ["第一轮 **完成**", "second turn"] {
+        let previous = seqs.last().copied();
         assert!(run_cli(&socket_path, &["pane", "run", &pane_id, text])
             .status
             .success());
         assert!(
             wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
-                reply_seq(&socket_path) == Some(turn as u64 + 1)
+                reply_seq(&socket_path).is_some_and(|seq| previous.is_none_or(|last| seq > last))
             }),
             "reply {text:?} was not recorded"
         );
+        seqs.push(reply_seq(&socket_path).unwrap());
     }
+    let (first, second) = (seqs[0], seqs[1]);
+    assert_eq!(second, first + 1);
 
     let all = run_cli_json(&socket_path, &["agent", "replies", &pane_id]);
-    assert_eq!(all["result"]["agent"]["reply_seq"], 2);
+    assert_eq!(all["result"]["agent"]["reply_seq"], second);
     assert_eq!(
         all["result"]["replies"],
         serde_json::json!([
-            {"seq": 1, "text": "第一轮 **完成**", "truncated": false},
-            {"seq": 2, "text": "second turn", "truncated": false},
+            {"seq": first, "text": "第一轮 **完成**", "truncated": false},
+            {"seq": second, "text": "second turn", "truncated": false},
         ])
     );
     let after = run_cli_json(
         &socket_path,
-        &["agent", "replies", &pane_id, "--after", "1"],
+        &["agent", "replies", &pane_id, "--after", &first.to_string()],
     );
     assert_eq!(
         after["result"]["replies"],
-        serde_json::json!([{"seq": 2, "text": "second turn", "truncated": false}])
+        serde_json::json!([{"seq": second, "text": "second turn", "truncated": false}])
     );
-    let none = run_cli_json(&socket_path, &["agent", "replies", &pane_id, "--after=2"]);
+    let none = run_cli_json(
+        &socket_path,
+        &["agent", "replies", &pane_id, &format!("--after={second}")],
+    );
     assert_eq!(none["result"]["replies"], serde_json::json!([]));
 
     cleanup_spawned_herdr(herdr, base);
@@ -351,9 +360,10 @@ fn agent_tool_calls_returns_events_reported_by_the_claude_tool_hooks() {
     assert_eq!(empty["result"]["type"], "agent_tool_calls");
     assert_eq!(empty["result"]["tool_calls"], serde_json::json!([]));
 
-    let tool_call_seq = |socket_path: &Path| {
-        run_cli_json(socket_path, &["agent", "get", &pane_id])["result"]["agent"]["tool_call_seq"]
-            .as_u64()
+    let event_count = |socket_path: &Path| {
+        run_cli_json(socket_path, &["agent", "tool-calls", &pane_id])["result"]["tool_calls"]
+            .as_array()
+            .map_or(0, Vec::len)
     };
     for (call, description) in ["第一步 build", "second step"].into_iter().enumerate() {
         assert!(
@@ -363,26 +373,34 @@ fn agent_tool_calls_returns_events_reported_by_the_claude_tool_hooks() {
         );
         assert!(
             wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
-                tool_call_seq(&socket_path) == Some(call as u64 * 2 + 2)
+                event_count(&socket_path) == call * 2 + 2
             }),
             "tool call {description:?} was not recorded"
         );
     }
 
+    // Seqs continue those of earlier servers, so they are checked from the first.
     let all = run_cli_json(&socket_path, &["agent", "tool-calls", &pane_id]);
-    assert_eq!(all["result"]["agent"]["tool_call_seq"], 4);
+    let first = all["result"]["tool_calls"][0]["seq"].as_u64().unwrap();
+    assert_eq!(all["result"]["agent"]["tool_call_seq"], first + 3);
     assert_eq!(
         all["result"]["tool_calls"],
         serde_json::json!([
-            {"seq": 1, "tool_call_id": "toolu_1", "phase": "start", "tool_name": "Bash", "title": "第一步 build"},
-            {"seq": 2, "tool_call_id": "toolu_1", "phase": "end", "tool_name": "Bash", "title": "第一步 build"},
-            {"seq": 3, "tool_call_id": "toolu_2", "phase": "start", "tool_name": "Bash", "title": "second step"},
-            {"seq": 4, "tool_call_id": "toolu_2", "phase": "end", "tool_name": "Bash", "title": "second step", "failed": true},
+            {"seq": first, "tool_call_id": "toolu_1", "phase": "start", "tool_name": "Bash", "title": "第一步 build"},
+            {"seq": first + 1, "tool_call_id": "toolu_1", "phase": "end", "tool_name": "Bash", "title": "第一步 build"},
+            {"seq": first + 2, "tool_call_id": "toolu_2", "phase": "start", "tool_name": "Bash", "title": "second step"},
+            {"seq": first + 3, "tool_call_id": "toolu_2", "phase": "end", "tool_name": "Bash", "title": "second step", "failed": true},
         ])
     );
     let after = run_cli_json(
         &socket_path,
-        &["agent", "tool-calls", &pane_id, "--after", "3"],
+        &[
+            "agent",
+            "tool-calls",
+            &pane_id,
+            "--after",
+            &(first + 2).to_string(),
+        ],
     );
     let seqs: Vec<u64> = after["result"]["tool_calls"]
         .as_array()
@@ -390,10 +408,15 @@ fn agent_tool_calls_returns_events_reported_by_the_claude_tool_hooks() {
         .iter()
         .map(|event| event["seq"].as_u64().unwrap())
         .collect();
-    assert_eq!(seqs, [4]);
+    assert_eq!(seqs, [first + 3]);
     let none = run_cli_json(
         &socket_path,
-        &["agent", "tool-calls", &pane_id, "--after=4"],
+        &[
+            "agent",
+            "tool-calls",
+            &pane_id,
+            &format!("--after={}", first + 3),
+        ],
     );
     assert_eq!(none["result"]["tool_calls"], serde_json::json!([]));
 
@@ -506,6 +529,21 @@ impl FakeClaudeServer {
             .collect()
     }
 
+    /// Waits until exactly one request is pending and returns its id. Ids
+    /// continue those of earlier servers, so tests read them rather than
+    /// expect fixed numbers.
+    fn wait_for_one_pending_request(&self) -> u64 {
+        let mut pending = Vec::new();
+        assert!(
+            wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+                pending = self.pending_request_ids();
+                pending.len() == 1
+            }),
+            "no single pending request; last: {pending:?}"
+        );
+        pending[0]
+    }
+
     fn wait_for_pending_requests(&self, expected: &[u64]) {
         assert!(
             wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
@@ -576,19 +614,20 @@ fn agent_answer_reaches_the_hook_connection_waiting_on_the_request() {
             "timeout_ms": 600000,
         }),
     );
-    server.wait_for_pending_requests(&[1]);
+    let permission_id = server.wait_for_one_pending_request();
+    let permission_arg = permission_id.to_string();
 
     let agents = run_cli_json(socket_path, &["agent", "list"]);
     assert_eq!(
         agents["result"]["agents"][0]["request_ids"],
-        serde_json::json!([1])
+        serde_json::json!([permission_id])
     );
     let listed = run_cli_json(socket_path, &["agent", "requests", pane_id]);
     assert_eq!(listed["result"]["type"], "agent_requests");
     assert_eq!(
         listed["result"]["requests"],
         serde_json::json!([{
-            "id": 1,
+            "id": permission_id,
             "kind": "permission",
             "tool_name": "Bash",
             "description": "列出文件",
@@ -603,7 +642,7 @@ fn agent_answer_reaches_the_hook_connection_waiting_on_the_request() {
             "agent",
             "answer",
             pane_id,
-            "1",
+            &permission_arg,
             "--answers",
             r#"{"Which color?":["Red"]}"#,
         ],
@@ -621,7 +660,7 @@ fn agent_answer_reaches_the_hook_connection_waiting_on_the_request() {
             "agent",
             "answer",
             pane_id,
-            "1",
+            &permission_arg,
             "--decision=deny",
             "--message",
             "用户在飞书中拒绝了这次操作",
@@ -635,7 +674,7 @@ fn agent_answer_reaches_the_hook_connection_waiting_on_the_request() {
             "id": "hook-permission",
             "result": {
                 "type": "agent_request_answered",
-                "request_id": 1,
+                "request_id": permission_id,
                 "decision": "deny",
                 "message": "用户在飞书中拒绝了这次操作",
             },
@@ -655,14 +694,16 @@ fn agent_answer_reaches_the_hook_connection_waiting_on_the_request() {
             }],
         }),
     );
-    server.wait_for_pending_requests(&[2]);
+    let question_id = server.wait_for_one_pending_request();
+    let question_arg = question_id.to_string();
+    assert!(question_id > permission_id);
     run_cli_json(
         socket_path,
         &[
             "agent",
             "answer",
             pane_id,
-            "2",
+            &question_arg,
             "--answers",
             r#"{"Which color?":["Red","其他颜色"]}"#,
         ],
@@ -671,7 +712,7 @@ fn agent_answer_reaches_the_hook_connection_waiting_on_the_request() {
         read_request_outcome(&mut question_hook)["result"],
         serde_json::json!({
             "type": "agent_request_answered",
-            "request_id": 2,
+            "request_id": question_id,
             "answers": {"Which color?": ["Red", "其他颜色"]},
         })
     );
@@ -681,7 +722,7 @@ fn agent_answer_reaches_the_hook_connection_waiting_on_the_request() {
             "agent",
             "answer",
             pane_id,
-            "2",
+            &question_arg,
             "--answers",
             r#"{"Which color?":["Red"]}"#,
         ],
@@ -717,18 +758,21 @@ fn agent_request_reports_end_without_an_answer() {
 
     let started = Instant::now();
     let mut timed_out = server.report_request("hook-timeout", permission(300));
+    let outcome = read_request_outcome(&mut timed_out);
+    let timed_out_id = outcome["result"]["request_id"].as_u64().unwrap();
     assert_eq!(
-        read_request_outcome(&mut timed_out),
+        outcome,
         serde_json::json!({
             "id": "hook-timeout",
-            "result": {"type": "agent_request_ended", "request_id": 1, "reason": "timeout"},
+            "result": {"type": "agent_request_ended", "request_id": timed_out_id, "reason": "timeout"},
         })
     );
     assert!(started.elapsed() >= Duration::from_millis(300));
     assert!(server.pending_request_ids().is_empty());
 
     let disconnected = server.report_request("hook-disconnected", permission(600_000));
-    server.wait_for_pending_requests(&[2]);
+    let disconnected_id = server.wait_for_one_pending_request();
+    assert!(disconnected_id > timed_out_id);
     drop(disconnected);
     server.wait_for_pending_requests(&[]);
     let withdrawn = run_cli_error(
@@ -737,7 +781,7 @@ fn agent_request_reports_end_without_an_answer() {
             "agent",
             "answer",
             &server.pane_id,
-            "2",
+            &disconnected_id.to_string(),
             "--decision",
             "allow",
         ],
@@ -746,13 +790,13 @@ fn agent_request_reports_end_without_an_answer() {
 
     server.report_state("working");
     let mut turn = server.report_request("hook-turn", permission(600_000));
-    server.wait_for_pending_requests(&[3]);
+    let turn_id = server.wait_for_one_pending_request();
     server.report_state("blocked");
-    assert_eq!(server.pending_request_ids(), [3]);
+    assert_eq!(server.pending_request_ids(), [turn_id]);
     server.report_state("idle");
     assert_eq!(
         read_request_outcome(&mut turn)["result"],
-        serde_json::json!({"type": "agent_request_ended", "request_id": 3, "reason": "closed"})
+        serde_json::json!({"type": "agent_request_ended", "request_id": turn_id, "reason": "closed"})
     );
     assert!(server.pending_request_ids().is_empty());
 
@@ -786,13 +830,13 @@ fn pane_remote_answers_decides_whether_agent_requests_wait() {
     let agents = run_cli_json(socket_path, &["agent", "list"]);
     assert_eq!(agents["result"]["agents"][0]["remote_answers"], true);
     let mut waiting = server.report_request("hook-on", permission);
-    server.wait_for_pending_requests(&[1]);
+    let waiting_id = server.wait_for_one_pending_request();
 
     let disabled = server.remote_answers("off");
     assert!(disabled["result"]["pane"].get("remote_answers").is_none());
     assert_eq!(
         read_request_outcome(&mut waiting)["result"],
-        serde_json::json!({"type": "agent_request_ended", "request_id": 1, "reason": "closed"})
+        serde_json::json!({"type": "agent_request_ended", "request_id": waiting_id, "reason": "closed"})
     );
 
     let split = run_cli_json(
@@ -877,11 +921,11 @@ fn claude_permission_hook_prints_the_answer_given_with_herdr_agent_answer() {
     });
 
     let permission = spawn_claude_permission_hook(&server, &bash_request);
-    server.wait_for_pending_requests(&[1]);
+    let permission_id = server.wait_for_one_pending_request();
     assert_eq!(
         run_cli_json(socket_path, &["agent", "requests", pane_id])["result"]["requests"],
         serde_json::json!([{
-            "id": 1,
+            "id": permission_id,
             "kind": "permission",
             "tool_name": "Bash",
             "description": "试运行发布",
@@ -895,7 +939,7 @@ fn claude_permission_hook_prints_the_answer_given_with_herdr_agent_answer() {
             "agent",
             "answer",
             pane_id,
-            "1",
+            &permission_id.to_string(),
             "--decision",
             "allow_always",
         ],
@@ -925,14 +969,14 @@ fn claude_permission_hook_prints_the_answer_given_with_herdr_agent_answer() {
             "tool_input": {"questions": questions},
         }),
     );
-    server.wait_for_pending_requests(&[2]);
+    let question_id = server.wait_for_one_pending_request();
     run_cli_json(
         socket_path,
         &[
             "agent",
             "answer",
             pane_id,
-            "2",
+            &question_id.to_string(),
             "--answers",
             r#"{"Which color?":["Red","其他颜色"]}"#,
         ],
@@ -954,14 +998,14 @@ fn claude_permission_hook_prints_the_answer_given_with_herdr_agent_answer() {
     );
 
     let denied = spawn_claude_permission_hook(&server, &bash_request);
-    server.wait_for_pending_requests(&[3]);
+    let denied_id = server.wait_for_one_pending_request();
     run_cli_json(
         socket_path,
         &[
             "agent",
             "answer",
             pane_id,
-            "3",
+            &denied_id.to_string(),
             "--decision",
             "deny",
             "--message",
@@ -999,7 +1043,7 @@ fn killing_the_claude_permission_hook_withdraws_its_request() {
             "tool_input": {"command": "make deploy"},
         }),
     );
-    server.wait_for_pending_requests(&[1]);
+    server.wait_for_one_pending_request();
 
     hook.kill().unwrap();
     hook.wait().unwrap();

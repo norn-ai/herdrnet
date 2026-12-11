@@ -5,6 +5,7 @@
 
 pub(crate) mod actions;
 pub(crate) mod agent_calls;
+pub(crate) mod agent_counters;
 mod agent_resume;
 pub(crate) mod agent_view;
 mod agents;
@@ -384,6 +385,7 @@ impl App {
         let mut restored_terminals = std::collections::HashMap::new();
         let mut restored_terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
         let snapshot = policy.restore_session.then(crate::persist::load).flatten();
+        let recorded_agent_counters = snapshot.as_ref().and_then(|snap| snap.agent_counters);
         let session_writer = Arc::new(std::sync::Mutex::new(crate::persist::SessionWriter::new(
             policy.restore_session && snapshot.is_none(),
         )));
@@ -547,6 +549,11 @@ impl App {
 
         state.terminals = restored_terminals;
         state.normalize_restored_workspaces();
+        // A server that continues a saved session continues its counters too,
+        // whether or not a snapshot was saved. Test apps start them at zero.
+        if policy.restore_session {
+            state.continue_agent_counters(recorded_agent_counters);
+        }
 
         for ws_idx in 0..state.workspaces.len() {
             let cwd = state.workspaces[ws_idx]
@@ -689,6 +696,8 @@ impl App {
         app.state.terminals = terminals;
         app.terminal_runtimes = runtimes.into();
         app.restore_public_pane_aliases(public_pane_aliases);
+        // Before the calls, which count their replies from the reply counter.
+        app.state.continue_agent_counters(snapshot.agent_counters);
         app.state
             .restore_agent_calls_after_handoff(agent_calls, Instant::now());
         app.seed_public_pane_aliases_from_launch_env(|child_pid| {

@@ -557,6 +557,7 @@ mod tests {
             sidebar_section_split: None,
             collapsed_space_keys: Default::default(),
             next_workspace_number: None,
+            agent_counters: None,
         }
     }
 

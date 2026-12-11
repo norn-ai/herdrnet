@@ -1789,7 +1789,7 @@ fn live_handoff_keeps_an_agent_call_and_delivers_its_notice() {
         }),
     );
     assert_eq!(called["result"]["type"], "agent_called", "{called}");
-    assert_eq!(called["result"]["call_id"], 1, "{called}");
+    let call_id = called["result"]["call_id"].as_u64().unwrap();
     report_pi_state(&api_socket, &callee, "working", 2);
 
     assert_ok(request(
@@ -1818,7 +1818,8 @@ fn live_handoff_keeps_an_agent_call_and_delivers_its_notice() {
     ));
     report_pi_state(&api_socket, &caller, "idle", 2);
 
-    wait_for_output(&api_socket, &caller, "[herdr] call 1 finished");
+    // The pane wraps the long notice, so only its start is matched.
+    wait_for_output(&api_socket, &caller, &format!("[herdr] call {call_id}"));
     let replies = request(
         &api_socket,
         serde_json::json!({
@@ -1836,6 +1837,255 @@ fn live_handoff_keeps_an_agent_call_and_delivers_its_notice() {
         &api_socket,
         serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
     );
+    cleanup_test_base(&base);
+}
+
+/// What `agent.get` reports of the agent in `pane_id`.
+fn agent_info(api_socket: &Path, pane_id: &str) -> serde_json::Value {
+    let response = request(
+        api_socket,
+        serde_json::json!({
+            "id": "test:agent:get",
+            "method": "agent.get",
+            "params": {"target": pane_id}
+        }),
+    );
+    response["result"]["agent"].clone()
+}
+
+/// The seq of the latest state change of the agent in `pane_id`.
+fn state_change_seq(api_socket: &Path, pane_id: &str) -> u64 {
+    let agent = agent_info(api_socket, pane_id);
+    agent["state_change_seq"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("agent has no state change seq: {agent}"))
+}
+
+/// Reports a final reply of the fake pi agent in `pane_id` and returns the
+/// reply seq that Herdr handed out for it.
+fn report_pi_reply(api_socket: &Path, pane_id: &str, seq: u64) -> u64 {
+    assert_ok(request(
+        api_socket,
+        serde_json::json!({
+            "id": "test:agent:reply",
+            "method": "pane.report_agent_reply",
+            "params": {
+                "pane_id": pane_id,
+                "source": "herdr:pi",
+                "agent": "pi",
+                "seq": seq,
+                "text": format!("reply {seq}")
+            }
+        }),
+    ));
+    let agent = agent_info(api_socket, pane_id);
+    agent["reply_seq"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("reply was not recorded: {agent}"))
+}
+
+/// Reports the start of a tool call of the fake pi agent in `pane_id` and
+/// returns the tool call seq that Herdr handed out for it.
+fn report_pi_tool_call(api_socket: &Path, pane_id: &str, tool_call_id: &str) -> u64 {
+    assert_ok(request(
+        api_socket,
+        serde_json::json!({
+            "id": "test:agent:tool-call",
+            "method": "pane.report_agent_tool_call",
+            "params": {
+                "pane_id": pane_id,
+                "source": "herdr:pi",
+                "agent": "pi",
+                "tool_call_id": tool_call_id,
+                "phase": "start",
+                "tool_name": "bash"
+            }
+        }),
+    ));
+    let agent = agent_info(api_socket, pane_id);
+    agent["tool_call_seq"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("tool call was not recorded: {agent}"))
+}
+
+/// Has the idle agent in `callee` take a task from the agent in `caller`
+/// and returns the call id.
+fn call_agent(api_socket: &Path, caller: &str, callee: &str) -> u64 {
+    let called = request(
+        api_socket,
+        serde_json::json!({
+            "id": "test:agent:call",
+            "method": "agent.call",
+            "params": {"target": callee, "text": "count to three", "caller_pane_id": caller}
+        }),
+    );
+    called["result"]["call_id"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("call was not taken: {called}"))
+}
+
+/// Fails unless each value handed out after is above the one of the same
+/// name handed out before, and names every one that is not.
+fn assert_every_value_went_up(values: &[(&str, u64, u64)]) {
+    let backwards: Vec<String> = values
+        .iter()
+        .filter(|(_, before, after)| after <= before)
+        .map(|(name, before, after)| format!("{name} went from {before} to {after}"))
+        .collect();
+    assert!(backwards.is_empty(), "{}", backwards.join("; "));
+}
+
+#[test]
+fn live_handoff_hands_out_agent_seqs_above_those_of_the_previous_server() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("herdr.sock");
+    let state_home = base.join("state");
+    fs::create_dir_all(&base).unwrap();
+
+    let spawned = spawn_server_with_env(
+        &config_home,
+        &runtime_dir,
+        &api_socket,
+        &[("XDG_STATE_HOME", state_home.to_str().unwrap())],
+    );
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    register_runtime_dir(&runtime_dir);
+    let created = request(
+        &api_socket,
+        serde_json::json!({
+            "id": "test:workspace:create",
+            "method": "workspace.create",
+            "params": {"cwd": "/tmp", "focus": true}
+        }),
+    );
+    let pane = created["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    start_fake_pi(&api_socket, &base, &pane, "agent");
+    for (seq, state) in [(1, "working"), (2, "idle"), (3, "working"), (4, "idle")] {
+        report_pi_state(&api_socket, &pane, state, seq);
+    }
+    let state_change_before = state_change_seq(&api_socket, &pane);
+    report_pi_reply(&api_socket, &pane, 5);
+    let reply_before = report_pi_reply(&api_socket, &pane, 6);
+    report_pi_tool_call(&api_socket, &pane, "toolu_1");
+    let tool_call_before = report_pi_tool_call(&api_socket, &pane, "toolu_2");
+
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({"id":"test:handoff","method":"server.live_handoff","params":{}}),
+    ));
+    drop(spawned);
+    wait_for_api(&api_socket, Duration::from_secs(10));
+
+    // A client that recorded a value before the handoff waits for a greater
+    // one, so every value handed out afterwards must be above it.
+    report_pi_state(&api_socket, &pane, "working", 7);
+    let state_change_after = state_change_seq(&api_socket, &pane);
+    let reply_after = report_pi_reply(&api_socket, &pane, 8);
+    let tool_call_after = report_pi_tool_call(&api_socket, &pane, "toolu_3");
+    assert_every_value_went_up(&[
+        ("state change seq", state_change_before, state_change_after),
+        ("reply seq", reply_before, reply_after),
+        ("tool call seq", tool_call_before, tool_call_after),
+    ]);
+
+    let _ = request(
+        &api_socket,
+        serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
+    );
+    cleanup_test_base(&base);
+}
+
+#[test]
+fn a_restarted_server_hands_out_agent_seqs_and_call_ids_above_those_of_the_stopped_one() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("herdr.sock");
+    let state_home = base.join("state");
+    let extra_env = [("XDG_STATE_HOME", state_home.to_str().unwrap())];
+    fs::create_dir_all(&base).unwrap();
+
+    let mut spawned = spawn_server_with_env(&config_home, &runtime_dir, &api_socket, &extra_env);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    register_runtime_dir(&runtime_dir);
+    let created = request(
+        &api_socket,
+        serde_json::json!({
+            "id": "test:workspace:create",
+            "method": "workspace.create",
+            "params": {"cwd": "/tmp", "focus": true}
+        }),
+    );
+    let caller = created["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let split = request(
+        &api_socket,
+        serde_json::json!({
+            "id": "test:pane:split",
+            "method": "pane.split",
+            "params": {"target_pane_id": caller, "direction": "right"}
+        }),
+    );
+    let callee = split["result"]["pane"]["pane_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("split failed: {split}"))
+        .to_string();
+    start_fake_pi(&api_socket, &base, &caller, "caller");
+    start_fake_pi(&api_socket, &base, &callee, "callee");
+    report_pi_state(&api_socket, &caller, "working", 1);
+    for (seq, state) in [(1, "working"), (2, "idle"), (3, "working"), (4, "idle")] {
+        report_pi_state(&api_socket, &callee, state, seq);
+    }
+    let state_change_before = state_change_seq(&api_socket, &callee);
+    let call_before = call_agent(&api_socket, &caller, &callee);
+    report_pi_reply(&api_socket, &callee, 5);
+    let reply_before = report_pi_reply(&api_socket, &callee, 6);
+    report_pi_tool_call(&api_socket, &callee, "toolu_1");
+    let tool_call_before = report_pi_tool_call(&api_socket, &callee, "toolu_2");
+
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while spawned.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "server did not stop");
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(spawned);
+
+    let spawned = spawn_server_with_env(&config_home, &runtime_dir, &api_socket, &extra_env);
+    wait_for_api(&api_socket, Duration::from_secs(10));
+    start_fake_pi(&api_socket, &base, &caller, "caller-again");
+    start_fake_pi(&api_socket, &base, &callee, "callee-again");
+    report_pi_state(&api_socket, &caller, "working", 7);
+    report_pi_state(&api_socket, &callee, "working", 7);
+    let state_change_after = state_change_seq(&api_socket, &callee);
+    report_pi_state(&api_socket, &callee, "idle", 8);
+    let call_after = call_agent(&api_socket, &caller, &callee);
+    let reply_after = report_pi_reply(&api_socket, &callee, 9);
+    let tool_call_after = report_pi_tool_call(&api_socket, &callee, "toolu_3");
+    assert_every_value_went_up(&[
+        ("state change seq", state_change_before, state_change_after),
+        ("call id", call_before, call_after),
+        ("reply seq", reply_before, reply_after),
+        ("tool call seq", tool_call_before, tool_call_after),
+    ]);
+
+    let _ = request(
+        &api_socket,
+        serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
+    );
+    drop(spawned);
     cleanup_test_base(&base);
 }
 

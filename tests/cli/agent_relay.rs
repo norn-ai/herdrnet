@@ -994,7 +994,16 @@ fn a_relay_carries_hidden_helper_calls_notices_and_replies_between_two_servers()
         fs::read_to_string(&cpu2.pi_prompts)
     );
     let notice = notice.unwrap();
-    let command = "herdr agent replies reviewer@cpu1 --after 0";
+    // The notice points just before the reply that ended the call. Seqs
+    // continue those of earlier servers, so the reply's seq is read.
+    let reply_seq = run_cli_json(&cpu1.socket_path, &["agent", "get", pane])["result"]["agent"]
+        ["reply_seq"]
+        .as_u64()
+        .unwrap();
+    let command = format!(
+        "herdr agent replies reviewer@cpu1 --after {}",
+        reply_seq - 1
+    );
     assert_eq!(
         notice,
         format!(

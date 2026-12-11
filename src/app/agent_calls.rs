@@ -129,6 +129,16 @@ impl AgentCalls {
     fn is_empty(&self) -> bool {
         self.calls.is_empty() && self.notices.is_empty()
     }
+
+    /// The id of the latest call.
+    pub(crate) fn last_call_id(&self) -> u64 {
+        self.last_call_id
+    }
+
+    /// Makes every later call id greater than `id`.
+    pub(crate) fn continue_call_ids_after(&mut self, id: u64) {
+        self.last_call_id = self.last_call_id.max(id);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

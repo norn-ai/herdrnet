@@ -1,0 +1,43 @@
+{
+  "claude": {
+    "first": {"LABFIRST": ["18:26:25.734", "18:26:25.752", "18:26:25.668", "18:26:25.708"], "records": ["user", "assistant", "system", "system"], "tools": []},
+    "wait": {"LABFINISHED": ["18:29:00.200", "18:29:00.215", "18:29:00.119", "18:29:00.168"], "LABWAITING": ["18:26:58.070", "18:26:58.738", null, null], "records": ["user", "assistant", "assistant", "assistant", "user", "assistant", "system", "system"], "tools": [[32, "start", null, "18:26:58.631"], [32, "end", null, "18:28:59.109"]]},
+    "repeat": {"LABECHO": ["18:29:19.397", "18:29:19.865", "18:29:27.011", "18:29:27.070"], "records": ["user", "assistant", "assistant", "user", "assistant", "assistant", "user", "assistant", "system", "system"], "tools": [[48, "start", null, "18:29:19.762"], [48, "end", null, "18:29:22.799"], [55, "start", null, "18:29:24.236"], [55, "end", null, "18:29:26.267"]]},
+    "adjacent": {"LABECHO": ["18:29:47.133", "18:29:48.075", "18:29:47.970", "18:29:47.992"], "records": ["user", "assistant", "system", "system"], "tools": []},
+    "parallel": {"LABBATCH": ["18:30:06.915", "18:30:06.938", "18:30:06.850", "18:30:06.883"], "records": ["user", "assistant", "assistant", "assistant", "user", "user", "user", "assistant", "system", "system"], "tools": [[80, "start", null, "18:29:59.062"], [81, "start", null, "18:29:59.559"], [82, "start", null, "18:29:59.908"], [82, "end", true, "18:29:59.939"], [81, "end", null, "18:30:04.593"], [80, "end", null, "18:30:06.097"]]},
+    "plain": {"LABCHOICE": ["18:30:30.784", "18:30:30.841", "18:30:30.750", "18:30:30.762"], "records": ["user", "assistant", "system", "system"], "tools": []},
+    "structured": {"LABPICKED": ["18:30:56.770", "18:30:56.752", "18:30:56.679", "18:30:56.757"], "records": ["user", "assistant", "user", "assistant", "system", "system"], "tools": [[113, "start", null, "18:30:41.324"], [113, "end", null, "18:30:55.895"]]},
+    "cancel_progress": {"LABHALT": ["18:31:07.866", "18:31:07.998", null, null], "records": ["user", "assistant", "user"], "tools": []},
+    "cancel_tool": {"records": ["user", "assistant", "user", "user"], "tools": [[133, "start", null, "18:31:28.440"]]},
+    "cancel_question": {"records": ["user", "assistant", "user", "user"], "tools": [[141, "start", null, "18:31:50.476"]]},
+    "exits": [["18:26:06.538", 0, null], ["18:32:19.169", 1, "Killed"]]
+  },
+  "codex": {
+    "first": {"LABFIRST": ["18:26:26.882", "18:26:26.809", "18:26:26.849", "18:26:26.924"], "records": ["task_started", "UserMessage", "AgentMessage", "task_complete"], "tools": []},
+    "wait": {"LABFINISHED": ["18:29:01.427", "18:29:01.451", "18:29:01.483", "18:29:01.487"], "LABWAITING": ["18:26:58.089", "18:26:58.386", null, null], "records": ["task_started", "UserMessage", "AgentMessage", "CommandExecution", "AgentMessage", "task_complete"], "tools": [[37, "start", null, "18:26:59.546"], [37, "end", null, "18:28:59.683"]]},
+    "repeat": {"LABECHO": ["18:29:20.134", "18:29:20.293", "18:29:31.660", "18:29:31.734"], "records": ["task_started", "UserMessage", "AgentMessage", "CommandExecution", "AgentMessage", "CommandExecution", "AgentMessage", "task_complete"], "tools": [[53, "start", null, "18:29:20.368"], [53, "end", null, "18:29:23.496"], [60, "start", null, "18:29:25.813"], [60, "end", null, "18:29:27.939"]]},
+    "adjacent": {"LABECHO": ["18:29:47.416", "18:29:49.303", "18:29:49.334", "18:29:49.408"], "records": ["task_started", "UserMessage", "AgentMessage", "task_complete"], "tools": []},
+    "parallel": {"LABBATCH": ["18:30:09.379", "18:30:09.324", "18:30:09.362", "18:30:09.420"], "records": ["task_started", "UserMessage", "AgentMessage", "CommandExecution", "CommandExecution", "CommandExecution", "AgentMessage", "task_complete"], "tools": [[89, "start", null, "18:30:00.581"], [90, "start", null, "18:30:00.582"], [91, "start", null, "18:30:00.583"], [91, "end", null, "18:30:00.707"], [90, "end", null, "18:30:05.744"], [89, "end", null, "18:30:07.710"]]},
+    "plain": {"LABCHOICE": ["18:30:31.601", "18:30:31.571", "18:30:31.628", "18:30:31.776"], "records": ["task_started", "UserMessage", "AgentMessage", "task_complete"], "tools": []},
+    "structured": {"LABUNAVAILABLE": ["18:30:42.330", "18:30:42.335", "18:30:42.338", "18:30:42.434"], "records": ["task_started", "UserMessage", "Reasoning", "AgentMessage", "task_complete"], "tools": []},
+    "enabled_question": {"records": ["task_started", "UserMessage", "AgentMessage", "AgentMessage", "Reasoning", "Reasoning", "Reasoning", "Reasoning", "turn_aborted"], "tools": [[150, "start", null, "18:32:50.964"], [150, "end", null, "18:32:51.004"], [155, "start", null, "18:32:54.115"]]},
+    "cancel_progress": {"LABHALT": ["18:31:09.072", null, null, null], "records": ["task_started", "UserMessage", "turn_aborted"], "tools": []},
+    "cancel_tool": {"records": ["task_started", "UserMessage", "AgentMessage", "turn_aborted", "CommandExecution"], "tools": [[139, "start", null, "18:31:31.445"]]},
+    "exits": [["18:26:08.678", 0, null], ["18:32:36.032", 1, "Killed"], ["18:33:25.870", 0, null]]
+  },
+  "agy": {
+    "first": {"LABFIRST": ["18:26:33.413", "18:26:33.421", "18:26:33.432", "18:26:33.521"], "records": ["USER_INPUT", "SYSTEM_MESSAGE", "PLANNER_RESPONSE"], "tools": []},
+    "wait": {"LABFINISHED": ["18:29:15.589", "18:29:15.605", "18:29:15.630", "18:29:15.703"], "LABWAITING": ["18:27:06.430", "18:27:07.053", null, null], "records": ["USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "PLANNER_RESPONSE", "SYSTEM_MESSAGE", "PLANNER_RESPONSE"], "tools": [[44, "end", null, "18:29:07.048"]]},
+    "repeat": {"LABECHO": ["18:29:27.507", "18:29:28.055", "18:29:46.045", "18:29:46.070"], "records": ["USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "PLANNER_RESPONSE", "GENERIC", "PLANNER_RESPONSE"], "tools": [[66, "end", null, "18:29:31.067"], [68, "end", null, "18:29:40.836"]]},
+    "adjacent": {"LABECHO": ["18:29:47.242", "18:29:56.219", "18:29:56.236", "18:29:56.321"], "records": ["USER_INPUT", "PLANNER_RESPONSE"], "tools": []},
+    "parallel": {"LABBATCH": ["18:30:28.684", "18:30:28.697", "18:30:28.698", "18:30:28.730"], "records": ["USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "GENERIC", "GENERIC", "PLANNER_RESPONSE"], "tools": [[99, "end", null, "18:30:18.279"], [100, "end", null, "18:30:23.318"], [101, "end", null, "18:30:23.354"]]},
+    "plain": {"LABCHOICE": ["18:30:38.141", "18:30:38.220", "18:30:38.220", "18:30:38.269"], "records": ["USER_INPUT", "PLANNER_RESPONSE"], "tools": []},
+    "structured": {"LABPICKED": ["18:31:01.159", "18:31:01.121", "18:31:01.123", "18:31:01.222"], "records": ["USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "PLANNER_RESPONSE"], "tools": [[118, "end", null, "18:30:55.874"]]},
+    "cancel_progress": {"LABHALT": ["18:31:15.105", "18:31:15.137", null, null], "records": ["USER_INPUT", "PLANNER_RESPONSE"], "tools": []},
+    "cancel_tool": {"records": ["USER_INPUT", "PLANNER_RESPONSE", "GENERIC"], "tools": []},
+    "cancel_question": {"records": ["USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "PLANNER_RESPONSE"], "tools": [[146, "end", null, "18:32:04.455"]]},
+    "fault": {"LABEARLY": ["18:32:52.540", "18:32:52.494", "18:32:52.500", "18:32:52.535"], "records": ["USER_INPUT", "SYSTEM_MESSAGE", "PLANNER_RESPONSE"], "tools": []},
+    "recognize": {"LABAFTER": ["18:33:07.667", "18:33:07.721", "18:33:07.715", "18:33:07.753"], "records": ["USER_INPUT", "PLANNER_RESPONSE"], "tools": []},
+    "exits": [["18:26:06.826", 0, null], ["18:32:20.294", 0, null], ["18:33:22.900", 1, "Killed"]]
+  }
+}

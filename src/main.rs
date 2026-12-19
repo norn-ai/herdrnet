@@ -59,6 +59,8 @@ mod terminal_effects;
 mod terminal_modes;
 mod terminal_notify;
 mod terminal_theme;
+#[cfg(test)]
+mod transcript;
 mod ui;
 mod update;
 mod wall_clock;

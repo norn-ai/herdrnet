@@ -3692,6 +3692,50 @@ mod tests {
     }
 
     #[test]
+    fn transcript_first_session_keeps_matching_first_reply_only() {
+        for (agent, label, source) in [
+            (Agent::Claude, "claude", "herdr:claude"),
+            (Agent::Codex, "codex", "herdr:codex"),
+            (Agent::Antigravity, "agy", "herdr:antigravity_cli"),
+        ] {
+            for id in ["main", "other"] {
+                let mut app = app_with_workspaces(&["one"]);
+                let pane_id = app.workspaces[0].tabs[0].root_pane;
+                app.handle_app_event(state_changed(pane_id, Some(agent), AgentState::Working));
+                assert_eq!(
+                    app.record_agent_reply(
+                        pane_id,
+                        crate::terminal::agent_replies::AgentReplyReport {
+                            source: source.into(),
+                            agent_label: label.into(),
+                            seq: Some(1),
+                            agent_session_id: Some(id.into()),
+                            text: "first".into(),
+                            truncated: false
+                        }
+                    ),
+                    Some(1)
+                );
+                app.handle_app_event(AppEvent::AgentSessionReported {
+                    pane_id,
+                    source: source.into(),
+                    agent_label: label.into(),
+                    seq: Some(2),
+                    session_ref: crate::agent_resume::AgentSessionRef::id("main"),
+                    session_start_source: Some("resume".into()),
+                    background_work_pending: None,
+                });
+                assert_eq!(
+                    latest_reply_seq(&app, 0, pane_id),
+                    (id == "main").then_some(1),
+                    "{label}: {id}"
+                );
+                app.assert_invariants_for_test();
+            }
+        }
+    }
+
+    #[test]
     fn agent_replies_clear_when_the_session_changes() {
         let mut app = app_with_workspaces(&["one"]);
         let pane_id = app.workspaces[0].tabs[0].root_pane;

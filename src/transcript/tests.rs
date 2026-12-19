@@ -1,0 +1,304 @@
+use super::*;
+use serde_json::json;
+use std::io::Cursor;
+
+fn event(payload: Value) -> Value {
+    json!({"timestamp":"2026-01-01T00:00:00Z","type":"event_msg","payload":payload})
+}
+fn item(turn: &str, body: Value) -> Value {
+    event(
+        json!({"type":"item_completed","thread_id":"main","turn_id":turn,"completed_at_ms":1100,"item":body}),
+    )
+}
+fn message(turn: &str, id: &str, phase: &str, text: &str) -> Value {
+    item(
+        turn,
+        json!({"type":"AgentMessage","id":id,"phase":phase,"content":[{"type":"Text","text":text}]}),
+    )
+}
+fn start(turn: &str) -> Vec<Value> {
+    vec![
+        event(json!({"type":"task_started","turn_id":turn,"started_at":1})),
+        item(
+            turn,
+            json!({"type":"UserMessage","id":format!("input-{turn}"),"content":[{"type":"text","text":"sample"}]}),
+        ),
+    ]
+}
+fn codex() -> Vec<Value> {
+    let mut rows = vec![
+        json!({"type":"session_meta","payload":{"id":"main","session_id":"main","source":"cli","thread_source":"user","originator":"codex-tui","cli_version":"0.177.4"}}),
+    ];
+    rows.extend(start("one"));
+    rows
+}
+fn complete(turn: &str, text: &str) -> Value {
+    event(json!({"type":"task_complete","turn_id":turn,"last_agent_message":text}))
+}
+fn lines(rows: &[Value]) -> String {
+    rows.iter().map(|r| format!("{r}\n")).collect()
+}
+fn replay(cli: &str, rows: &[Value]) -> Reader {
+    let mut r = Reader::new(cli, "main", 0);
+    for _ in 0..2 {
+        r.poll(Cursor::new(lines(rows)), false, false)
+    }
+    assert!(!json!(r.events).to_string().contains("private"));
+    r
+}
+fn of(r: &Reader, kind: &str) -> Vec<Value> {
+    r.events
+        .iter()
+        .filter(|x| x["type"] == kind)
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn long_wait_and_async_notice_before_stop() {
+    let mut rows = codex();
+    let mut notice = message("one", "b", "final_answer", "Choose?");
+    notice["payload"]["item"]["delivery"] = json!("async");
+    rows.extend([
+        item(
+            "one",
+            json!({"type":"Reasoning","id":"r","raw_content":"private"}),
+        ),
+        json!({"type":"response_item","payload":{"text":"private"}}),
+        message("one", "a", "commentary", "waiting"),
+        notice,
+        message("one", "c", "final_answer", "later"),
+    ]);
+    let mut r = replay("codex", &rows);
+    let progress = of(&r, "reply");
+    assert_eq!(progress.len(), 2);
+    assert!(progress.iter().all(|e| e["phase"] == "progress"));
+    assert!(of(&r, "turn.ended").is_empty() && of(&r, "opened").is_empty());
+    rows.push(complete("one", "later"));
+    r.poll(Cursor::new(lines(&rows)), true, false);
+    assert!(of(&r, "turn.ended").is_empty());
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert_eq!(of(&r, "reply")[2]["phase"], "final");
+    assert_eq!(of(&r, "turn.ended").len(), 1);
+}
+#[test]
+fn four_equal_messages_keep_distinct_ids_across_resume_and_adjacent_turn() {
+    let mut rows = codex();
+    for id in ["a", "b", "c"] {
+        rows.push(message(
+            "one",
+            id,
+            if id == "c" {
+                "final_answer"
+            } else {
+                "commentary"
+            },
+            "Why?",
+        ));
+    }
+    rows.push(complete("one", "Why?"));
+    rows.extend(start("two"));
+    rows.extend([
+        message("two", "d", "final_answer", "Why?"),
+        complete("two", "Why?"),
+    ]);
+    let r = replay("codex", &rows);
+    assert_eq!(
+        of(&r, "reply")
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["a", "b", "c", "d"]
+    );
+    assert_eq!(of(&r, "turn.ended").len(), 2);
+}
+#[test]
+fn parallel_commands_preserve_failure_and_missing_start() {
+    let mut rows = codex();
+    for (id, start, end, code) in [
+        ("a", Some(1), 7, 0),
+        ("b", Some(2), 8, 0),
+        ("c", None, 9, 1),
+    ] {
+        let mut e = item(
+            "one",
+            json!({"type":"CommandExecution","id":id,"status":if code==0{"completed"}else{"failed"},"exit_code":code,"command":"private","aggregated_output":"private"}),
+        );
+        e["payload"]["started_at_ms"] = json!(start);
+        e["payload"]["completed_at_ms"] = json!(end);
+        rows.push(e);
+    }
+    let tools = of(&replay("codex", &rows), "tool");
+    assert_eq!(tools.len(), 3);
+    assert_eq!(tools[1]["started_at_ms"], 2);
+    assert!(tools[2]["started_at_ms"].is_null());
+    assert_eq!(tools[2]["result"], "failed");
+}
+#[test]
+fn cancellation_at_screen_tool_or_question_and_exit_are_distinct() {
+    for point in ["screen", "tool", "question"] {
+        let mut rows = codex();
+        if point == "tool" {
+            rows.push(message("one", "a", "commentary", "waiting"));
+        }
+        if point == "question" {
+            let mut q = message("one", "q", "final_answer", "Which?");
+            q["payload"]["item"]["delivery"] = json!("async");
+            rows.push(q);
+        }
+        rows.push(event(
+            json!({"type":"turn_aborted","turn_id":"one","reason":"interrupted"}),
+        ));
+        let mut r = replay("codex", &rows);
+        r.exit();
+        assert_eq!(of(&r, "turn.ended")[0]["reason"], "cancelled");
+        assert_eq!(of(&r, "reply").len(), usize::from(point != "screen"));
+        assert!(of(&r, "exited").is_empty());
+    }
+}
+#[test]
+fn partial_line_version_and_child_do_not_publish() {
+    let mut rows = codex();
+    rows.push(message("one", "a", "commentary", "waiting"));
+    let mut r = Reader::new("codex", "main", 0);
+    r.poll(Cursor::new(lines(&rows).trim_end()), false, false);
+    assert!(of(&r, "reply").is_empty());
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert_eq!(of(&r, "reply").len(), 1);
+    for key in ["cli_version", "source", "id"] {
+        let mut bad = rows.clone();
+        bad[0]["payload"][key] = json!("other");
+        let r = replay("codex", &bad);
+        assert!(r.paused.is_some() && of(&r, "reply").is_empty());
+    }
+}
+
+fn candidate_rows(cli: &str) -> Vec<Value> {
+    let mut rows = vec![if cli == "claude" {
+        json!({"type":"user","sessionId":"main","uuid":"input","isSidechain":false,"promptSource":"typed","message":{"role":"user","content":"sample"}})
+    } else {
+        json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":0,"content":"sample"})
+    }];
+    for i in 1..=4 {
+        let text = if i == 4 { "Choose?" } else { "waiting" };
+        if cli == "claude" {
+            rows.push(json!({"type":"assistant","sessionId":"main","uuid":format!("r{i}"),"isSidechain":false,"apiBlockIndex":0,"message":{"id":format!("m{i}"),"role":"assistant","model":"sample","stop_reason":if i<3{"tool_use"}else{"end_turn"},"content":[{"type":"text","text":text}]}}));
+            if i < 3 {
+                rows.push(json!({"type":"assistant","sessionId":"main","uuid":format!("t{i}"),"isSidechain":false,"apiBlockIndex":1,"message":{"id":format!("m{i}"),"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":format!("call{i}"),"name":"AskUserQuestion","input":{"question":"private"}}]}}));
+            }
+        } else {
+            rows.push(json!({"type":"PLANNER_RESPONSE","step_index":i,"source":"MODEL","status":"DONE","created_at":"2026-01-01T00:00:00Z","content":text,"thinking":"private","tool_calls":if i<3{json!([{"name":"ask_question","arguments":"private"}])}else{json!([])}}));
+        }
+    }
+    rows
+}
+#[test]
+fn same_shape_hidden_mixed_and_background_candidates_stay_private() {
+    for cli in ["claude", "agy"] {
+        let mut rows = candidate_rows(cli);
+        let mut r = Reader::new(cli, "main", 0);
+        r.poll(Cursor::new(lines(&rows)), false, true);
+        assert_eq!(r.candidates, 4, "{cli}");
+        assert_eq!(r.paused, Some("visibility_unverified"));
+        assert!(r.events.is_empty());
+        if cli == "agy" {
+            rows[0]["type"] = json!("SYSTEM_MESSAGE");
+        } else {
+            for row in &mut rows {
+                row["isSidechain"] = json!(true);
+            }
+        }
+        assert_eq!(replay(cli, &rows).candidates, 0);
+    }
+}
+#[test]
+fn capability_method_is_read_only_and_decodable() {
+    serde_json::from_value::<crate::api::schema::Request>(
+        json!({"id":"test","method":"agent.events.info","params":{}}),
+    )
+    .unwrap();
+}
+
+// First observations per marker within each experiment in UTC (screen, complete
+// line, reply hook, legacy read). Screens may still show the prior turn.
+// Tool tuples are hook call id, phase, explicit failure, receive time.
+// Exit tuples are log time, code and signal, never inferred from pane.exited.
+#[test]
+fn seven_experiments_per_cli() {
+    let samples: Value = serde_json::from_str(include_str!("observations.json")).unwrap();
+    for cli in ["claude", "agy", "codex"] {
+        let sample = &samples[cli];
+        for stage in [
+            "first",
+            "wait",
+            "repeat",
+            "adjacent",
+            "parallel",
+            "plain",
+            "structured",
+            "cancel_progress",
+            "cancel_tool",
+            if cli == "codex" {
+                "enabled_question"
+            } else {
+                "cancel_question"
+            },
+        ] {
+            assert!(
+                !sample[stage]["records"].as_array().unwrap().is_empty(),
+                "{cli} {stage}"
+            );
+        }
+        let waiting = &sample["wait"]["LABWAITING"];
+        assert!(
+            waiting[0].as_str() < waiting[1].as_str()
+                && waiting[1].as_str() < sample["wait"]["LABFINISHED"][2].as_str()
+        );
+        assert!(waiting[2].is_null() && waiting[3].is_null());
+        let tools = sample["parallel"]["tools"].as_array().unwrap();
+        assert_eq!(
+            tools.iter().filter(|t| t[1] == "start").count(),
+            if cli == "agy" { 0 } else { 3 }
+        );
+        assert_eq!(tools.iter().any(|t| t[2] == true), cli == "claude");
+        let exits = sample["exits"].as_array().unwrap();
+        assert!(exits.iter().any(|e| e[1] == 0) && exits.iter().any(|e| e[2] == "Killed"));
+        for _ in exits {
+            let mut r = if cli == "codex" {
+                replay(cli, &codex())
+            } else {
+                replay(cli, &candidate_rows(cli))
+            };
+            r.exit();
+            r.exit();
+            assert_eq!(of(&r, "exited").len(), 1, "{cli}");
+            assert!(of(&r, "turn.ended").is_empty());
+        }
+    }
+}
+#[test]
+fn cancelled_step_or_quoted_interrupt_cannot_end_a_turn() {
+    for cli in ["claude", "agy"] {
+        for point in ["progress", "tool", "question"] {
+            let mut rows = candidate_rows(cli);
+            if cli == "agy" {
+                rows.push(json!({"type":if point=="progress"{"PLANNER_RESPONSE"}else{"GENERIC"},"step_index":5,"status":"CANCELED","source":"MODEL","content":"private"}));
+                if point == "question" {
+                    rows.push(json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":6,"status":"DONE","content":"continuing"}));
+                }
+            } else {
+                rows.push(json!({"type":"user","isSidechain":false,"sessionId":"main","uuid":"quote","promptSource":"typed","message":{"role":"user","content":"[Request interrupted by user]"}}));
+            }
+            let r = replay(cli, &rows);
+            assert_eq!(
+                r.candidates,
+                if cli == "agy" && point == "question" {
+                    5
+                } else {
+                    4
+                }
+            );
+            assert!(r.events.is_empty());
+        }
+    }
+}

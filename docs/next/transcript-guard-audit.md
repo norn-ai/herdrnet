@@ -5,10 +5,10 @@ The original Linux audit covered 342 single changes. Follow-up experiments are l
 Run the baseline with inherited HERDR_* variables unset.
 
 ```sh
-cargo test --locked --bin herdr -- transcript agent_replies_clear_when_the_session_changes
+cargo nextest run --locked --bin herdr -E 'test(transcript) | test(agent_replies_clear_when_the_session_changes)'
 ```
 
-For each row, remove the indicated predicate or bypass only its rejection path in an isolated copy. Run the named test with `cargo test --locked --bin herdr TEST_NAME` and restore the predicate before the next run. For a projection, substitute the indicated field or include the raw record. Require an assertion failure. Compilation errors and timeouts do not count.
+For each row, remove the indicated predicate or bypass only its rejection path in an isolated copy. Run the named test with `cargo nextest run --locked --bin herdr TEST_NAME` and restore the predicate before the next run. For a projection, substitute the indicated field or include the raw record. Require an assertion failure. Compilation errors and timeouts do not count.
 
 The audit compiled the Linux and parser variants separately using the production modules and their focused tests. The application variants used copies of the affected functions in a separate test binary, selecting one changed body per process. The final suite ran against the normal checkout. An initial malformed JSON substitution produced the same invalid-record error via the object check. M17 instead skipped the invalid line to exercise the actual failure boundary.
 
@@ -517,3 +517,19 @@ All 11 additional mutations failed `agy_ambiguous_values_cannot_hide_launch_mode
 | B7 | Consume the ambiguous -p after -i without checking it |
 | B8–B10 | Reject --remote-control, allow the standalone remote-control command, reject --remote-control=true |
 | B11 | Restore the old arity parser and refuse dash-prefixed values. The assertion for `--model --conversation acp` fails |
+
+### Claude history exclusions and same-process agy tests
+
+All 22 single changes below compiled and failed assertions. H1–H18 bypassed just one check for just one source at a time. A missing UUID was tested by removing the field entirely. H19–H20 also check the diagnostic version because the live input handler independently rejects old timestamps and can mask an incorrect route.
+
+| Local IDs | Independent changes in order | Failing test |
+| --- | --- | --- |
+| H1–H6 | For an unmarked historical row, allow isMeta, isCompactSummary, isAbortedMidStream, isApiErrorMessage, absent UUID or interruptedMessageId | `historical_claude_rows_require_uuid_and_all_exclusions` |
+| H7–H12 | Repeat H1–H6 for typed history | `historical_claude_rows_require_uuid_and_all_exclusions` |
+| H13–H18 | Repeat H1–H6 for queued history | `historical_claude_rows_require_uuid_and_all_exclusions` |
+| H19–H20 | Route historical typed or queued input through the live branch | `historical_claude_rows_require_uuid_and_all_exclusions` |
+| H21–H22 | Share synthetic agy commands or successful probe samples between test threads | `agy_help_tracks_launcher_and_process_updates` |
+
+Production workers share both caches. Unit tests scope both to the test thread. The second thread starts with the original capability list and probes the same launcher independently. The registration test still compares the entire capability response before registration and after removal.
+
+The prior same-process parallel run failed five times in six attempts when the agy fixture changed the registration response. After isolation, all six runs passed all 142 selected tests. A separate 12-thread stress run of 11 tests covering agy help, path checks, registration and concurrent forks passed 30 consecutive times. The nextest commands above also passed.

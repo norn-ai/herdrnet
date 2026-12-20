@@ -889,39 +889,50 @@ pub(crate) fn owned_transcript(
 
 // Seed the declaration before the first registration. Never discard known
 // exclusions when an update removes commands or old processes stay alive.
-static AGY_SUBCOMMANDS: std::sync::LazyLock<std::sync::RwLock<std::collections::BTreeSet<String>>> =
-    std::sync::LazyLock::new(|| {
-        std::sync::RwLock::new(
+type AgySubcommands = std::sync::RwLock<std::collections::BTreeSet<String>>;
+
+fn with_agy_subcommands<T>(use_commands: impl FnOnce(&AgySubcommands) -> T) -> T {
+    fn initial() -> AgySubcommands {
+        AgySubcommands::new(
             include_str!("agy-subcommands.txt")
                 .lines()
                 .map(String::from)
                 .collect(),
         )
-    });
+    }
+    #[cfg(not(test))]
+    {
+        static COMMANDS: std::sync::LazyLock<AgySubcommands> = std::sync::LazyLock::new(initial);
+        use_commands(&COMMANDS)
+    }
+    // Each libtest thread owns its synthetic CLI installation. Its help
+    // output must never change another test's capability response.
+    #[cfg(test)]
+    {
+        thread_local! { static COMMANDS: AgySubcommands = initial(); }
+        COMMANDS.with(use_commands)
+    }
+}
 
 pub(crate) fn agy_excluded_launch_modes() -> Vec<String> {
-    [
-        "-p",
-        "--p",
-        "-print",
-        "--print",
-        "-prompt",
-        "--prompt",
-        "-hub",
-        "--hub",
-        "-remote-agent",
-        "--remote-agent",
-    ]
-    .into_iter()
-    .map(String::from)
-    .chain(
-        AGY_SUBCOMMANDS
-            .read()
-            .expect("agy command list")
-            .iter()
-            .cloned(),
-    )
-    .collect()
+    with_agy_subcommands(|commands| {
+        [
+            "-p",
+            "--p",
+            "-print",
+            "--print",
+            "-prompt",
+            "--prompt",
+            "-hub",
+            "--hub",
+            "-remote-agent",
+            "--remote-agent",
+        ]
+        .into_iter()
+        .map(String::from)
+        .chain(commands.read().expect("agy command list").iter().cloned())
+        .collect()
+    })
 }
 
 pub(crate) const TRANSCRIPT_OWNERSHIP: bool = cfg!(target_os = "linux");

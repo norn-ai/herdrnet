@@ -3,9 +3,9 @@
 Run from the checkout with inherited HERDR_* variables unset.
 
 ```sh
-cargo test --locked --bin herdr measure_missing_rollout_inventory -- --nocapture
-cargo test --locked --bin herdr measure_transcript_owner_checks -- --nocapture
-cargo test --locked --bin herdr -- transcript agent_replies_clear_when_the_session_changes
+cargo nextest run --locked --bin herdr --no-capture measure_missing_rollout_inventory
+cargo nextest run --locked --bin herdr --no-capture measure_transcript_owner_checks
+cargo nextest run --locked --bin herdr -E 'test(transcript) | test(agent_replies_clear_when_the_session_changes)'
 ```
 
 ## Linux prerequisites

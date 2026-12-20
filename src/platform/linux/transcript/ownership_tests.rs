@@ -24,7 +24,11 @@ impl Home {
         }
     }
     fn install_agy_help(&self, extra: &str) {
-        use std::os::unix::fs::PermissionsExt;
+        self.install_agy_script(extra, "");
+    }
+
+    fn install_agy_script(&self, extra: &str, suffix: &str) {
+        use std::{io::Write, os::unix::fs::PermissionsExt};
         let path = self.path(".local/bin/agy");
         let script = format!(
             r#"#!/bin/sh
@@ -37,9 +41,24 @@ Available subcommands:
   agentview  Viewer
 {extra}
 HELP
+{suffix}
 "#
         );
-        fs::write(&path, script).unwrap();
+        // Concurrent fork tests can retain a writable fd until exec and
+        // trigger ETXTBSY. Open the script for writing only in a child.
+        let mut writer = Command::new("tee")
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
@@ -118,26 +137,16 @@ fn agy_path_checks_real_process_descriptor_and_lock() {
         // A simultaneous fork can briefly inherit the previous open file
         // description. Give each scenario its own lock inode.
         let home = Home::new();
-        home.install_agy_help(if mode == "invalid-help" {
-            "broken"
-        } else {
-            "  future-mode  New command"
-        });
         let lock = home.path(".gemini/antigravity-cli/presence/main.lock");
         fs::write(&lock, b"").unwrap();
-        if mode == "lock-replaced" {
-            let script = home.path(".local/bin/agy");
-            let change = format!(
-                "mv '{}' '{}.old' && touch '{}'",
-                lock.display(),
-                lock.display(),
-                lock.display()
-            );
-            fs::write(
-                &script,
-                format!("{}\n{change}\n", fs::read_to_string(&script).unwrap()),
-            )
-            .unwrap();
+        match mode {
+            "invalid-help" => home.install_agy_help("broken"),
+            "lock-replaced" => home.install_agy_script(
+                "",
+                r#"lock="$(dirname "$0")/../../.gemini/antigravity-cli/presence/main.lock"
+mv "$lock" "$lock.old" && touch "$lock""#,
+            ),
+            _ => home.install_agy_help("  future-mode  New command"),
         }
         let expected =
             home.path(".gemini/antigravity-cli/brain/main/.system_generated/logs/transcript.jsonl");
@@ -1083,7 +1092,22 @@ fn agy_help_tracks_launcher_and_process_updates() {
         fs::read_to_string(home.path(".local/bin/agy.calls")).unwrap(),
         "call\n"
     );
-    let mut process = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+    // Confirm the replacement executable is running before sampling /proc.
+    use std::io::Write;
+    let mut process = Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    process.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+    let mut echo = [0];
+    process
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut echo)
+        .unwrap();
+    assert_eq!(echo, *b"x");
     let refreshed = agy_help::refresh(&home.0, process.id());
     process.wait().unwrap();
     assert_eq!(refreshed, Some(true));
@@ -1098,6 +1122,20 @@ fn agy_help_tracks_launcher_and_process_updates() {
             .iter()
             .any(|s| s == sub));
     }
+    // A second test thread must query the same launcher for itself and
+    // cannot inherit the first thread's retired commands or sample hits.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                assert!(interactive_agy(b"agy\0new-one\0"));
+                assert!(interactive_agy(b"agy\0new-two\0"));
+                assert_eq!(agy_help::refresh(&home.0, pid), Some(true));
+                assert!(interactive_agy(b"agy\0new-one\0"));
+                assert!(!interactive_agy(b"agy\0new-two\0"));
+            })
+            .join()
+            .unwrap();
+    });
     fs::rename(&path, path.with_extension("last")).unwrap();
     home.install_agy_help("invalid-help");
     assert_eq!(agy_help::refresh(&home.0, pid), None);
@@ -1121,9 +1159,7 @@ fn agy_help_rejects_failed_or_oversized_probes() {
     .into_iter()
     .enumerate()
     {
-        home.install_agy_help(&extra);
-        let script = fs::read_to_string(&path).unwrap();
-        fs::write(&path, format!("{script}\n{suffix}\n")).unwrap();
+        home.install_agy_script(&extra, suffix);
         assert_eq!(agy_help::refresh(&home.0, pid), None, "{i}");
         fs::rename(&path, path.with_extension(i.to_string())).unwrap();
     }

@@ -118,9 +118,17 @@ fn interactive_agy(args: &[u8]) -> bool {
     if args.next().is_none_or(|s| s.is_empty()) {
         return false;
     }
-    let Ok(commands) = crate::platform::AGY_SUBCOMMANDS.read() else {
-        return false;
-    };
+    crate::platform::with_agy_subcommands(|known| {
+        known
+            .read()
+            .is_ok_and(|commands| interactive_args(args, &commands))
+    })
+}
+
+fn interactive_args<'a>(
+    args: impl Iterator<Item = &'a [u8]>,
+    commands: &std::collections::BTreeSet<String>,
+) -> bool {
     let command = |word: &[u8]| std::str::from_utf8(word).is_ok_and(|s| commands.contains(s));
     let mut flags = true;
     for arg in args {

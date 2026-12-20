@@ -14,6 +14,7 @@ pub(crate) mod tests;
 
 const MAX_LINE: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_EVENTS: usize = 32;
+pub(crate) const INVALID_SEQUENCE: &str = "invalid_event_sequence";
 type Check = Result<(), &'static str>;
 
 // Only explicitly turn-local errors may advance past an unpublishable
@@ -327,7 +328,11 @@ impl Reader {
     }
 
     fn publish(&mut self, mut event: Value) {
-        self.seq += 1;
+        let Some(seq) = self.seq.checked_add(1) else {
+            self.paused = Some(INVALID_SEQUENCE);
+            return;
+        };
+        self.seq = seq;
         event["seq"] = json!(self.seq);
         event["session_id"] = json!(self.session);
         event["committed_at_ms"] = json!(now_unix_ms());

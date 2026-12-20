@@ -5,7 +5,7 @@ use crate::{
     agent_resume::{is_official_agent_source, AgentSessionRefKind},
     platform::{self, TranscriptOwner},
     terminal::{TerminalId, TerminalState},
-    transcript::{recovery, Reader, TurnIssues, MAX_EVENTS},
+    transcript::{recovery, Reader, TurnIssues, INVALID_SEQUENCE, MAX_EVENTS},
 };
 use serde_json::{json, Value};
 use std::{
@@ -288,6 +288,23 @@ impl Scan {
     }
 }
 
+// Keep the validated cursor and byte accounting with the payload. Only
+// the payload crosses the socket boundary.
+#[cfg_attr(test, derive(Clone, Debug, PartialEq))]
+struct CachedEvent {
+    seq: u64,
+    size: usize,
+    value: Value,
+}
+
+impl std::ops::Deref for CachedEvent {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.value
+    }
+}
+
 struct Feed {
     generation: String,
     unready_since: Instant,
@@ -298,13 +315,12 @@ struct Feed {
     through: u64,
     backpressured: bool,
     bytes: usize,
-    sizes: VecDeque<usize>,
     terminal: TerminalId,
     issues: TurnIssues,
     binding: Binding,
     scan: Option<Scan>,
     pending: Option<mpsc::Receiver<Scan>>,
-    events: VecDeque<Value>,
+    events: VecDeque<CachedEvent>,
     paused: Option<&'static str>,
     version: Option<String>,
     instance: Option<String>,
@@ -323,7 +339,6 @@ impl Feed {
             through: 0,
             backpressured: false,
             bytes: 0,
-            sizes: VecDeque::new(),
             issues: TurnIssues::default(),
             binding,
             scan: Some(Scan::default()),
@@ -390,6 +405,12 @@ impl Feed {
     }
 
     fn accept(&mut self, mut scan: Scan, held: bool) {
+        // A fresh owner check cannot repair a corrupt cursor. Continue
+        // sampling for process replacement, but never reuse this generation.
+        if self.paused == Some(INVALID_SEQUENCE) {
+            self.scan = Some(scan);
+            return;
+        }
         self.transition(scan.error);
         if let Some(owner) = scan.owner {
             self.instance = Some(format!("{}-{}", owner.pid, owner.born));
@@ -424,18 +445,36 @@ impl Feed {
             }
             scan.cache_full |= !self.draining
                 && (self.events.len() == MAX_EVENTS || self.bytes == CACHE_BYTES)
-                && self.events[0]["seq"].as_u64() > Some(self.consumed);
-            self.backpressured = !self.draining && (scan.cache_full || reader.backpressured);
+                && self
+                    .events
+                    .front()
+                    .is_some_and(|first| first.seq > self.consumed);
+            self.backpressured = !self.draining
+                && self.paused != Some(INVALID_SEQUENCE)
+                && (scan.cache_full || reader.backpressured);
         }
         self.scan = Some(scan);
     }
     // A cursor on a matching generation permits reclaiming only the
     // consumed prefix. Until then the worker must retain the next event.
     fn cache(&mut self, mut event: Value) -> Option<Value> {
+        // Validate before indexing mutably (even a non-object must fail
+        // locally). Only retirement can have discarded a numbered prefix.
+        let Some(seq) = event["seq"].as_u64().filter(|&seq| {
+            seq > self.through && (self.draining || Some(seq) == self.through.checked_add(1))
+        }) else {
+            self.transition(Some(INVALID_SEQUENCE));
+            return Some(event);
+        };
         event["instance"] = json!(self.instance);
         event["committed_at_ms"] = json!(crate::wall_clock::now_unix_ms());
-        let seq = event["seq"].as_u64().expect("numbered transcript event");
         let size = event.to_string().len();
+        // Leave room for the synthetic exit even if a corrupt event claims
+        // the last possible sequence or an exit cannot fit in the cache.
+        if seq == u64::MAX && (event["type"] != "exited" || size > CACHE_BYTES) {
+            self.transition(Some(INVALID_SEQUENCE));
+            return Some(event);
+        }
         if size > CACHE_BYTES {
             self.through = seq;
             self.transition(Some("event_too_large"));
@@ -444,17 +483,26 @@ impl Feed {
         while self.events.len() == MAX_EVENTS || self.bytes + size > CACHE_BYTES {
             if !self.draining
                 && event["type"] != "exited"
-                && self.events[0]["seq"].as_u64() > Some(self.consumed)
+                && self
+                    .events
+                    .front()
+                    .is_some_and(|first| first.seq > self.consumed)
             {
                 return Some(event);
             }
-            self.events.pop_front();
-            self.bytes -= self.sizes.pop_front().expect("one size per cached event");
+            let Some(old) = self.events.pop_front() else {
+                self.bytes = 0;
+                break;
+            };
+            self.bytes -= old.size;
         }
         self.through = seq;
         self.bytes += size;
-        self.sizes.push_back(size);
-        self.events.push_back(event);
+        self.events.push_back(CachedEvent {
+            seq,
+            size,
+            value: event,
+        });
         None
     }
 
@@ -463,7 +511,7 @@ impl Feed {
     fn gaps(&self, after: u64) -> Vec<Value> {
         let mut gaps = Vec::new();
         let mut last = after;
-        for seq in self.events.iter().filter_map(|e| e["seq"].as_u64()) {
+        for seq in self.events.iter().map(|e| e.seq) {
             if seq > last.saturating_add(1) {
                 gaps.push(json!({"first_seq":last+1,"last_seq":seq-1}));
             }
@@ -489,7 +537,11 @@ impl Feed {
         }
         let reason = self.paused.unwrap_or("reader_failed");
         let mut event = crate::transcript::exit_event(None, Some(reason));
-        event["seq"] = json!(self.through + 1);
+        let Some(seq) = self.through.checked_add(1) else {
+            self.transition(Some(INVALID_SEQUENCE));
+            return;
+        };
+        event["seq"] = json!(seq);
         event["session_id"] = json!(self.binding.session);
         let _ = self.cache(event);
     }
@@ -551,6 +603,11 @@ impl Feed {
             }
             self.pending = None;
         }
+        if self.paused == Some(INVALID_SEQUENCE) {
+            // ensure_exit will number the failure from the accepted prefix.
+            self.scan = None;
+            return true;
+        }
         let Some(mut scan) = self.scan.take() else {
             return true;
         };
@@ -577,7 +634,7 @@ impl Feed {
             "recovery":self.paused.map(recovery),
             "isolated_turns":self.issues.count, "last_turn_issue":self.issues.last_reason,
             "last_turn_issue_offset":self.issues.last_reason.map(|_| self.issues.offset),
-            "first_seq":self.events.front().map(|e|&e["seq"]),
+            "first_seq":self.events.front().map(|e|e.seq),
             "last_seq":(self.through != 0).then_some(self.through),
             "backpressured":self.backpressured, "gaps":self.gaps(self.consumed)
         })
@@ -618,7 +675,8 @@ impl Feeds {
         status["events"] = json!(feed
             .events
             .iter()
-            .filter(|e| e["seq"].as_u64() > after)
+            .filter(|e| Some(e.seq) > after)
+            .map(|e| &e.value)
             .collect::<Vec<_>>());
         Some(status)
     }
@@ -784,8 +842,8 @@ impl App {
         status["events"] = json!(feed
             .events
             .iter()
-            .filter(|e| e["seq"].as_u64() > after)
-            .cloned()
+            .filter(|e| Some(e.seq) > after)
+            .map(|e| e.value.clone())
             .map(|mut event| {
                 if event["type"] == "tool" {
                     if let Some(call) = event["id"].as_str() {

@@ -1651,3 +1651,51 @@ fn page_reserves_final_pair_and_defers_stuck_until_space_returns() {
         assert_eq!(r.events.back().unwrap()["seq"], 33);
     }
 }
+
+#[test]
+fn full_page_at_split_conflicts_settles_only_once_before_clean_input() {
+    for count in [30, 31] {
+        let mut rows = codex();
+        for n in 0..count {
+            rows.push(message("one", &format!("p{n}"), "commentary", "progress"));
+        }
+        rows.push(message("one", "final", "final_answer", "verified"));
+        rows.push(complete("one", "verified"));
+        let mut data = lines(&rows);
+        let mut r = Reader::new("codex", "main", 0);
+        r.poll(Cursor::new(&data), true, false);
+        let boundary = data.len() as u64;
+        let split = lines(&[message("one", "bad", "commentary", "disputed")]);
+        for n in [1, 4, 7] {
+            r.resume_after_conflict(boundary + n, boundary + n + 1);
+        }
+        data += &split;
+        let mut next = start("fresh");
+        next.push(message("fresh", "ok", "commentary", "clean"));
+        data += &lines(&next);
+        r.poll(Cursor::new(&data), false, false);
+        assert_eq!(r.events.len(), if count == 30 { 32 } else { 31 });
+        assert_eq!(r.events[0]["seq"], 1);
+        assert!(r.backpressured);
+        let mut all = std::mem::take(&mut r.events);
+        r.poll(Cursor::new(&data), false, false);
+        all.append(&mut r.events);
+        assert_eq!(all.len(), count + 3);
+        assert_eq!(all[count]["text"], "verified");
+        assert_eq!(all[count + 1]["type"], "turn.ended");
+        assert_eq!(all[count + 2]["text"], "clean");
+        for (i, event) in all.iter().enumerate() {
+            assert_eq!(event["seq"], i + 1);
+        }
+    }
+}
+
+#[test]
+fn blocked_notification_cannot_wrap_the_reader_sequence() {
+    let mut r = Reader::new("codex", "main", 0);
+    r.poll(Cursor::new(lines(&codex())), false, false);
+    r.seq = u64::MAX;
+    r.confirm_blocked(true);
+    assert_eq!(r.paused, Some("invalid_event_sequence"));
+    assert!(r.events.is_empty());
+}

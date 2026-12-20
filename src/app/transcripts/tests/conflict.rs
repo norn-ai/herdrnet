@@ -514,3 +514,144 @@ fn byte_pressure_preserves_pending_event_until_cursor_moves() {
     assert_eq!(feed.events[14]["seq"], 16);
     assert!(feed.gaps(1).is_empty());
 }
+
+#[test]
+fn invalid_event_sequence_only_pauses_its_generation() {
+    for bad in [
+        json!({}),
+        json!(false),
+        Value::Null,
+        json!({"seq":null}),
+        json!({"seq":"3"}),
+        json!({"seq":-1}),
+        json!({"seq":0}),
+        json!({"seq":1}),
+        json!({"seq":2}),
+        json!({"seq":4}),
+        json!({"seq":u64::MAX}),
+    ] {
+        let mut feed = checking_feed("codex");
+        let mut reader = Reader::new("codex", "main", 0);
+        reader.events.extend([
+            json!({"seq":1}),
+            json!({"seq":2}),
+            bad.clone(),
+            json!({"seq":3,"text":"later"}),
+        ]);
+        feed.accept(
+            Scan {
+                reader: Some(reader),
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(feed.paused, Some("invalid_event_sequence"), "{bad}");
+        assert!(!feed.backpressured);
+        assert_eq!(feed.through, 2);
+        assert_eq!(feed.events.len(), 2);
+        assert!(feed.gaps(0).is_empty());
+        let mut scan = feed.scan.take().unwrap();
+        assert!(scan.cache_full);
+        scan.error = None;
+        feed.accept(scan, false);
+        let diag = feed.failure(Instant::now()).unwrap();
+        assert_eq!(diag["reason"], "invalid_event_sequence");
+        assert_eq!(diag["recovery"], "new_binding");
+        assert_eq!(feed.through, 2);
+        assert!(feed.retire(&Arc::new(Sweep::new(Instant::now()))));
+        feed.ensure_exit();
+        assert_eq!(feed.events.len(), 3);
+        let exit = &feed.events[2];
+        assert_eq!(exit["seq"], 3);
+        assert_eq!(exit["type"], "exited");
+        assert_eq!(exit["drain_error"], "invalid_event_sequence");
+        assert_eq!(exit["drain_complete"], false);
+        let mut other = checking_feed("codex");
+        assert_ne!(other.generation, feed.generation);
+        assert!(other.cache(json!({"seq":1})).is_none());
+        assert_eq!(other.through, 1);
+    }
+}
+
+#[test]
+fn invalid_exit_sequence_cannot_rewind_the_cache_or_hide_exit() {
+    for seq in [json!(null), json!(1), json!(2)] {
+        let mut feed = checking_feed("codex");
+        assert!(feed.cache(json!({"seq":1})).is_none());
+        assert!(feed.cache(json!({"seq":2})).is_none());
+        feed.draining = true;
+        let mut reader = Reader::new("codex", "main", 0);
+        reader
+            .events
+            .push_back(json!({"seq":seq,"type":"exited","drain_complete":true}));
+        feed.accept(
+            Scan {
+                reader: Some(reader),
+                ..Default::default()
+            },
+            false,
+        );
+        feed.ensure_exit();
+        assert_eq!(feed.events.len(), 3);
+        assert_eq!(feed.events[2]["seq"], 3);
+        assert_eq!(feed.events[2]["drain_error"], "invalid_event_sequence");
+    }
+}
+
+#[test]
+fn last_sequence_is_reserved_for_a_cacheable_exit() {
+    for bad in [
+        json!({"type":"reply","seq":u64::MAX}),
+        json!({"type":"exited","seq":u64::MAX,"turn_id":"x".repeat(CACHE_BYTES)}),
+    ] {
+        let mut feed = checking_feed("codex");
+        feed.draining = true;
+        feed.through = u64::MAX - 1;
+        let mut reader = Reader::new("codex", "main", 0);
+        reader.events.push_back(bad);
+        feed.accept(
+            Scan {
+                reader: Some(reader),
+                ..Default::default()
+            },
+            false,
+        );
+        feed.ensure_exit();
+        assert_eq!(feed.events.len(), 1);
+        assert_eq!(feed.events[0]["type"], "exited");
+        assert_eq!(feed.events[0]["seq"], u64::MAX);
+        assert_eq!(feed.events[0]["drain_error"], "invalid_event_sequence");
+    }
+}
+
+#[test]
+fn replacing_a_reader_cannot_reuse_a_consumed_sequence_in_place() {
+    let mut feed = checking_feed("codex");
+    let generation = feed.generation.clone();
+    for text in ["first", "replacement"] {
+        let mut reader = Reader::new("codex", "main", 0);
+        let mut rows = codex();
+        rows.push(message("one", "reply", "commentary", text));
+        reader.poll(std::io::Cursor::new(lines(&rows)), false, false);
+        feed.accept(
+            Scan {
+                reader: Some(reader),
+                ..Default::default()
+            },
+            false,
+        );
+        feed.advance_cursor(Some(&generation), Some(1));
+    }
+    assert_eq!(feed.through, 1);
+    assert_eq!(feed.events.len(), 1);
+    assert_eq!(feed.events[0]["text"], "first");
+    let mut feeds = Feeds::default();
+    feeds.live.insert(feed.terminal.clone(), feed);
+    let info = feeds.info();
+    assert_eq!(
+        info["integrations"]["codex"]["failures"][0]["reason"],
+        "invalid_event_sequence"
+    );
+    assert_eq!(info["active"][0]["generation"], generation);
+    assert_eq!(info["active"][0]["gaps"], json!([]));
+}

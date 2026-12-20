@@ -530,9 +530,9 @@ All 22 single changes below compiled and failed assertions. H1–H18 bypassed ju
 | H7–H12 | Repeat H1–H6 for typed history | `historical_claude_rows_require_uuid_and_all_exclusions` |
 | H13–H18 | Repeat H1–H6 for queued history | `historical_claude_rows_require_uuid_and_all_exclusions` |
 | H19–H20 | Route historical typed or queued input through the live branch | `historical_claude_rows_require_uuid_and_all_exclusions` |
-| H21–H22 | Share synthetic agy commands or successful probe samples between test threads | `agy_help_tracks_launcher_and_process_updates` |
+| H21–H22 (superseded) | Historical test-thread isolation, replaced by D24–D28 | `agy_help_tracks_launcher_and_process_updates` |
 
-Production workers share both caches. Unit tests scope both to the test thread. The second thread starts with the original capability list and probes the same launcher independently. The registration test still compares the entire capability response before registration and after removal.
+The historical H21–H22 assertions contradicted production sharing. Fixtures now isolate independent registries and share each registry across workers and capability queries. The registration test still compares the entire capability response before registration and after removal.
 
 The prior same-process parallel run failed five times in six attempts when the agy fixture changed the registration response. After isolation, all six runs passed all 142 selected tests. A separate 12-thread stress run of 11 tests covering agy help, path checks, registration and concurrent forks passed 30 consecutive times. The nextest commands above also passed.
 
@@ -548,3 +548,23 @@ The original parser failed both the corrected literal `-- --print` assertion and
 | D4–D8 | Ignore a following --p, --print, --prompt, --hub or --remote-agent after a literal double dash, one at a time | `agy_double_dash_cannot_hide_noninteractive_modes` |
 
 The Linux timeout fixture uses `flock` on a private file and replaces the launcher with a six-second sleep after emitting valid help. Verify the timeout and then allow one second for the killed process to release the lock. A successful early return, a stalled probe without cancellation and a surviving child have separate observable outcomes.
+
+## Bounded delivery, verified prefixes and shared help
+
+All 30 independent changes below caused test failures in isolated Linux builds. The unchanged focused suite passed. D1, D3 and D4 also failed with debug assertions disabled. The full application test `feed_waits_for_matching_cursor_at_count_and_byte_limits` exercises the socket handler at both limits.
+
+| IDs | One change per ID, in order | Failing test |
+| --- | --- | --- |
+| D1–D2 | Remove the reader capacity check, advance to EOF when full | `held_turn_burst_stops_at_record_boundary_and_resumes_in_order` |
+| D3–D4 | Reserve only one slot for a final pair, emit stuck into a full queue | `page_reserves_final_pair_and_defers_stuck_until_space_returns` |
+| D5–D6 | Drop confirmed Claude blocks, reverse their publication order | `claude_single_tool_record_can_release_more_than_one_page` |
+| D7–D8 | Read through a full feed, omit the exact capacity check after transfer | `held_burst_survives_both_queues_or_reports_the_exit_gap` |
+| D9–D10 | Remove the byte limit, discard an event that cannot fit | `byte_pressure_preserves_pending_event_until_cursor_moves` |
+| D11–D15 | Ignore generation, accept a future cursor, allow cursor regression, evict unread events, forget the sequence of an oversized event | `cursor_only_releases_its_own_consumed_prefix` |
+| D16–D17 | Suppress prefix gaps, suppress internal gaps | `exit_overflow_and_oversized_events_report_exact_gaps` |
+| D18–D19 | Omit trailing gaps, ignore the requested cursor | `cursor_only_releases_its_own_consumed_prefix` |
+| D20–D23 | Skip incomplete-tail release, omit verified settlement, omit progress release, report successful drain | `split_exit_and_live_conflict_release_the_same_verified_content` |
+| D24–D25 | Fail immediately on contention, allocate a probe cache per call | `agy_concurrent_panes_wait_for_one_probe` |
+| D26–D27 | Discard discovered commands, bypass the injected registry in capability queries | `capability_query_observes_worker_refresh_only_in_its_own_registry` |
+| D28 | Probe again after a successful cache hit | `agy_concurrent_panes_wait_for_one_probe` |
+| D29–D30 | Evict the oldest disputed interval on overflow, retain its bounds but bypass its exclusion while scanning | `repeated_conflicts_keep_disjoint_verified_turns_and_skip_split_records` |

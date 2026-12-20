@@ -151,7 +151,7 @@ A stalled initial check and a pending metadata verification share a 10 second de
 
 ## Lifecycle
 
-The lifecycle tests cover default isolation, opt-in, revocation with a pending worker, generation mismatch after rebinding, eviction by count and bytes, and exit while a read is pending. The exit cases unlink the source while holding its descriptor. Both a late completion and a held completion must yield an ordered final reply, turn end and process exit.
+The lifecycle tests cover default isolation, opt-in, revocation with a pending worker, generation mismatch after rebinding, backpressure by count and bytes, and exit while a read is pending. The exit cases unlink the source while holding its descriptor. Both a late completion and a held completion must yield an ordered final reply, turn end and process exit.
 
 The original exit code pinned a descriptor while the process was alive and measured its length only at retirement. The new reader also retains the last length observed before the live identity recheck and confirmed by conflict checks. Local-only ticks never advance this limit. On clean retirement the worker freezes the current length before checking writers. It stages additional bytes for all three integrations and verifies writers again before publication. For agy, inspect the session presence lock at retirement. A different process with a writable descriptor and an exclusive lock on the same device and inode can now write the transcript. A writable descriptor alone does not establish an agy conflict. The transcript itself is still read only through the pinned descriptor. If contention is detected, drain only the last verified live prefix, including previously held final replies. Without a trusted prefix, a conflict still prevents reading. A final written after the last verified sample cannot be attributed safely during contention.
 
@@ -164,6 +164,20 @@ A replacement at the old pathname cannot change the exit snapshot. If a malforme
 All four `agent.events.*` methods stay local even with a machine-qualified target. A conversation clear invalidates the old binding before the next poll. The tracing test records the actual structured events for idle, pause, isolation and recovery. It checks the complete field sets and values, including fixed messages, terminal ID, CLI label, reason codes, recovery policy, byte offset and isolated turn count. Session IDs, turn IDs and text must stay out of diagnostics.
 
 Removing the non-Text check and the thread identity check separately caused the corresponding regression tests to fail on private text reaching the event queue. Both guards were restored before validation.
+
+### Bounded delivery and exit
+
+The live reader stops before another record when its 32-event queue lacks room. A final and its turn end need two slots. One Claude tool record can confirm up to 128 pending text blocks. The reader moves those blocks into a FIFO and pages them before advancing again. It defers a blocked notification if the queue is full.
+
+The feed retains up to 32 events and 1 MiB before hook enrichment. If the next event does not fit, the reader keeps it and stops scanning. Identity and writer checks continue. Read the stream and send the last processed sequence as `after_seq` with the same generation. Only this prefix can be reclaimed live. A stale generation, a cursor beyond the published sequence or a lower cursor cannot advance or reverse that position. The position is shared across readers of this generation and disappears with the stream. Durable acknowledgement remains unavailable.
+
+Check `backpressured` and `gaps` even on an empty read. Each gap is an inclusive sequence range after the requested cursor (zero by default). Status in `agent.events.info` uses the shared consumed position. A lagging reader can see an evicted prefix. A single event larger than the byte budget can leave an internal or trailing gap. Stream `last_seq` includes those events. A forced drain must still deliver `exited`. Its bounded suffix can displace unread events, even on a successful file drain. Releasing 17 held Codex turns live delivers sequences 1–32 and then 33–34. Immediate retirement without a consumer keeps 4–35 including exit and reports 1–3 missing.
+
+If the verified prefix ends inside a record, ignore that partial record on both live conflict recovery and exit. Preserve complete earlier public text as progress unless a complete end was also verified. In that case preserve the final and end in order. The exit event still reports `drain_complete=false` and `drain_error=incomplete_exit`.
+
+### Shared agy help state
+
+Production workers and capability queries use one process-wide instance. Tests inject an instance per fixture and share it across threads. Two distinct foreground PIDs using the same executable and launcher must issue one help probe. The second worker waits while the first holds the probe lock. Capability queries can read the previous command set during the probe and observe the added exclusions after it succeeds.
 
 ## Ownership and privacy regression checks
 

@@ -8,5 +8,18 @@ pub(crate) fn command(program: impl AsRef<OsStr>) -> Command {
 }
 
 pub(crate) fn curl_command() -> Command {
-    command("curl")
+    let mut curl = command("curl");
+    if cfg!(test) {
+        // curl only honors -q as its first argument. Keep user settings
+        // unchanged for the installed application.
+        curl.arg("-q");
+    }
+    curl
+}
+
+#[test]
+fn test_curl_ignores_user_configuration_before_any_options() {
+    let mut curl = curl_command();
+    curl.arg("--version");
+    assert_eq!(curl.get_args().next(), Some(OsStr::new("-q")));
 }

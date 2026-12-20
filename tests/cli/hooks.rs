@@ -72,10 +72,11 @@ fn run_shell_hook_raw_with_env(
     let socket_path = base.join("herdr.sock");
     let listener = UnixListener::bind(&socket_path).unwrap();
 
+    let (finished, exit) = std::sync::mpsc::channel::<()>();
     let server = thread::spawn(move || {
         listener.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_millis(700);
-        while Instant::now() < deadline {
+        let mut exited = false;
+        loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let mut line = String::new();
@@ -87,12 +88,19 @@ fn run_shell_hook_raw_with_env(
                     return Some(line);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
+                    if exited {
+                        return None;
+                    }
+                    // A hook may exit without sending anything. Once it exits,
+                    // check the accept queue once more for a final connection.
+                    exited = !matches!(
+                        exit.recv_timeout(Duration::from_millis(5)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    );
                 }
                 Err(err) => panic!("accept failed: {err}"),
             }
         }
-        None
     });
 
     let hook_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(asset_path);
@@ -100,6 +108,8 @@ fn run_shell_hook_raw_with_env(
     command
         .arg(hook_path)
         .args(args)
+        .env("HOME", &base)
+        .env_remove("BASH_ENV")
         .env("HERDR_ENV", "1")
         .env("HERDR_SOCKET_PATH", &socket_path)
         .env("HERDR_PANE_ID", "p_test")
@@ -117,6 +127,7 @@ fn run_shell_hook_raw_with_env(
     drop(stdin);
 
     let output = child.wait_with_output().unwrap();
+    drop(finished);
     assert!(
         output.status.success(),
         "hook failed: status={:?} stderr={} stdout={}",
@@ -2759,4 +2770,20 @@ fn antigravity_tool_end_hook_ignores_subagents_and_incomplete_calls() {
             run.raw_requests
         );
     }
+}
+
+#[test]
+fn hook_listener_waits_for_a_slow_producer() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("slow-hook");
+    fs::write(&script, "sleep 1\nexec bash \"$ASSET\" \"$@\"\n").unwrap();
+    let asset = Path::new(env!("CARGO_MANIFEST_DIR")).join(CLAUDE_HOOK_ASSET);
+    let event = run_shell_hook_with_env(
+        script.to_str().unwrap(),
+        &["tool"],
+        &bash_call("PreToolUse", "slow"),
+        &[("ASSET", asset.to_str().unwrap())],
+    )
+    .expect("the hook connected before exiting");
+    assert_eq!(event["params"]["phase"], "start");
 }

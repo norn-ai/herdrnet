@@ -2809,29 +2809,39 @@ fn live_handoff_after_restored_failure_rolls_back_old_server() {
 #[cfg(target_os = "linux")]
 #[test]
 fn live_handoff_reopens_owned_journal_before_resuming_the_same_turn() {
-    check_journal_transfer(false, None);
+    check_journal_transfer(false, false);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn live_handoff_recovers_pending_journal_release_after_old_process_exits() {
-    check_journal_transfer(true, None);
+    check_journal_transfer(true, false);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn live_handoff_first_round_returns_to_original_journal() {
-    let Some(old) = std::env::var_os("HERDR_TEST_FIRST_ROUND") else {
-        return;
-    };
-    check_journal_transfer(false, Some(fs::canonicalize(old).unwrap()));
+    check_journal_transfer(false, true);
 }
 
 #[cfg(target_os = "linux")]
-fn check_journal_transfer(delay_release: bool, old: Option<std::path::PathBuf>) {
+fn check_journal_transfer(delay_release: bool, downgrade: bool) {
     use serde_json::json;
     let _lock = test_lock();
     let base = unique_test_dir();
+    fs::create_dir_all(&base).unwrap();
+    let old = std::env::var_os("HERDR_TEST_FIRST_ROUND").filter(|_| downgrade);
+    let fixture = downgrade && old.is_none();
+    let old = if fixture {
+        use std::os::unix::fs::PermissionsExt;
+        let path = base.join("first-round");
+        fs::write(&path, include_str!("support/legacy_journal_handoff.py")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_herdr"), base.join("successor")).unwrap();
+        Some(path)
+    } else {
+        old.map(|path| fs::canonicalize(path).unwrap())
+    };
     let home = base.join("config");
     let runtime = base.join("runtime");
     let api = runtime.join("herdr.sock");
@@ -2968,18 +2978,39 @@ fn check_journal_transfer(delay_release: bool, old: Option<std::path::PathBuf>) 
     }
     drop(blocker);
     drop(server);
-    wait_for_api(&api, Duration::from_secs(10));
-    if old.is_some() {
-        assert_eq!(
-            call("agent.events.info", json!({}))["info"]["generation"],
-            1
-        );
-        reply("downgraded");
-        call(
-            "server.live_handoff",
-            json!({"import_exe":env!("CARGO_BIN_EXE_herdr")}),
-        );
+    let wait_for_writer = || {
         wait_for_api(&api, Duration::from_secs(10));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = call("agent.events.info", json!({}))["info"].clone();
+            if state["durable_accept"] == true {
+                assert_eq!(state["journal"]["journal_id"], identity);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "successor has not acquired the writer: {state}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    if downgrade {
+        if fixture {
+            reply("downgraded");
+            fs::write(base.join("resume"), b"").unwrap();
+        } else {
+            wait_for_api(&api, Duration::from_secs(10));
+            assert_eq!(
+                call("agent.events.info", json!({}))["info"]["generation"],
+                1
+            );
+            reply("downgraded");
+            call(
+                "server.live_handoff",
+                json!({"import_exe":env!("CARGO_BIN_EXE_herdr")}),
+            );
+        }
+        wait_for_writer();
         let page = wait(2);
         assert_eq!(page["events"][1]["event"]["text"], "downgraded");
         assert_eq!(
@@ -2990,7 +3021,7 @@ fn check_journal_transfer(delay_release: bool, old: Option<std::path::PathBuf>) 
         reply("returned");
         assert_eq!(wait(3)["events"][2]["event"]["text"], "returned");
         call("server.live_handoff", json!({}));
-        wait_for_api(&api, Duration::from_secs(10));
+        wait_for_writer();
         assert_eq!(open()["log_id"], log);
         reply("after-next-transfer");
         assert_eq!(wait(4)["events"][3]["event"]["text"], "after-next-transfer");
@@ -2998,6 +3029,7 @@ fn check_journal_transfer(delay_release: bool, old: Option<std::path::PathBuf>) 
         cleanup_test_base(&base);
         return;
     }
+    wait_for_writer();
     let page = wait(1);
     assert_eq!(page["events"][0]["seq"], 1);
     assert_eq!(info()["journal_id"], identity);

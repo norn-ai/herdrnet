@@ -142,6 +142,10 @@ fn spawn_herdr_with_options(
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_herdr"));
     cmd.arg("server");
+    cmd.env("HOME", config_home);
+    cmd.env("HISTFILE", "/dev/null");
+    cmd.env_remove("BASH_ENV");
+    cmd.env_remove("HERDR_SESSION");
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
     cmd.env("HERDR_SOCKET_PATH", socket_path);

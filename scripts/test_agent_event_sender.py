@@ -27,11 +27,11 @@ class Sender(unittest.TestCase):
                              {"stream":{"status":"saved","log_id":"stream","seq":0}}]:
                 with patch.object(sender, "request", return_value={"result":response}):
                     self.assertFalse(queue.flush())
-                    self.assertTrue(path.exists())
+                    self.assertEqual([json.loads(p.read_text()) for p in root.glob("*.json")], [event])
             with patch.object(sender, "request", return_value={"result":{"stream":{"status":"saved","log_id":"stream","action":"tool_start","seq":1}}}) as rpc:
                 self.assertTrue(queue.flush())
                 self.assertEqual(rpc.call_args.args[1], dict(event, version=1))
-            self.assertFalse(path.exists())
+            self.assertFalse(list(root.glob("*.json")))
 
     def test_only_a_matching_positive_commit_receipt_releases_the_event(self):
         event = dict(log_id="a", turn_id="b", id="c", session_id="s", action="tool_start")
@@ -424,7 +424,7 @@ class Sender(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             (Path(d)/"broken.json").write_text("{")
             result = subprocess.run([sys.executable,sender.__file__,"--socket","/absent","--resume","--outbox",d],capture_output=True)
-            self.assertEqual(result.returncode,65)
+            self.assertEqual(result.returncode,74)
             self.assertNotIn(b"Traceback",result.stderr)
             self.assertTrue((Path(d)/"broken.json").exists())
 
@@ -458,3 +458,103 @@ class Sender(unittest.TestCase):
                 with patch.object(sender, "request", return_value=reply):
                     self.assertEqual(box.deliver(), 75)
                     self.assertEqual(len(list(box.root.glob("*.json"))),1)
+
+    def test_malformed_receipt_budget_survives_reopen_and_duplicate_publish(self):
+        with tempfile.TemporaryDirectory() as d:
+            event = dict(log_id="a", turn_id="b", id="c", session_id="s", action="completed")
+            original = json.dumps(event, sort_keys=True).encode()
+            with patch.object(sender, "request", side_effect=ValueError("bad receipt")) as send:
+                for attempt in range(8):
+                    box = sender.Outbox(d, "/synthetic")
+                    box.put(event)
+                    if attempt < 7:
+                        self.assertEqual(box.deliver(),75)
+                    else:
+                        with self.assertRaises(sender.InvalidPending):
+                            box.deliver()
+                    self.assertEqual(send.call_count, attempt + 1)
+                self.assertEqual(box.deliver(resume=True), 0)
+                self.assertEqual(send.call_count, 8)
+            self.assertFalse(list(box.root.glob("*.json")))
+            archived, = box.root.glob("*.review.invalid_receipt.quarantine")
+            self.assertEqual(archived.read_bytes(), original)
+
+    def test_resume_distinguishes_busy_and_damage_from_bad_stdin(self):
+        import fcntl, subprocess, sys
+        with tempfile.TemporaryDirectory() as d:
+            args = [sys.executable, sender.__file__, "--outbox", d, "--socket", "/absent"]
+            self.assertEqual(subprocess.run(args, input=b"{", capture_output=True).returncode, 65)
+            with (Path(d)/".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(subprocess.run(args + ["--resume"], capture_output=True).returncode, 73)
+            self.assertEqual(subprocess.run(args + ["--resume"], capture_output=True).returncode, 0)
+
+    def test_deferred_receipt_and_transport_failure_consume_resume_budget(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = sender.Outbox(d, "/synthetic")
+            for name in ["bad","offline"]:
+                box.put(dict(log_id="a", turn_id="b", id=name, session_id="s", action="completed"))
+            for p in box.root.glob("*.json"):
+                if json.loads(p.read_text())["id"] == "bad":
+                    os.utime(p,(1,1))
+            flush = box.flush
+            def checked_pass(**kwargs):
+                result = flush(**kwargs)
+                self.assertFalse(kwargs["deferred"], "transport failure must consume the retry budget")
+                return result
+            with patch.object(sender,"request",side_effect=[ValueError(), OSError(), OSError(), OSError()]) as rpc, \
+                    patch.object(sender.time,"sleep") as sleep, patch.object(box,"flush",checked_pass):
+                self.assertEqual(box.deliver(resume=True),75)
+                self.assertEqual(rpc.call_count,4)
+                self.assertEqual([c.args[0] for c in sleep.call_args_list],[1,2])
+                self.assertEqual(len(list(box.root.glob("*.json"))),2)
+
+    def test_deferred_and_damaged_pending_do_not_spin(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = sender.Outbox(d, "/synthetic")
+            box.put(dict(log_id="a", turn_id="b", id="c", session_id="s", action="completed"))
+            (box.root/"damaged.json").write_bytes(b"{")
+            with patch.object(sender,"request",side_effect=ValueError()) as rpc:
+                deferred=set()
+                self.assertFalse(box.flush(deferred=deferred))
+                self.assertEqual(deferred,set(box.root.glob("*.json")))
+                rpc.assert_called_once()
+
+    def test_retry_yields_first_slot_and_quarantine_stops_republication(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = sender.Outbox(d, "/synthetic")
+            event = dict(log_id="a", turn_id="b", id="old", session_id="s", action="completed")
+            box.put(event)
+            with patch.object(sender, "request", return_value={}):
+                self.assertEqual(box.deliver(), 75)
+            box.put(dict(event, id="new"))
+            good = {"result":{"stream":dict(status="saved", log_id="a", action="completed", seq=2)}}
+            with patch.object(sender, "request", side_effect=[good, {}]) as requests:
+                self.assertEqual(box.deliver(), 75)
+                self.assertEqual([call.args[1]["id"] for call in requests.call_args_list], ["new", "old"])
+            with patch.object(sender, "request", return_value={}):
+                for _ in range(5):
+                    self.assertEqual(box.deliver(), 75)
+                with self.assertRaises(sender.InvalidPending):
+                    box.deliver()
+                with self.assertRaises(sender.InvalidPending):
+                    box.put(event)
+            self.assertFalse(list(Path(d).glob("*.json")))
+            self.assertEqual(len(list(Path(d).glob("*.quarantine"))), 1)
+
+    def test_receipt_counter_rename_is_durable_and_preserves_bytes_on_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = sender.Outbox(d, "/synthetic")
+            event = dict(log_id="a", turn_id="b", id="c", session_id="s", action="completed")
+            box.put(event)
+            path, = box.root.glob("*.json")
+            original = path.read_bytes()
+            with patch.object(sender, "request", return_value={}):
+                with patch.object(os, "replace", side_effect=OSError), self.assertRaises(OSError):
+                    box.deliver()
+                self.assertEqual(path.read_bytes(), original)
+                with patch.object(box, "sync", wraps=box.sync) as sync:
+                    self.assertEqual(box.deliver(),75)
+                    sync.assert_called_once_with(box.root)
+            renamed, = box.root.glob("*.bad1.json")
+            self.assertEqual(renamed.read_bytes(),original)

@@ -20,7 +20,8 @@ struct View {
     journal_len: u64,
     last_read: Option<(u64, usize)>,
     page_size: u64,
-    pages: HashMap<u64, u64>,
+    // Each journal page can retain only a prefix after a partial truncate.
+    pages: HashMap<u64, (u64, u64)>,
 }
 
 impl View {
@@ -38,6 +39,7 @@ impl View {
         })
     }
     fn read(&mut self, journal: bool, offset: u64, out: &mut [u8]) -> i32 {
+        out.fill(0);
         let len = if journal {
             self.journal_len
         } else {
@@ -59,8 +61,10 @@ impl View {
                 let within = pos % self.page_size;
                 let count = buf.len().min((self.page_size - within) as usize);
                 let (piece, tail) = buf.split_at_mut(count);
-                let result = if let Some(source) = self.pages.get(&(pos - within)) {
-                    self.journal.read_exact_at(piece, source + within)
+                let result = if let Some(&(source, visible)) = self.pages.get(&(pos - within)) {
+                    let existing = count.min(visible.saturating_sub(within) as usize);
+                    self.journal
+                        .read_exact_at(&mut piece[..existing], source + within)
                 } else {
                     let existing = count.min(self.original.saturating_sub(pos) as usize);
                     self.main.read_exact_at(&mut piece[..existing], pos)
@@ -114,7 +118,7 @@ impl View {
             return SQLITE_NOMEM;
         }
         self.page_size = size;
-        self.pages.insert(dest, from);
+        self.pages.insert(dest, (from, size));
         self.length = self.length.max(dest + size);
         SQLITE_OK
     }
@@ -155,6 +159,7 @@ pub(super) fn validate(main: &File, journal: &File, expected: Option<&str>) -> R
         Ok(())
     })?;
     let _active = Active;
+    PANICKED.set(false);
     let conn = Connection::open_with_flags_and_vfs(
         "/herdr-preview.db",
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -164,7 +169,14 @@ pub(super) fn validate(main: &File, journal: &File, expected: Option<&str>) -> R
     )?;
     conn.busy_timeout(std::time::Duration::ZERO)?;
     conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON; PRAGMA query_only=ON;")?;
-    validate_existing(&conn, expected).map(|_| ())
+    let result = validate_existing(&conn, expected).map(|_| ());
+    drop(conn);
+    // Some VFS callbacks have no error channel, or an error SQLite may ignore.
+    if PANICKED.get() {
+        Err(Failure("retry_storage"))
+    } else {
+        result
+    }
 }
 
 const DB: &CStr = c"/herdr-preview.db";
@@ -205,16 +217,32 @@ fn register() -> bool {
         true
     }
 }
+thread_local! { static PANICKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+fn callback(fallback: i32, f: impl FnOnce() -> i32) -> i32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(code) => code,
+        Err(payload) => {
+            // A panic payload can itself panic on drop. Never unwind into SQLite.
+            std::mem::forget(payload);
+            let _ = PANICKED.try_with(|flag| flag.set(true));
+            fallback
+        }
+    }
+}
+
 // SAFETY contract for callbacks below: SQLite passes terminated filenames
 // (except null xOpen for temp files), sized output buffers and a Slot from
 // this VFS. Never forward filenames or writes to a filesystem VFS.
 unsafe extern "C" fn full(_: Vfs, name: *const c_char, n: i32, out: *mut c_char) -> i32 {
-    let len = DB.to_bytes_with_nul().len();
-    if n < len as i32 || unsafe { CStr::from_ptr(name) } != DB {
-        return SQLITE_CANTOPEN;
-    }
-    unsafe { ptr::copy_nonoverlapping(DB.as_ptr(), out, len) };
-    SQLITE_OK
+    callback(SQLITE_IOERR, || {
+        let len = DB.to_bytes_with_nul().len();
+        if n < len as i32 || unsafe { CStr::from_ptr(name) } != DB {
+            return SQLITE_CANTOPEN;
+        }
+        unsafe { ptr::copy_nonoverlapping(DB.as_ptr(), out, len) };
+        SQLITE_OK
+    })
 }
 unsafe extern "C" fn open(
     _: Vfs,
@@ -223,117 +251,136 @@ unsafe extern "C" fn open(
     flags: i32,
     out: *mut i32,
 ) -> i32 {
-    unsafe { (*h).pMethods = ptr::null() };
-    if name.is_null() {
-        return SQLITE_CANTOPEN;
-    }
-    let name = unsafe { CStr::from_ptr(name) };
-    let journal = name == JOURNAL && flags & SQLITE_OPEN_MAIN_JOURNAL != 0;
-    if !(journal || name == DB && flags & SQLITE_OPEN_MAIN_DB != 0) {
-        return SQLITE_CANTOPEN;
-    }
-    with_view(|_| {
-        unsafe {
-            if !out.is_null() {
-                *out = flags;
-            }
-            h.cast::<Slot>().write(Slot {
-                base: sqlite3_file { pMethods: &METHODS },
-                journal,
-            });
+    callback(SQLITE_CANTOPEN, || {
+        unsafe { (*h).pMethods = ptr::null() };
+        if name.is_null() {
+            return SQLITE_CANTOPEN;
         }
-        SQLITE_OK
+        let name = unsafe { CStr::from_ptr(name) };
+        let journal = name == JOURNAL && flags & SQLITE_OPEN_MAIN_JOURNAL != 0;
+        if !(journal || name == DB && flags & SQLITE_OPEN_MAIN_DB != 0) {
+            return SQLITE_CANTOPEN;
+        }
+        with_view(|_| {
+            unsafe {
+                if !out.is_null() {
+                    *out = flags;
+                }
+                h.cast::<Slot>().write(Slot {
+                    base: sqlite3_file { pMethods: &METHODS },
+                    journal,
+                });
+            }
+            SQLITE_OK
+        })
     })
 }
 unsafe extern "C" fn access(_: Vfs, name: *const c_char, _: i32, out: *mut i32) -> i32 {
-    let name = unsafe { CStr::from_ptr(name) };
-    with_view(|v| {
-        let exists = if name == JOURNAL {
-            v.journal_len > 0
-        } else if name == DB {
-            true
-        } else if name == c"/herdr-preview.db-wal" {
-            false
-        } else {
-            return SQLITE_IOERR_ACCESS;
-        };
-        unsafe { *out = exists.into() };
-        SQLITE_OK
+    callback(SQLITE_IOERR_ACCESS, || {
+        let name = unsafe { CStr::from_ptr(name) };
+        with_view(|v| {
+            let exists = if name == JOURNAL {
+                v.journal_len > 0
+            } else if name == DB {
+                true
+            } else if name == c"/herdr-preview.db-wal" {
+                false
+            } else {
+                return SQLITE_IOERR_ACCESS;
+            };
+            unsafe { *out = exists.into() };
+            SQLITE_OK
+        })
     })
 }
 unsafe extern "C" fn delete(_: Vfs, name: *const c_char, _: i32) -> i32 {
-    if unsafe { CStr::from_ptr(name) } != JOURNAL {
-        return SQLITE_IOERR_DELETE;
-    }
-    with_view(|v| {
-        v.journal_len = 0;
-        SQLITE_OK
+    callback(SQLITE_IOERR_DELETE, || {
+        if unsafe { CStr::from_ptr(name) } != JOURNAL {
+            return SQLITE_IOERR_DELETE;
+        }
+        with_view(|v| {
+            v.journal_len = 0;
+            SQLITE_OK
+        })
     })
 }
 unsafe extern "C" fn read(h: Handle, p: *mut c_void, n: i32, offset: i64) -> i32 {
-    if n <= 0 || offset < 0 {
-        return SQLITE_IOERR_READ;
-    }
-    // Also zero-fill short reads, as required by SQLite.
-    let out = unsafe {
-        ptr::write_bytes(p.cast::<u8>(), 0, n as usize);
-        slice::from_raw_parts_mut(p.cast::<u8>(), n as usize)
-    };
-    with_view(|v| v.read(unsafe { (*h.cast::<Slot>()).journal }, offset as u64, out))
+    callback(SQLITE_IOERR_READ, || {
+        if n <= 0 || offset < 0 {
+            return SQLITE_IOERR_READ;
+        }
+        // Initialize SQLite-owned storage before creating a Rust byte slice.
+        let out = unsafe {
+            ptr::write_bytes(p.cast::<u8>(), 0, n as usize);
+            slice::from_raw_parts_mut(p.cast::<u8>(), n as usize)
+        };
+        with_view(|v| v.read(unsafe { (*h.cast::<Slot>()).journal }, offset as u64, out))
+    })
 }
 unsafe extern "C" fn write(h: Handle, p: *const c_void, n: i32, offset: i64) -> i32 {
-    if n <= 0 || offset < 0 || unsafe { (*h.cast::<Slot>()).journal } {
-        return SQLITE_IOERR_WRITE;
-    }
-    with_view(|v| {
-        v.playback(offset as u64, unsafe {
-            slice::from_raw_parts(p.cast::<u8>(), n as usize)
+    callback(SQLITE_IOERR_WRITE, || {
+        if n <= 0 || offset < 0 || unsafe { (*h.cast::<Slot>()).journal } {
+            return SQLITE_IOERR_WRITE;
+        }
+        with_view(|v| {
+            v.playback(offset as u64, unsafe {
+                slice::from_raw_parts(p.cast::<u8>(), n as usize)
+            })
         })
     })
 }
 unsafe extern "C" fn truncate(h: Handle, n: i64) -> i32 {
-    if n < 0 || unsafe { (*h.cast::<Slot>()).journal } {
-        return SQLITE_IOERR_TRUNCATE;
-    }
-    with_view(|v| {
-        v.length = n as u64;
-        v.original = v.original.min(v.length);
-        v.pages.retain(|pos, _| *pos < v.length);
-        SQLITE_OK
+    callback(SQLITE_IOERR_TRUNCATE, || {
+        if n < 0 || unsafe { (*h.cast::<Slot>()).journal } {
+            return SQLITE_IOERR_TRUNCATE;
+        }
+        with_view(|v| {
+            v.length = n as u64;
+            v.original = v.original.min(v.length);
+            v.pages.retain(|pos, (_, visible)| {
+                *visible = (*visible).min(v.length.saturating_sub(*pos));
+                *pos < v.length
+            });
+            SQLITE_OK
+        })
     })
 }
 unsafe extern "C" fn size(h: Handle, out: *mut i64) -> i32 {
-    with_view(|v| {
-        unsafe {
-            *out = if (*h.cast::<Slot>()).journal {
-                v.journal_len
-            } else {
-                v.length
-            } as i64
-        };
-        SQLITE_OK
+    callback(SQLITE_IOERR, || {
+        with_view(|v| {
+            unsafe {
+                *out = if (*h.cast::<Slot>()).journal {
+                    v.journal_len
+                } else {
+                    v.length
+                } as i64
+            };
+            SQLITE_OK
+        })
     })
 }
 // Only one private pager can see this view. No physical sync or additional
 // lock is needed. The live connection uses the regular unix VFS and flock.
 unsafe extern "C" fn close(_: Handle) -> i32 {
-    SQLITE_OK
+    callback(SQLITE_IOERR, || SQLITE_OK)
 }
 unsafe extern "C" fn noop(_: Handle, _: i32) -> i32 {
-    SQLITE_OK
+    callback(SQLITE_IOERR, || SQLITE_OK)
 }
 unsafe extern "C" fn reserved(_: Handle, out: *mut i32) -> i32 {
-    unsafe { *out = 0 };
-    SQLITE_OK
+    callback(SQLITE_IOERR, || {
+        unsafe { *out = 0 };
+        SQLITE_OK
+    })
 }
 unsafe extern "C" fn control(_: Handle, _: i32, _: *mut c_void) -> i32 {
-    SQLITE_NOTFOUND
+    callback(SQLITE_IOERR, || SQLITE_NOTFOUND)
 }
 unsafe extern "C" fn sector(_: Handle) -> i32 {
-    4096
+    callback(4096, || 4096)
 }
 unsafe extern "C" fn device(_: Handle) -> i32 {
-    0
+    callback(0, || 0)
 }
 static METHODS: sqlite3_io_methods = sqlite3_io_methods {
     iVersion: 1,
@@ -472,5 +519,109 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn holes_and_truncated_replay_pages_match_a_real_file() {
+        let main = tempfile::tempfile().unwrap();
+        let journal = tempfile::tempfile().unwrap();
+        let real = tempfile::tempfile().unwrap();
+        main.write_all_at(&[1; 1536], 0).unwrap();
+        real.write_all_at(&[1; 1536], 0).unwrap();
+        journal.write_all_at(&[2; 512], 0).unwrap();
+        let check = |v: &mut View| {
+            let mut data = vec![0xaa; v.length as usize];
+            let mut expected = vec![0; data.len()];
+            real.read_exact_at(&mut expected, 0).unwrap();
+            assert_eq!(v.read(false, 0, &mut data), SQLITE_OK);
+            assert_eq!(data.iter().zip(expected).position(|(a, b)| *a != b), None);
+        };
+        let mut v = View::new(&main, &journal).unwrap();
+        assert_eq!(v.playback(2048, &[0; 512]), SQLITE_OK);
+        real.set_len(2560).unwrap();
+        check(&mut v);
+        let mut page = [0; 512];
+        for pos in [0, 512, 1024] {
+            assert_eq!(v.read(true, 0, &mut page), SQLITE_OK);
+            assert_eq!(v.playback(pos, &page), SQLITE_OK);
+            real.write_all_at(&page, pos).unwrap();
+        }
+        let mut slot = Slot {
+            base: sqlite3_file { pMethods: &METHODS },
+            journal: false,
+        };
+        VIEW.with(|s| *s.borrow_mut() = Some(v));
+        let _active = Active;
+        for length in [543, 2048, 800, 2560] {
+            real.set_len(length).unwrap();
+            // SAFETY: the slot and view remain live throughout each callback.
+            assert_eq!(
+                unsafe { truncate((&raw mut slot).cast(), length as i64) },
+                SQLITE_OK
+            );
+            VIEW.with(|s| check(s.borrow_mut().as_mut().unwrap()));
+        }
+    }
+
+    #[test]
+    fn sqlite_callback_catches_panic_and_marks_preview_unusable() {
+        let main = tempfile::tempfile().unwrap();
+        main.set_len(512).unwrap();
+        let mut view = View::new(&main, &main).unwrap();
+        // Inject a fault inside xRead, behind the actual C function pointer.
+        view.page_size = 0;
+        VIEW.with(|slot| *slot.borrow_mut() = Some(view));
+        let _active = Active;
+        PANICKED.set(false);
+        let mut slot = Slot {
+            base: sqlite3_file { pMethods: &METHODS },
+            journal: false,
+        };
+        let mut bytes = [0u8; 32];
+        // SAFETY: live main handle and exactly 32 writable bytes.
+        let rc = unsafe {
+            METHODS.xRead.unwrap()((&raw mut slot).cast(), bytes.as_mut_ptr().cast(), 32, 0)
+        };
+        assert_eq!(rc, SQLITE_IOERR_READ);
+        assert!(PANICKED.get());
+    }
+
+    #[test]
+    fn ignored_callback_error_still_prevents_authorizing_recovery() {
+        use rusqlite::auto_extension;
+        const CHILD: &str = "HERDR_TEST_PREVIEW_PANIC";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{out:?}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("agent-events");
+        let id = super::super::Store::open(&root).unwrap().id().unwrap();
+        let main = File::open(root.join("events.db")).unwrap();
+        let journal = tempfile::tempfile_in(&root).unwrap();
+        unsafe extern "C" fn opened(
+            _: *mut sqlite3,
+            _: *mut *mut c_char,
+            _: *const sqlite3_api_routines,
+        ) -> i32 {
+            // Simulate a callback whose result SQLite ignores.
+            callback(SQLITE_OK, || panic!("synthetic preview fault"))
+        }
+        // SAFETY: the isolated child owns this observer and catches its injected panic.
+        unsafe { auto_extension::register_auto_extension(opened) }.unwrap();
+        assert_eq!(
+            validate(&main, &journal, Some(&id)),
+            Err(Failure("retry_storage"))
+        );
+        auto_extension::reset_auto_extension();
+        validate(&main, &journal, Some(&id)).unwrap();
     }
 }

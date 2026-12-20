@@ -1193,3 +1193,32 @@ Run `unset HERDR_SESSION` and `cargo nextest run --locked --bin herdr -E 'test(p
 | OR5 | Warn on every failed attempt | `opening_errors_log_one_reason_and_back_off_even_when_the_cause_changes` |
 | OR6 | Omit the structured reason field | `opening_errors_log_one_reason_and_back_off_even_when_the_cause_changes` |
 | OR7 | Keep the initial delay on repeated failures | `opening_errors_log_one_reason_and_back_off_even_when_the_cause_changes` |
+
+## Rollback boundaries, legacy manifests and sender retries
+
+Each row changes one production site. The Rust cases use the full binary or live integration test target, the sender cases use the repository script and unittest suite. The unmodified controls passed before and after each group. For the manifest probes unset both `HERDR_SESSION` and `HERDR_TEST_FIRST_ROUND` so the test must use the built-in older-format fixture. Run `cargo nextest run --locked --test live_handoff -E 'test(first_round_returns)'`, `cargo nextest run --locked --bin herdr -E 'test(holes_and_truncated) | test(sqlite_callback_catches) | test(ignored_callback_error)'` and `python3 -m unittest scripts.test_agent_event_sender`.
+
+| ID | Mutation | Witness |
+| --- | --- | --- |
+| VB1 | Omit zero initialization in the view | `holes_and_truncated_replay_pages_match_a_real_file` |
+| VB2 | Forget the original-file length limit on truncation | `holes_and_truncated_replay_pages_match_a_real_file` |
+| VB3 | Preserve a mapped page's discarded suffix | `holes_and_truncated_replay_pages_match_a_real_file` |
+| VB4 | Accept an otherwise valid preview after an ignored callback panic | `ignored_callback_error_still_prevents_authorizing_recovery` |
+| VB5 | Skip setting the callback panic flag | `sqlite_callback_catches_panic_and_marks_preview_unusable` |
+| VB6 | Remove the unwind guard from the C read callback | `sqlite_callback_catches_panic_and_marks_preview_unusable` |
+| LEG1 | Export a temporary epoch on the second transfer | `live_handoff_first_round_returns_to_original_journal` |
+| LEG2 | Ignore the missing epoch on import | `live_handoff_first_round_returns_to_original_journal` |
+| Sender M10 | Keep deferred receipts after a transport error | `test_deferred_receipt_and_transport_failure_consume_resume_budget` |
+| Sender M11 | Omit damaged paths from the deferred set | `test_deferred_and_damaged_pending_do_not_spin` |
+| OB1 | Let a busy resume report an empty queue | `test_resume_distinguishes_busy_and_damage_from_bad_stdin` |
+| OB2 | Classify invalid input as outbox damage | `test_resume_distinguishes_busy_and_damage_from_bad_stdin` |
+| OB3 | Classify outbox damage as invalid input | `test_damaged_hook_reports_review_without_traceback` |
+| OB4 | Ignore the invalid receipt limit | `test_malformed_receipt_budget_survives_reopen_and_duplicate_publish` |
+| OB5 | Publish a new pending file beside an existing retry | `test_malformed_receipt_budget_survives_reopen_and_duplicate_publish` |
+| OB6 | Let duplicate publication restart a quarantined operation | `test_retry_yields_first_slot_and_quarantine_stops_republication` |
+| OB7 | Restore first-slot priority to old invalid receipts | `test_retry_yields_first_slot_and_quarantine_stops_republication` |
+| OB8 | Omit directory sync after updating the retry count | `test_receipt_counter_rename_is_durable_and_preserves_bytes_on_failure` |
+| OB9 | Remove digest verification from the new filename parser | `test_private_spool_and_metadata_are_checked_on_reopen` |
+| OB10 | Reset the count on every invalid receipt | `test_malformed_receipt_budget_survives_reopen_and_duplicate_publish` |
+
+VB1, VB2 and VB3 first differed from the reference file at offsets 1536, 1024 and 543 respectively. The earlier RV19 covered initialization in the C adapter. VB1 separately exercises direct view reads with a nonzero buffer. VB6 aborted only the isolated test process with SIGABRT. VB4 returned success after a caught fault. LEG1 produced `instance_conflict` on the original instance. M10 checks the actual deferred set before another pass. M11 checks membership directly so the mutation cannot strand the test in a loop.

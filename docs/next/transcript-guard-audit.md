@@ -595,3 +595,18 @@ The isolated Linux baseline passed. The previous focused suite also passed G1–
 | G1–G2 | Create a fresh registry in `Feeds::info`, create one in `owned_transcript` | `owned_agy_refresh_reaches_production_info` |
 | G3–G5 | Ignore the retry deadline, reduce the delay to one second, increase it to twenty seconds | `agy_help_timeout_kills_the_stalled_launcher` |
 | G6 | Publish valid-looking command names from a launcher that exits unsuccessfully while still returning failure | `agy_help_rejects_failed_or_oversized_probes` |
+
+## Writer checks and delivery under backpressure
+
+All 11 individual changes below failed in isolated Linux tests. The unchanged focused suite passed. The socket test `feed_waits_for_matching_cursor_at_count_and_byte_limits` also failed against the old response without `cursor_status`. It checks target-only reads, a cursor ahead of the stream and an accepted cursor.
+
+| IDs | One change per ID, in order | Failing test |
+| --- | --- | --- |
+| P1–P2 | Bypass scheduled writer checks while full, omit the independent recheck on growth | `pressure_detects_a_writer_before_it_appends_and_after_a_stale_index` |
+| P3–P4 | Forget a failed recheck, advance the boundary despite a failed recheck | `pressure_detects_a_writer_before_it_appends_and_after_a_stale_index` |
+| P5 | Advance past a conflict without recording the disputed range | `pressure_preserves_clean_turns_on_both_sides_of_a_conflict` |
+| P6 | Keep marking subsequent clean growth as contested after recovery | `pressure_preserves_clean_turns_on_both_sides_of_a_conflict` |
+| P7 | Freeze the verified length together with the parser | `pressure_exit_during_conflict_drains_through_the_last_clean_sample` and `pressure_preserves_clean_turns_on_both_sides_of_a_conflict` |
+| P8–P9 | Remove the count check before stamping, forget the previous byte-budget rejection on each tick | `pinned_cache_does_not_restamp_or_reserialize_pending_events` |
+| P10 | Number the synthetic exit from the last cached event after an oversized event | `synthetic_exit_does_not_fill_an_oversized_trailing_gap` |
+| P11 | Continue parsing while the cache is full | `held_burst_survives_both_queues_or_reports_the_exit_gap` |

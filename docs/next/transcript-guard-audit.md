@@ -410,7 +410,9 @@ All nine changes failed `resumed_claude_verifies_history_without_starting_or_rep
 | R08 | Start a turn from history |
 | R09 | Treat an invalid timestamp as historical |
 
-### agy launch arguments
+### agy launch arguments (historical)
+
+The all-argument check below supersedes L86 and the positional and arity assumptions in R40–R64. A value matching a command now excludes the pane.
 
 All 56 changes failed `agy_go_flags_distinguish_modes_values_and_subcommands`. Each value in a range was removed independently, in the listed order.
 
@@ -471,3 +473,34 @@ All 23 changes below compiled and caused assertion failures in isolated copies o
 | B21 | Forget a previously excluded partial record on the next conflict | `repeated_conflicts_keep_disjoint_verified_turns_and_skip_split_records` |
 | B22 | Remove the per-reader conflict interval bound | `repeated_conflicts_keep_disjoint_verified_turns_and_skip_split_records` |
 | B23 | Discard an excess interval instead of extending quarantine | `repeated_conflicts_keep_disjoint_verified_turns_and_skip_split_records` |
+
+## All-argument agy exclusions and markerless Claude history
+
+All 67 changes below failed a regression test. Run the unchanged tests first, then mutate one condition at a time in isolated Rust test builds using the same reader, Linux ownership implementation and test bodies. Require an assertion failure in a named test. Compiler errors do not count. The live help comparison is a separate baseline check. The mutation runs use local fixtures, including a real child holding a presence lock.
+
+### Claude history
+
+| Local IDs | Independent changes in order | Failing test |
+| --- | --- | --- |
+| C1–C2 | Remove the idle exception from readiness, then from exit drain | `markerless_claude_history_is_idle_but_cannot_open_a_turn` |
+| C3–C6 | Ignore current or undated evidence, let later history override it, accept an explicit unknown source, accept an assistant as input | `markerless_idle_requires_valid_history_and_no_current_evidence` |
+| C7 | Mark untagged history verified | `markerless_claude_history_is_idle_but_cannot_open_a_turn` |
+| C8–C10 | Remove CLI entrypoint, remove UUID, include the process start second in history | `markerless_idle_requires_valid_history_and_no_current_evidence` |
+| C11–C12 | Skip unmarked input, bypass the historical branch | `markerless_claude_history_is_idle_but_cannot_open_a_turn` |
+
+### agy command detection and refresh
+
+| Local IDs | Independent changes in order | Failing test |
+| --- | --- | --- |
+| A1–A5 | Skip bare names, skip inline values, stop at the terminator, stop on a positional word, treat literal flags after the terminator as modes | `agy_go_flags_distinguish_modes_values_and_subcommands` |
+| A6–A7 | Bypass argv check, omit lock revalidation after the help subprocess replaces the lock | `agy_path_checks_real_process_descriptor_and_lock` |
+| A8–A12 | Ignore new names, replace previous names, ignore launcher change, ignore foreground change, rerun on a cache hit | `agy_help_tracks_launcher_and_process_updates` |
+| A13 | Continue reading on missing help evidence | `agy_path_checks_real_process_descriptor_and_lock` |
+| A14–A16 | Accept unsuccessful exit, oversized but syntactically valid help, too many commands | `agy_help_rejects_failed_or_oversized_probes` |
+| A17–A22 | Remove final newline, indentation, description, name length, character set and nonempty list checks | `reject_incomplete_or_unrecognized_help` |
+| A23–A25 | Drop two dashes, one dash, equals splitting | `agy_go_flags_distinguish_modes_values_and_subcommands` |
+| A26–A30 | Remove p, print, prompt, hub, remote-agent individually | `agy_go_flags_distinguish_modes_values_and_subcommands` |
+| A31–A36 | Remove 0, f, F, false, False, FALSE individually | `agy_go_flags_distinguish_modes_values_and_subcommands` |
+| A37–A55 | Omit each of the 19 initial names individually in R10–R28 order | `agy_go_flags_distinguish_modes_values_and_subcommands` |
+
+The first oversized example also cut off a line, so the newline check masked a missing size check. A valid list padded with blank lines isolates A15.

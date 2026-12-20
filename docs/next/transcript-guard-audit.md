@@ -568,3 +568,20 @@ All 30 independent changes below caused test failures in isolated Linux builds. 
 | D26–D27 | Discard discovered commands, bypass the injected registry in capability queries | `capability_query_observes_worker_refresh_only_in_its_own_registry` |
 | D28 | Probe again after a successful cache hit | `agy_concurrent_panes_wait_for_one_probe` |
 | D29–D30 | Evict the oldest disputed interval on overflow, retain its bounds but bypass its exclusion while scanning | `repeated_conflicts_keep_disjoint_verified_turns_and_skip_split_records` |
+
+## Sequence validation and split conflict intervals
+
+The unchanged isolated Linux suite passed. Each of the following 14 changes independently failed a named test with debug assertions disabled. S12 targets only scans with pending conflict intervals. The general one-slot change is already counted as D3.
+
+| IDs | One change per ID, in order | Failing test |
+| --- | --- | --- |
+| S1 | Restore the unchecked sequence expectation | `invalid_event_sequence_only_pauses_its_generation` |
+| S2–S3 | Accept a duplicate on drain, accept a regression on drain | `invalid_exit_sequence_cannot_rewind_the_cache_or_hide_exit` |
+| S4 | Permit forward jumps during live delivery | `invalid_event_sequence_only_pauses_its_generation` |
+| S5 | Reject a forced drain's retained suffix after eviction | `held_burst_survives_both_queues_or_reports_the_exit_gap` |
+| S6 | Silently discard invalid sequences and continue | `replacing_a_reader_cannot_reuse_a_consumed_sequence_in_place` |
+| S7–S8 | Classify a broken cursor as backpressure, start a drain on that broken cursor | `invalid_event_sequence_only_pauses_its_generation` |
+| S9–S10 | Let a reply consume the last sequence, let an uncacheable exit consume it | `last_sequence_is_reserved_for_a_cacheable_exit` |
+| S11 | Wrap the reader counter on a blocked notification | `blocked_notification_cannot_wrap_the_reader_sequence` |
+| S12–S13 | Reserve one slot with pending conflicts, omit settlement at a gap | `full_page_at_split_conflicts_settles_only_once_before_clean_input` |
+| S14 | Skip a sequence when numbering the fallback exit | `invalid_exit_sequence_cannot_rewind_the_cache_or_hide_exit` |

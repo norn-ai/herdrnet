@@ -169,11 +169,31 @@ Removing the non-Text check and the thread identity check separately caused the 
 
 The live reader stops before another record when its 32-event queue lacks room. A final and its turn end need two slots. One Claude tool record can confirm up to 128 pending text blocks. The reader moves those blocks into a FIFO and pages them before advancing again. It defers a blocked notification if the queue is full.
 
-The feed retains up to 32 events and 1 MiB before hook enrichment. If the next event does not fit, the reader keeps it and stops scanning. Identity and writer checks continue. Read the stream and send the last processed sequence as `after_seq` with the same generation. Only this prefix can be reclaimed live. A stale generation, a cursor beyond the published sequence or a lower cursor cannot advance or reverse that position. The position is shared across readers of this generation and disappears with the stream. Durable acknowledgement remains unavailable.
+The feed retains up to 32 events and 1 MiB before hook enrichment. If the next event does not fit, the reader keeps it and stops scanning. Identity and writer checks continue. Read the stream and send the last processed sequence as `after_seq` with the same generation. Only this prefix can be reclaimed live. A stale generation, a cursor beyond the published sequence or a lower cursor cannot advance or reverse that position. Only one consumer should advance the cursor. The fastest reader can release events before another reader consumes them. The position disappears with the stream. Durable acknowledgement remains unavailable.
 
 Check `backpressured` and `gaps` even on an empty read. Each gap is an inclusive sequence range after the requested cursor (zero by default). Status in `agent.events.info` uses the shared consumed position. A lagging reader can see an evicted prefix. A single event larger than the byte budget can leave an internal or trailing gap. Stream `last_seq` includes those events. A forced drain must still deliver `exited`. Its bounded suffix can displace unread events, even on a successful file drain. Releasing 17 held Codex turns live delivers sequences 1–32 and then 33–34. Immediate retirement without a consumer keeps 4–35 including exit and reports 1–3 missing.
 
 If the verified prefix ends inside a record, ignore that partial record on both live conflict recovery and exit. Preserve complete earlier public text as progress unless a complete end was also verified. In that case preserve the final and end in order. The exit event still reports `drain_complete=false` and `drain_error=incomplete_exit`.
+
+### Sequence assignment and failure containment
+
+Every generation starts with a fresh feed. The reader starts at zero. Only `Reader::publish` increments the reader counter and writes `seq`, immediately before enqueueing. Parser staging and retries allocate no sequence.
+
+| Source | Publication point |
+| --- | --- |
+| Codex progress, asynchronous replies and command ends | Eligible completed item |
+| Codex pending final without settlement | Joined input, cancellation, conflict boundary or exit releases it as progress |
+| Codex final and `turn.ended` | `finish` on a new start, verified EOF or release of a verified prefix. Cancellation publishes its end after any progress. |
+| Claude text | Eligible end-turn text immediately, tool-confirmed blocks one per scan iteration from the FIFO |
+| agy text | Accepted planner response |
+| `stuck` | Main loop confirms blocked state and queue space |
+| `exited` | Reader exit after drain, including an incomplete drain. If no exit was retained, `Feed::ensure_exit` assigns the next sequence after the feed's accepted prefix. |
+
+Only the first conflict interval crossing a split record can release a held pair. It consumes the pending reply and end, then isolates the turn. Further intervals on that record cannot release them again. The record itself is skipped. Test with both 30 and 31 occupied slots and three intervals in one line.
+
+Rollback restores the counter and unpublished events together. A clean retry of an initial rejected batch can start at one because nothing was accepted. A process replacement retires the old generation. Rebinding creates a new feed. Cache retries reuse the original sequence. Hook enrichment changes no cursor.
+
+A live feed requires the next contiguous positive integer. Retirement may deliver a strictly increasing suffix with explicit gaps. An oversized event advances the published position with a gap. Missing, malformed, repeated or regressing sequences pause that generation with `invalid_event_sequence` and `recovery=new_binding`. Its cached prefix stays readable. A clean ownership sample cannot repair the numbering. Retirement emits an incomplete exit using the accepted prefix. Never invent a numeric gap for an unnumbered record.
 
 ### Shared agy help state
 

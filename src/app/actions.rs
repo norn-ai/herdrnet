@@ -3741,6 +3741,76 @@ mod tests {
     }
 
     #[test]
+    fn transcript_first_session_exception_requires_a_new_identity_and_no_departure() {
+        for (changed, released) in [(true, false), (true, true), (false, false)] {
+            let mut app = app_with_workspaces(&["one"]);
+            let pane = app.workspaces[0].tabs[0].root_pane;
+            let id = app.terminal_id_attached_to(pane).unwrap();
+            if changed {
+                app.handle_app_event(state_changed(
+                    pane,
+                    Some(Agent::Claude),
+                    AgentState::Working,
+                ));
+            }
+            let epoch = app.terminals[&id].conversation_epoch;
+            app.update_terminal_state(pane, |terminal| {
+                assert!(!terminal.has_session_identity());
+                if !changed {
+                    // Agent acquisition alone also resets completion.
+                    return Some(terminal.set_detected_state_with_mutation(
+                        Some(Agent::Claude),
+                        AgentState::Working,
+                    ));
+                }
+                let mut change = terminal.set_agent_session_ref(
+                    "herdr:claude".into(),
+                    "claude".into(),
+                    crate::agent_resume::AgentSessionRef::id("main"),
+                    Some(1),
+                )?;
+                change.agent_released = released;
+                Some(change)
+            });
+            assert_eq!(
+                app.terminals[&id].conversation_epoch,
+                epoch + u64::from(!changed || released)
+            );
+        }
+    }
+
+    #[test]
+    fn transcript_conflicting_reply_never_consumes_the_hook_sequence() {
+        let mut app = app_with_workspaces(&["one"]);
+        let pane = app.workspaces[0].tabs[0].root_pane;
+        app.handle_app_event(state_changed(
+            pane,
+            Some(Agent::Claude),
+            AgentState::Working,
+        ));
+        app.handle_app_event(AppEvent::AgentSessionReported {
+            pane_id: pane,
+            source: "herdr:claude".into(),
+            agent_label: "claude".into(),
+            seq: Some(1),
+            session_ref: crate::agent_resume::AgentSessionRef::id("main"),
+            session_start_source: Some("startup".into()),
+            background_work_pending: None,
+        });
+        let report = |id: &str| crate::terminal::agent_replies::AgentReplyReport {
+            source: "herdr:claude".into(),
+            agent_label: "claude".into(),
+            seq: Some(2),
+            agent_session_id: Some(id.into()),
+            text: "reply".into(),
+            truncated: false,
+        };
+        assert_eq!(app.record_agent_reply(pane, report("other")), None);
+        assert_eq!(latest_reply_seq(&app, 0, pane), None);
+        assert_eq!(app.record_agent_reply(pane, report("main")), Some(1));
+    }
+
+    #[test]
     fn agent_replies_clear_when_the_session_changes() {
         let mut app = app_with_workspaces(&["one"]);
         let pane_id = app.workspaces[0].tabs[0].root_pane;

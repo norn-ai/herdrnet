@@ -1168,3 +1168,39 @@ fn only_absence_of_complete_records_is_idle() {
         assert_eq!(r.readiness(), None);
     }
 }
+
+#[test]
+fn exit_continues_past_isolated_scan_budget_to_a_clean_turn() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(crate::terminal::TerminalId::alloc().as_str());
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    let mut rows = codex();
+    rows.push(message("one", "bad", "hidden", "private"));
+    file.write_all(lines(&rows).as_bytes()).unwrap();
+    // Two valid lines span one 16 MiB scan without either being oversized.
+    let padding = "x".repeat(MAX_LINE as usize / 2);
+    for _ in 0..2 {
+        writeln!(file, r#"{{"type":"response_item","padding":"{padding}"}}"#).unwrap();
+    }
+    let mut tail = vec![message("one", "late", "commentary", "private")];
+    tail.extend(start("two"));
+    tail.extend([
+        message("two", "ok", "final_answer", "visible"),
+        complete("two", "visible"),
+    ]);
+    file.write_all(lines(&tail).as_bytes()).unwrap();
+    let end = file.metadata().unwrap().len();
+    let mut reader = Reader::new("codex", "main", 0);
+    let result = reader.drain_exit(&mut file);
+    drop(file);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(result, Ok(()));
+    assert_eq!(reader.offset, end);
+    assert_eq!(reader.issues.last_reason, Some("unknown_phase"));
+    assert_eq!(reader.events.len(), 3);
+    assert_eq!(reader.events[0]["text"], "visible");
+    assert_eq!(reader.events[1]["type"], "turn.ended");
+    assert_eq!(reader.events[2]["type"], "exited");
+    assert_eq!(reader.events[2]["drain_complete"], true);
+    assert!(!json!(reader.events).to_string().contains("private"));
+}

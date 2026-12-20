@@ -1,6 +1,6 @@
 # Transcript privacy and ownership mutation audit
 
-The Linux audit covered 298 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
+The Linux audit covered 326 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
 
 Run the baseline with inherited HERDR_* variables unset.
 
@@ -11,6 +11,8 @@ cargo test --locked --bin herdr -- transcript agent_replies_clear_when_the_sessi
 For each row, remove the indicated predicate or bypass only its rejection path in an isolated copy. Run the named test with `cargo test --locked --bin herdr TEST_NAME` and restore the predicate before the next run. For a projection, substitute the indicated field or include the raw record. Require an assertion failure. Compilation errors and timeouts do not count.
 
 The audit compiled the Linux and parser variants separately using the production modules and their focused tests. The application variants used copies of the affected functions in a separate test binary, selecting one changed body per process. The final suite ran against the normal checkout. An initial malformed JSON substitution produced the same invalid-record error via the object check. M17 instead skipped the invalid line to exercise the actual failure boundary.
+
+For A67–A70 the guard is the absence of a forwarding rule. Add one forbidden rule per run. For A78 replace the pinned handle with a fresh open of the fixture pathname, which now names a different file. A80–A84 substitute sensitive fields or remove required diagnostics in the real tracing calls. A tracing subscriber checks every emitted field and value.
 
 The ownership fixtures use a real foreground PTY, real descriptors and Linux locks. A supplied expected UID avoids requiring a privileged ownership change. Controlled observations simulate PID reuse and foreground replacement between checks. The conflict tests use concurrent Linux processes and synthetic Claude registrations. They cover other writers visible at the time of inspection. They cannot prove absence of an unobservable writer or one active only between conflict samples.
 
@@ -86,6 +88,26 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | A64 | Omit the deferred publication marker | `only_fresh_conflict_checks_admit_reads_but_identity_is_always_checked` |
 | A65 | Skip all subsequent rounds after the first check | `only_fresh_conflict_checks_admit_reads_but_identity_is_always_checked` |
 | A66 | Reuse the old round after a different inode appeared | `only_fresh_conflict_checks_admit_reads_but_identity_is_always_checked` |
+| A67 | Forward agent.events.read by target | `transcript_event_methods_never_leave_the_local_server` |
+| A68 | Forward agent.events.register by target | `transcript_event_methods_never_leave_the_local_server` |
+| A69 | Forward agent.events.unregister by terminal ID | `transcript_event_methods_never_leave_the_local_server` |
+| A70 | Route agent.events.info to the network | `transcript_event_methods_never_leave_the_local_server` |
+| A71 | Preserve replies when a prior session identity exists | `agent_replies_clear_when_the_session_changes` |
+| A72 | Permit first-session retention on agent acquisition alone | `transcript_first_session_exception_requires_a_new_identity_and_no_departure` |
+| A73 | Permit first-session retention when the agent leaves | `transcript_first_session_exception_requires_a_new_identity_and_no_departure` |
+| A74 | Clear matching early replies on first recognition | `transcript_first_session_keeps_matching_first_reply_only` |
+| A75 | Remove session conflict check from hook admission | `transcript_conflicting_reply_never_consumes_the_hook_sequence` |
+| A76 | Ignore a mismatch with the current native session ID | `transcript_conflicting_reply_never_consumes_the_hook_sequence` |
+| A77 | Omit the conversation epoch from binding identity | `registration_rebuild_and_revocation_fence_old_cursors_and_workers` |
+| A78 | Reopen the old pathname during exit instead of using the pinned descriptor | `exit_uses_the_pinned_inode_and_releases_held_final_even_on_error` |
+| A79 | Block a verified final and exit behind a failed drain | `exit_uses_the_pinned_inode_and_releases_held_final_even_on_error` |
+| A80 | Log the reader event queue as the isolation reason | `transcript_tracing_exposes_only_fixed_diagnostics` |
+| A81 | Include the session ID on pause | `transcript_tracing_exposes_only_fixed_diagnostics` |
+| A82 | Replace the previous reason with the session ID on resume | `transcript_tracing_exposes_only_fixed_diagnostics` |
+| A83 | Add the session ID to the idle event | `transcript_tracing_exposes_only_fixed_diagnostics` |
+| A84 | Remove the isolation byte offset | `transcript_tracing_exposes_only_fixed_diagnostics` |
+| A85 | Leave the epoch unchanged when clearing a conversation | `read_checks_the_current_binding_before_the_next_scan` |
+| A86 | Bypass the current agent check when recording a reply | `transcript_conflicting_reply_never_consumes_the_hook_sequence` |
 
 ## Linux process and file ownership
 
@@ -180,6 +202,13 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | L87 | Parse literal arguments beyond -- as flags | `agy_mode_must_be_a_verified_interactive_launch` |
 | L88 | Treat disabled web or remote modes as enabled | `agy_mode_must_be_a_verified_interactive_launch` |
 | L89 | Skip resolving the home alias before indexing Claude registrations | `claude_snapshot_is_shared_across_workers_and_refreshed_next_poll` |
+| L90 | Ignore a missing or malformed kind on a matching claimant | `claude_print_writers_contend_and_malformed_kinds_cannot_authorize_reads` |
+| L91 | Accept blank claimant kinds as valid evidence | `claude_print_writers_contend_and_malformed_kinds_cannot_authorize_reads` |
+| L92 | Exclude noninteractive kinds from writer detection | `claude_print_writers_contend_and_malformed_kinds_cannot_authorize_reads` |
+| L93 | Exclude sdk-cli registrations from writer detection | `claude_print_writers_contend_and_malformed_kinds_cannot_authorize_reads` |
+| L94 | Treat a vanished fdinfo entry as a failed check | `codex_snapshot_skips_departed_process_and_still_checks_remaining_writers` |
+| L95 | Stop checking remaining writers after a missing fdinfo entry | `codex_snapshot_skips_departed_process_and_still_checks_remaining_writers` |
+| L96 | Treat a vanished descriptor after fdinfo as a failed check | `codex_snapshot_skips_departed_process_and_still_checks_remaining_writers` |
 
 ## Claude and shared explicit input handling
 
@@ -343,3 +372,4 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | M25 | Report a zero complete-record cursor as missing metadata | `only_absence_of_complete_records_is_idle` |
 | M26 | Hide parser errors behind the idle state | `only_absence_of_complete_records_is_idle` |
 | M27 | Keep a verified reader in the metadata wait | `only_absence_of_complete_records_is_idle` |
+| M28 | Stop the exit drain at a scan boundary while a turn is isolated | `exit_continues_past_isolated_scan_budget_to_a_clean_turn` |

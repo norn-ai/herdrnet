@@ -517,6 +517,32 @@ mod tests {
     }
 
     #[test]
+    fn transcript_event_methods_never_leave_the_local_server() {
+        use serde_json::json;
+        for (method, params) in [
+            ("agent.events.info", json!({})),
+            ("agent.events.register", json!({"target":"reviewer@cpu1"})),
+            ("agent.events.read", json!({"target":"reviewer@cpu1"})),
+            (
+                "agent.events.unregister",
+                json!({"terminal_id":"terminal@cpu1"}),
+            ),
+        ] {
+            let request: Request = serde_json::from_value(json!({
+                "id":"local","method":method,"params":params
+            }))
+            .unwrap();
+            for machine in [Some("cpu2"), Some("cpu1"), None] {
+                assert_eq!(
+                    route(request.clone(), machine),
+                    Route::Here(request.clone()),
+                    "{method}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn targets_without_a_machine_or_with_this_machine_stay_here() {
         assert_eq!(
             route(get("reviewer"), Some("cpu2")),

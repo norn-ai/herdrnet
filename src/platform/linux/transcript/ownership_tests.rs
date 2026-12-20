@@ -436,6 +436,58 @@ fn claude_print_writers_contend_and_malformed_kinds_cannot_authorize_reads() {
 }
 
 #[test]
+fn codex_snapshot_skips_departed_process_and_still_checks_remaining_writers() {
+    use std::os::fd::AsRawFd;
+    let home = Home::new();
+    let file = File::create_new(home.path("rollout")).unwrap();
+    let meta = file.metadata().unwrap();
+    let owner = TranscriptOwner {
+        pid: 0,
+        born: 0,
+        since: 0,
+        device: meta.dev(),
+        inode: meta.ino(),
+    };
+    let mut child = Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(file.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let gone = PathBuf::from(format!("/proc/{pid}/fd/1"));
+    let info = fs::read_to_string(format!("/proc/{pid}/fdinfo/1")).unwrap();
+    let checks = WriterChecks::default();
+    let mut entries = vec![(pid, gone.clone())];
+    let snapshot = |checks: &WriterChecks, entries: Vec<_>| {
+        checks
+            .descriptors
+            .set(Some(HashMap::from([(
+                (owner.device, owner.inode),
+                entries,
+            )])))
+            .unwrap();
+    };
+    snapshot(&checks, entries.clone());
+    assert_eq!(
+        checks.verify("codex", "main", owner),
+        Err("writer_conflict")
+    );
+    let with_live = WriterChecks::default();
+    entries.push((
+        std::process::id(),
+        PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd())),
+    ));
+    snapshot(&with_live, entries);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(checks.verify("codex", "main", owner), Ok(()));
+    assert_eq!(competing_descriptor(&info, &gone, owner), Some(false));
+    assert_eq!(
+        with_live.verify("codex", "main", owner),
+        Err("writer_conflict")
+    );
+}
+
+#[test]
 fn claude_snapshot_is_shared_across_workers_and_refreshed_next_poll() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let home = Home::new();

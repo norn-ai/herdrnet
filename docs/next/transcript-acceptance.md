@@ -90,6 +90,10 @@ In an isolated Claude Code 2.1.352 TUI, a single process kept its PID and start 
 
 A session can change after the shared index was built. Before reporting a Claude conflict, recheck the potential competitor's registration, process identity and current session ID. This targets only competing entries and keeps the single directory scan per poll. The regression test switches sessions twice without restarting the process and checks the result against an already populated snapshot and the next fresh snapshot.
 
+A temporary Claude print process launched with `-p --input-format stream-json --output-format stream-json --verbose` registered as `kind=interactive` and `entrypoint=sdk-cli` while waiting for input. No prompt was sent. Only an interactive `cli` registration can establish reader ownership. A live claimant for the same session can still write in print mode. Any nonblank string kind on a matching competitor counts as contention. A missing, blank or non-string kind on that claim gives `writer_check_failed` and a retry. Other sessions remain readable.
+
+If a Codex candidate exits after indexing, a missing `fdinfo` or descriptor removes that candidate only. The test keeps another writer in the same snapshot and checks that it still blocks publication.
+
 ## Metadata readiness in preflight
 
 Query `agent.events.info` and inspect the target terminal in `integrations[cli].failures`. A static capability describes the parser, while readiness depends on the live stream. The server evaluates elapsed time at query time using a monotonic clock, even if a worker has returned no result. Repeated queries leave the timer unchanged.
@@ -103,6 +107,10 @@ A stalled initial check and a pending metadata verification share a 10 second de
 ## Lifecycle
 
 The lifecycle tests cover default isolation, opt-in, revocation with a pending worker, generation mismatch after rebinding, eviction by count and bytes, and exit while a read is pending. The exit cases unlink the source while holding its descriptor. Both a late completion and a held completion must yield an ordered final reply, turn end and process exit.
+
+A replacement at the old pathname cannot change the exit snapshot. If a malformed tail follows a verified final held for delivery, publish that final and its turn end before the single incomplete exit event. If an isolated turn spans the 16 MiB scan budget, continue draining up to the pinned length. Only a verified new turn can resume publication.
+
+All four `agent.events.*` methods stay local even with a machine-qualified target. A conversation clear invalidates the old binding before the next poll. The tracing test records the actual structured events for idle, pause, isolation and recovery. It checks the complete field sets and values, including fixed messages, terminal ID, CLI label, reason codes, recovery policy, byte offset and isolated turn count. Session IDs, turn IDs and text must stay out of diagnostics.
 
 Removing the non-Text check and the thread identity check separately caused the corresponding regression tests to fail on private text reaching the event queue. Both guards were restored before validation.
 

@@ -722,6 +722,105 @@ mod tests {
     }
 
     #[test]
+    fn transcript_tracing_exposes_only_fixed_diagnostics() {
+        use tracing_subscriber::{layer::SubscriberExt, Layer};
+        // Tracing caches callsite interest process-wide. Other tests can
+        // register these same callsites while a local subscriber is installed.
+        const CHILD: &str = "HERDR_TEST_TRANSCRIPT_TRACE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = "app::transcripts::tests::transcript_tracing_exposes_only_fixed_diagnostics";
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        type Fields = Vec<(String, String)>;
+        #[derive(Clone, Default)]
+        struct Capture(Arc<std::sync::Mutex<Vec<Fields>>>);
+        impl<S: tracing::Subscriber> Layer<S> for Capture {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let mut fields = Vec::new();
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        fields.push((field.name().to_owned(), format!("{value:?}")));
+                    },
+                );
+                self.0.lock().unwrap().push(fields);
+            }
+        }
+        let capture = Capture::default();
+        let mut feed = checking_feed("codex");
+        feed.binding.session = "private-session".into();
+        let mut reader = Reader::new("codex", &feed.binding.session, 0);
+        reader
+            .events
+            .push_back(json!({"text":"private-body","turn_id":"private-turn"}));
+        reader.issues = TurnIssues {
+            count: 1,
+            last_reason: Some("unknown_phase"),
+            offset: 37,
+        };
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(capture.clone()),
+            || {
+                feed.transition(Some("awaiting_records"));
+                feed.accept(
+                    Scan {
+                        reader: Some(reader),
+                        error: Some("unknown_phase"),
+                        ..Default::default()
+                    },
+                    false,
+                );
+                feed.transition(None);
+            },
+        );
+        let records = capture.0.lock().unwrap();
+        let id = feed.terminal.to_string();
+        let common = [("terminal", id.as_str()), ("cli", "codex")];
+        let expected: [&[(&str, &str)]; 4] = [
+            &[("message", "waiting for first transcript record")],
+            &[
+                ("message", "transcript paused"),
+                ("reason", r#""unknown_phase""#),
+                ("recovery", r#""next_turn""#),
+            ],
+            &[
+                ("message", "transcript turn isolated"),
+                ("reason", r#""unknown_phase""#),
+                ("offset", "37"),
+                ("isolated_turns", "1"),
+            ],
+            &[
+                ("message", "transcript resumed"),
+                ("previous", r#""unknown_phase""#),
+            ],
+        ];
+        assert_eq!(records.len(), expected.len());
+        for (fields, specific) in records.iter().zip(expected) {
+            assert_eq!(fields.len(), common.len() + specific.len());
+            for (key, value) in common.iter().chain(specific) {
+                assert!(
+                    fields.iter().any(|(k, v)| k == key && v == value),
+                    "{key} in {fields:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn idle_stream_is_visible_without_a_failure_and_starts_grace_on_first_record() {
         let mut feed = checking_feed("claude");
         let id = feed.terminal.clone();
@@ -1012,6 +1111,84 @@ mod tests {
             read(&mut app, json!({"target":target}))["error"]["code"],
             "agent_events_unavailable"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exit_uses_the_pinned_inode_and_releases_held_final_even_on_error() {
+        use std::os::unix::fs::MetadataExt;
+        for fail in [false, true] {
+            let mut feed = checking_feed("codex");
+            let session = generation();
+            feed.binding.session = session.clone();
+            let path = std::env::temp_dir().join(&session);
+            let meta = json!({"type":"session_meta","payload":{"id":session,"session_id":session,"source":"cli","thread_source":"user","originator":"codex-tui"}});
+            let mut file = std::fs::File::create_new(&path).unwrap();
+            use std::io::Write;
+            writeln!(file, "{meta}").unwrap();
+            drop(file);
+            let file = std::fs::File::open(&path).unwrap();
+            let stat = file.metadata().unwrap();
+            let mut reader = Reader::new("codex", &session, 0);
+            let mut scan = Scan {
+                owner: Some(TranscriptOwner {
+                    pid: 0,
+                    born: 0,
+                    since: 0,
+                    device: stat.dev(),
+                    inode: stat.ino(),
+                }),
+                file: Some(file),
+                ..Default::default()
+            };
+            if fail {
+                let event = |p: Value| json!({"type":"event_msg","payload":p});
+                let mut writer = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap();
+                for row in [
+                    event(json!({"type":"task_started","turn_id":"t","started_at":1})),
+                    event(
+                        json!({"type":"item_completed","thread_id":session,"turn_id":"t","item":{"type":"UserMessage","id":"u"}}),
+                    ),
+                    event(
+                        json!({"type":"item_completed","thread_id":session,"turn_id":"t","item":{"type":"AgentMessage","id":"a","phase":"final_answer","content":[{"type":"Text","text":"verified"}]}}),
+                    ),
+                    event(
+                        json!({"type":"task_complete","turn_id":"t","last_agent_message":"verified"}),
+                    ),
+                ] {
+                    writeln!(writer, "{row}").unwrap();
+                }
+                reader.poll(BufReader::new(scan.file.as_ref().unwrap()), false, false);
+                assert_eq!(reader.events.len(), 2);
+                writeln!(writer, "invalid tail").unwrap();
+            }
+            scan.reader = Some(reader);
+            feed.accept(scan, true);
+            assert!(feed.events.is_empty());
+            let mut scan = feed.scan.take().unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, b"replacement\n").unwrap();
+            scan.error = scan
+                .drain(&feed.binding, &platform::WriterChecks::default())
+                .err();
+            std::fs::remove_file(path).unwrap();
+            feed.draining = true;
+            feed.accept(scan, false);
+            if fail {
+                assert_eq!(feed.events.len(), 3);
+                assert_eq!(feed.events[0]["text"], "verified");
+                assert_eq!(feed.events[1]["type"], "turn.ended");
+            } else {
+                assert_eq!(feed.events.len(), 1);
+            }
+            let exit = feed.events.back().unwrap();
+            assert_eq!(exit["type"], "exited");
+            assert_eq!(exit["drain_complete"], !fail);
+            assert_eq!(exit["drain_error"], json!(fail.then_some("invalid_record")));
+        }
     }
 
     #[tokio::test]

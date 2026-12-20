@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::MetadataExt,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 fn birth(pid: u32) -> Option<u64> {
@@ -332,11 +332,25 @@ type ClaudeIndex = HashMap<String, Vec<(u32, u64, PathBuf)>>;
 #[derive(Default)]
 pub(crate) struct WriterChecks {
     descriptors: OnceLock<Option<DescriptorIndex>>,
-    rollout_names: OnceLock<Option<Vec<String>>>,
+    rollout_names: Arc<OnceLock<Option<Vec<String>>>>,
     claude: OnceLock<Option<ClaudeIndex>>,
 }
 
 impl WriterChecks {
+    // Only the missing-file diagnostic can use names from an earlier tick.
+    // Neither writer index may outlive the poll that collected it.
+    pub(crate) fn fresh_poll(&self) -> Self {
+        Self {
+            rollout_names: self.rollout_names.clone(),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_inventory(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.rollout_names, &other.rollout_names)
+    }
+
     pub(crate) fn verify(
         &self,
         cli: &str,
@@ -472,7 +486,7 @@ fn inherited_before_exec(
 }
 
 // A missing rollout has no fd to locate it. Inspect names only, never
-// contents, once per poll and only for Codex panes without a verified fd.
+// contents, once per conflict round and only for Codex panes without a verified fd.
 fn rollout_names(home: &Path) -> Option<Vec<String>> {
     let root = home.join(".codex/sessions");
     if fs::symlink_metadata(&root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {

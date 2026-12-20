@@ -935,6 +935,10 @@ pub(crate) const TRANSCRIPT_OWNERSHIP: bool = cfg!(target_os = "linux");
 pub(crate) struct WriterChecks {}
 #[cfg(not(target_os = "linux"))]
 impl WriterChecks {
+    pub(crate) fn fresh_poll(&self) -> Self {
+        Self::default()
+    }
+
     pub(crate) fn verify(&self, _: &str, _: &str, _: TranscriptOwner) -> Result<(), &'static str> {
         Err("ownership_unverified")
     }

@@ -210,10 +210,11 @@ fn missing_rollout_never_authorizes_or_hides_an_existing_unowned_file() {
     assert_eq!(check(&poll), Some(NO_RECORDS));
     let path = home.path(&format!("{dir}/rollout-time-main.jsonl"));
     fs::write(&path, b"sample").unwrap();
-    assert_eq!(check(&poll), Some(NO_RECORDS));
+    let next = poll.fresh_poll();
+    assert_eq!(check(&next), Some(NO_RECORDS));
     assert_eq!(check(&WriterChecks::default()), Some(UNVERIFIED));
     let writer = File::options().write(true).open(&path).unwrap();
-    assert_eq!(check(&poll), None);
+    assert_eq!(check(&next), None);
     drop(writer);
     fs::remove_file(path).unwrap();
     let link = home.path(".codex/sessions/other");
@@ -973,5 +974,46 @@ fn measure_transcript_owner_checks() {
         for (mut child, _, _) in writers {
             assert!(child.wait().unwrap().success());
         }
+    }
+}
+
+#[test]
+fn rollout_inventory_reuse_never_reuses_writer_evidence() {
+    let first = WriterChecks::default();
+    first.descriptors.set(Some(Default::default())).unwrap();
+    first.claude.set(Some(Default::default())).unwrap();
+    let next = first.fresh_poll();
+    assert!(first.shares_inventory(&next));
+    assert!(next.descriptors.get().is_none());
+    assert!(next.claude.get().is_none());
+}
+
+#[test]
+fn measure_missing_rollout_inventory() {
+    let home = Home::new();
+    for i in 0..2297 {
+        File::create_new(home.path(&format!(
+            ".codex/sessions/2026/01/{:02}/rollout-time-{i}.jsonl",
+            1 + i % 31
+        )))
+        .unwrap();
+    }
+    for interval in [1, 8] {
+        let mut round = WriterChecks::default();
+        let start = std::time::Instant::now();
+        let mut scans = 0;
+        for tick in 0..80 {
+            if tick % interval == 0 {
+                round = WriterChecks::default();
+            }
+            let checks = round.fresh_poll();
+            scans += usize::from(checks.rollout_names.get().is_none());
+            assert!(checks.rollout_absent(&home.0, "unwritten"));
+        }
+        assert_eq!(scans, 80 / interval);
+        eprintln!(
+            "2297 names, {scans} inventories in 80 ticks: {:.3} ms/tick",
+            start.elapsed().as_secs_f64() * 1000.0 / 80.0
+        );
     }
 }

@@ -78,8 +78,8 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | A54 | Report a missing first file as a lost source | `idle_stream_is_visible_without_a_failure_and_starts_grace_on_first_record` |
 | A55 | Remove the reader readiness classification from the poll | `empty_file_then_unverified_record_then_valid_input_keeps_one_reader` |
 | A56 | Relabel failed ownership as a missing source | `idle_stream_is_visible_without_a_failure_and_starts_grace_on_first_record` |
-| A57 | Start a new conflict round every tick | `conflict_rounds_share_only_the_deadline` |
-| A58 | Never renew the conflict round | `conflict_rounds_share_only_the_deadline` |
+| A57 | Start a new conflict round every tick | `conflict_rounds_share_deadline_and_rollout_names_only` |
+| A58 | Never renew the conflict round | `conflict_rounds_share_deadline_and_rollout_names_only` |
 | A59 | Defer agy despite its exclusive lock | `only_fresh_conflict_checks_admit_reads_but_identity_is_always_checked` |
 | A60 | Read again in the same round | `only_fresh_conflict_checks_admit_reads_but_identity_is_always_checked` |
 | A61 | Forget the last checked round | `only_fresh_conflict_checks_admit_reads_but_identity_is_always_checked` |
@@ -392,7 +392,7 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 
 ## Follow-up deletion checks
 
-Each experiment used an isolated copy of the production condition and the named regression test. Both unmodified baselines passed. Each changed implementation compiled and failed an assertion. Counts include repeated checks of older guards in the new context.
+Each experiment used an isolated copy of the production condition and the named regression test. All unmodified baselines passed. Each changed implementation compiled and failed an assertion. Counts include repeated checks of older guards in the new context.
 
 ### Claude resume
 
@@ -427,3 +427,13 @@ All 56 changes failed `agy_go_flags_distinguish_modes_values_and_subcommands`. E
 | R63 | Stop consuming separate values |
 | R64 | Consume another word after an inline value |
 | R65 | Invert the boolean mode guard |
+
+### Codex missing-file inventory
+
+All three changes failed `rollout_inventory_reuse_never_reuses_writer_evidence`. Together the three follow-up groups caught 68 of 68 mutations.
+
+| ID | Single change |
+| --- | --- |
+| R66 | Discard the inventory between ticks of the same round |
+| R67 | Carry forward the Codex writer descriptor index |
+| R68 | Carry forward the Claude registration index |

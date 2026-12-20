@@ -3,6 +3,7 @@
 Run from the checkout with inherited HERDR_* variables unset.
 
 ```sh
+cargo test --locked --bin herdr measure_missing_rollout_inventory -- --nocapture
 cargo test --locked --bin herdr measure_transcript_owner_checks -- --nocapture
 cargo test --locked --bin herdr -- transcript agent_replies_clear_when_the_session_changes
 ```
@@ -10,6 +11,10 @@ cargo test --locked --bin herdr -- transcript agent_replies_clear_when_the_sessi
 ## Linux prerequisites
 
 Codex requires a readable `ino:` line in `/proc/<pid>/fdinfo/<fd>` on the running kernel. Without that evidence a writable rollout descriptor cannot authorize a read. An existing rollout then reports `ownership_unverified` in the Codex failures returned by `agent.events.info`. A genuinely absent first rollout can still be idle. The kernel version alone does not establish this prerequisite.
+
+## Missing Codex rollout
+
+The debug fixture creates 2,297 synthetic names across 31 day directories and checks one missing ID over 80 simulated 250 ms ticks. Rebuilding every tick took 1.085 ms per tick on cpu2. Sharing names for eight ticks took 0.161 ms per tick, including the suffix lookup. The test asserts 80 versus 10 inventories and imposes no timing threshold. These measurements isolate name discovery and exclude descriptor and writer checks.
 
 ## Ownership cost per poll
 
@@ -112,7 +117,7 @@ Query `agent.events.info` and inspect the target terminal in `integrations[cli].
 
 Determine idleness from file evidence. A confirmed missing first file, an empty file or an unfinished first JSONL line yields `awaiting_records` with no failure, however long the wait. The first complete record advances the cursor. An unresolved record remains visible even when later polls find no new bytes. Verification and explicit errors take precedence over the cursor check.
 
-For Claude and agy, verify the live registry or presence lock first. Only a missing path qualifies as absent. A rejected link or a broken directory remains an ownership failure. Codex has no descriptor to locate a missing file. If the foreground check finds no verified writable transcript, workers share one lazy inventory of rollout names under the default year/month/day layout per poll. It can establish absence only. A matching name never grants read access. Losing a previously bound path reports a failure.
+For Claude and agy, verify the live registry or presence lock first. Only a missing path qualifies as absent. A rejected link or a broken directory remains an ownership failure. Codex has no descriptor to locate a missing file. If the foreground check finds no verified writable transcript, workers share one lazy inventory of rollout names under the default year/month/day layout per two-second conflict round. A newly created file without a verified descriptor can take until the next round to change the diagnostic. Every tick still checks for a writable descriptor before consulting names. Neither writer index is cached across ticks. It can establish absence only. A matching name never grants read access. Losing a previously bound path reports a failure.
 
 On Claude resume, a historical typed or queued input can establish the format if it has a valid timestamp, matching session, explicit main chain, user role, CLI entrypoint and nonempty UUID, and passes the normal exclusions. A historical input cannot start a turn, populate the deduplication set or release replies. The idle reader remains verified at unchanged EOF and exits with a complete drain. A history with no qualifying input supplies no such evidence.
 

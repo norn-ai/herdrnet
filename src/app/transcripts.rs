@@ -40,7 +40,7 @@ fn generation() -> String {
 pub(super) struct Feeds {
     registered: HashSet<TerminalId>,
     next: Option<Instant>,
-    conflict_round: Option<Instant>,
+    conflict_round: Option<(Instant, platform::WriterChecks)>,
     live: HashMap<TerminalId, Feed>,
     exited: VecDeque<Feed>,
     retiring: Vec<Feed>,
@@ -81,6 +81,7 @@ struct Sweep {
 }
 
 impl Sweep {
+    #[cfg(all(test, unix))]
     fn new(round: Instant) -> Self {
         Self {
             round,
@@ -525,11 +526,17 @@ impl Feed {
 
 impl Feeds {
     fn sweep(&mut self, now: Instant) -> Arc<Sweep> {
-        let round = self.conflict_round.get_or_insert(now);
+        let (round, checks) = self
+            .conflict_round
+            .get_or_insert_with(|| (now, Default::default()));
         if now.saturating_duration_since(*round) >= CONFLICT_INTERVAL {
             *round = now;
+            *checks = Default::default();
         }
-        Arc::new(Sweep::new(*round))
+        Arc::new(Sweep {
+            round: *round,
+            writers: checks.fresh_poll(),
+        })
     }
 
     pub(super) fn register(&mut self, id: TerminalId) {
@@ -1407,7 +1414,7 @@ mod tests {
     }
 
     #[test]
-    fn conflict_rounds_share_only_the_deadline() {
+    fn conflict_rounds_share_deadline_and_rollout_names_only() {
         let mut feeds = Feeds::default();
         let start = Instant::now();
         let first = feeds.sweep(start);
@@ -1415,11 +1422,13 @@ mod tests {
             let next = feeds.sweep(start + Duration::from_millis(250 * tick));
             assert_eq!(first.round, next.round);
             assert!(!Arc::ptr_eq(&first, &next));
+            #[cfg(target_os = "linux")]
+            assert!(first.writers.shares_inventory(&next.writers));
         }
-        assert_ne!(
-            first.round,
-            feeds.sweep(start + Duration::from_secs(2)).round
-        );
+        let next = feeds.sweep(start + Duration::from_secs(2));
+        assert_ne!(first.round, next.round);
+        #[cfg(target_os = "linux")]
+        assert!(!first.writers.shares_inventory(&next.writers));
     }
 
     #[tokio::test]

@@ -101,13 +101,6 @@ impl Reader {
         if msg["model"] == "<synthetic>" {
             return Ok(());
         }
-        if row["madeBy"] != "model"
-            || msg["type"] != "message"
-            || msg["role"] != "assistant"
-            || msg["model"].as_str().is_none_or(str::is_empty)
-        {
-            return Err("invalid_assistant_format");
-        }
         let Some([block]) = msg["content"].as_array().map(Vec::as_slice) else {
             return Err("missing_block");
         };
@@ -115,6 +108,13 @@ impl Reader {
             Some("thinking" | "redacted_thinking") => return Ok(()),
             Some("text" | "tool_use") => {}
             _ => return Err("unknown_content"),
+        }
+        if row["madeBy"] != "model"
+            || msg["type"] != "message"
+            || msg["role"] != "assistant"
+            || msg["model"].as_str().is_none_or(str::is_empty)
+        {
+            return Err("invalid_assistant_format");
         }
         let index = row["apiBlockIndex"].as_u64().ok_or("missing_block_index")?;
         let model = required(&msg["id"])?;

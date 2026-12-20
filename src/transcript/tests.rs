@@ -1034,3 +1034,33 @@ fn pending_progress_obeys_display_limit_on_every_release_path() {
         assert_eq!(e["source_truncated"], false);
     }
 }
+
+#[test]
+fn claude_skips_native_thinking_and_recovers_from_unclassified_assistant() {
+    let mut rows = candidate_rows("claude");
+    let reply = rows.pop().unwrap();
+    rows.truncate(2);
+    rows[1].as_object_mut().unwrap().remove("madeBy");
+    rows[1]["message"]["content"] = json!([{"type":"thinking","thinking":"private"}]);
+    rows.push(reply.clone());
+    let good = replay("claude", &rows);
+    assert_eq!(good.paused, None);
+    assert_eq!(good.issues.count, 0);
+    assert_eq!(good.events[0]["text"], "Choose?");
+    let mut unclassified = reply.clone();
+    unclassified.as_object_mut().unwrap().remove("madeBy");
+    unclassified["message"]["content"][0]["text"] = json!("private");
+    rows.insert(2, unclassified);
+    let mut r = replay("claude", &rows);
+    assert!(r.events.is_empty());
+    assert_eq!(r.paused, Some("invalid_assistant_format"));
+    assert_eq!(r.paused.map(recovery), Some("next_turn"));
+    let mut input = rows[0].clone();
+    input["uuid"] = json!("new");
+    rows.extend([input, reply]);
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert_eq!(r.paused, None);
+    assert_eq!(r.issues.last_reason, Some("invalid_assistant_format"));
+    assert_eq!(r.events.len(), 1);
+    assert_eq!(r.events[0]["turn_id"], "new");
+}

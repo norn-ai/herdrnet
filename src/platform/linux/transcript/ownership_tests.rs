@@ -473,6 +473,15 @@ fn codex_reused_descriptor_must_match_flags_inode_and_current_file() {
     assert_eq!(competing_descriptor(&old, &path, owner), Some(true));
     assert_eq!(competing_descriptor("flags: 0100002", &path, owner), None);
     let checks = WriterChecks::default();
+    // Only this slot is being replaced. Other tests may fork while it is
+    // open, leaving another live copy of the original file in a child.
+    checks
+        .descriptors
+        .set(Some(HashMap::from([(
+            (owner.device, owner.inode),
+            vec![(std::process::id(), path.clone())],
+        )])))
+        .unwrap();
     assert_eq!(
         checks.verify("codex", "main", owner),
         Err("writer_conflict")

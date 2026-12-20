@@ -10,6 +10,14 @@ fn limit_reply(reply: &mut Value) {
 }
 
 impl Reader {
+    pub(super) fn publish_pending_progress(&mut self) {
+        if let Some(mut reply) = self.pending.take() {
+            reply["phase"] = json!("progress");
+            limit_reply(&mut reply);
+            self.publish(reply);
+        }
+    }
+
     pub(super) fn codex(&mut self, row: &Value, held: bool) -> Check {
         let p = &row["payload"];
         if row["type"] == "session_meta" {
@@ -80,7 +88,7 @@ impl Reader {
                 return Err("missing_input");
             }
             if kind == "turn_aborted" {
-                self.pending = None;
+                self.publish_pending_progress();
                 event["reason"] = json!("cancelled");
             } else {
                 // The summary is optional evidence. Never produce text from it.
@@ -120,11 +128,7 @@ impl Reader {
             }
             // A joined input supersedes the apparent final. Publish it once
             // for the inputs present when it was observed, before joining.
-            if let Some(mut earlier) = self.pending.take() {
-                earlier["phase"] = json!("progress");
-                limit_reply(&mut earlier);
-                self.publish(earlier);
-            }
+            self.publish_pending_progress();
             self.inputs.push(id.into());
             return Ok(());
         }

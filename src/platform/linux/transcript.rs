@@ -292,3 +292,54 @@ mod tests {
         }
     }
 }
+
+// Exercise the /proc scan with separate writers and the default session layout.
+// Report timing for manual comparisons, never impose a wall-clock CI threshold.
+#[cfg(test)]
+#[test]
+fn measure_transcript_owner_checks() {
+    use std::{
+        process::{Command, Stdio},
+        time::Instant,
+    };
+    let home = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(crate::terminal::TerminalId::alloc().as_str());
+    let dir = home.join(".codex/sessions/2026/01/01");
+    fs::create_dir_all(&dir).unwrap();
+    let mut writers = Vec::new();
+    for count in [1, 15] {
+        while writers.len() < count {
+            let id = format!("sample-{}", writers.len());
+            let file = File::create_new(dir.join(format!("rollout-time-{id}.jsonl"))).unwrap();
+            // The open output descriptor is inherited across exec.
+            let child = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(file)
+                .spawn()
+                .unwrap();
+            writers.push((child, id));
+        }
+        let start = Instant::now();
+        for _ in 0..100 {
+            for (child, id) in &writers {
+                let pid = child.id();
+                let group = foreground_process_group_id(pid);
+                let born = birth(pid).unwrap();
+                assert!(writable_transcript(pid, &home, "codex", id).is_some());
+                assert_eq!(birth(pid), Some(born));
+                assert_eq!(foreground_process_group_id(pid), group);
+                assert!(fs::read_to_string("/proc/stat")
+                    .unwrap()
+                    .lines()
+                    .any(|l| l.starts_with("btime ")));
+            }
+        }
+        eprintln!("{count} writers: {:?} per sweep", start.elapsed() / 100);
+    }
+    for (mut child, _) in writers {
+        assert!(child.wait().unwrap().success());
+    }
+    fs::remove_dir_all(home).unwrap();
+}

@@ -4,6 +4,8 @@ use super::*;
 use crate::terminal::agent_replies::MAX_AGENT_REPLY_BYTES;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+const MAX_PENDING_BLOCKS: usize = 128;
+
 #[derive(Default)]
 pub(super) struct Evidence {
     blocks: HashSet<(String, u64)>,
@@ -142,7 +144,7 @@ impl Reader {
         event["apiBlockIndex"] = json!(index);
         match msg["stop_reason"].as_str() {
             Some("tool_use") => {
-                if self.evidence.before_tool.len() >= MAX_EVENTS {
+                if self.evidence.before_tool.len() >= MAX_PENDING_BLOCKS {
                     return Err("too_many_pending_blocks");
                 }
                 self.evidence.before_tool.push(event);

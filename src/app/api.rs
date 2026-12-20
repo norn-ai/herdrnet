@@ -1150,6 +1150,23 @@ impl App {
                     },
                 )
             }
+            Method::AgentEventsRegister(params) => {
+                let resolved = match self.resolve_agent(&params.target) {
+                    Ok(agent) => agent,
+                    Err(err) => return responses::encode_error_body(request.id, err),
+                };
+                self.transcripts.register(resolved.terminal_id.clone());
+                return responses::encode_success(
+                    request.id,
+                    ResponseResult::AgentEvents {
+                        stream: serde_json::json!({"terminal_id":resolved.terminal_id}),
+                    },
+                );
+            }
+            Method::AgentEventsUnregister(params) => {
+                self.transcripts.unregister(&params.terminal_id);
+                return responses::encode_success(request.id, ResponseResult::Ok {});
+            }
             Method::AgentEventsRead(params) => return self.handle_agent_events(request.id, params),
             Method::AgentReplies(params) => return self.handle_agent_replies(request.id, params),
             Method::AgentToolCalls(params) => {

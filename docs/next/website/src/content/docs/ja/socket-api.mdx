@@ -103,7 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | ペイン | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_agent_reply`、`pane.report_agent_tool_call`、`pane.report_agent_request`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.set_remote_answers`、`pane.close`、`pane.wait_for_output` |
 | ポップアップ | `popup.close` |
 | レイアウト | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| エージェント | `agent.list`、`agent.list_network`、`agent.get`、`agent.events.info`、`agent.events.read`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
+| エージェント | `agent.list`、`agent.list_network`、`agent.get`、`agent.events.info`、`agent.events.register`、`agent.events.unregister`、`agent.events.read`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
 | イベント | `events.subscribe`、`events.wait` |
 | インテグレーション | `integration.install`、`integration.uninstall` |
 | プラグイン | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -646,16 +646,24 @@ workspace の get/list 応答は結果の `tokens` マップを公開し、ス�
 ```
 
 ```json
-{"id":"read","method":"agent.events.read","params":{"target":"w1:p1","after_seq":2}}
+{"id":"enable","method":"agent.events.register","params":{"target":"w1:p1"}}
+```
+
+```json
+{"id":"read","method":"agent.events.read","params":{"target":"w1:p1"}}
 ```
 
 稼働中のサーバーで `result.info` を確認します。サーバーインスタンス、世代、各 CLI の形式と判定根拠、使用中のファイルの検証結果を返します。第 1 世代では永続ログ、再生、受領確認、引き継ぎ時の復元を提供せず、`ready` は false です。メソッドがない場合や `paused` が null でない場合は切り替えを保留します。
 
-`agent.events.read` は `agent.get` と同様にローカルの対象を解決します。`result.stream` は任意の `after_seq` より後のメモリ上のイベントを最大 128 件返します。端末、セッション、プロセス、最古の番号を確認してください。対象を確認できない場合は `agent_events_unavailable` を返します。未完了の終了は `info.exited` に記録し、終了コードやシグナルを推測しません。
+既定では読み取りません。ローカルの `target` を指定して `agent.events.register` で端末を登録し、`result.stream.terminal_id` を保存します。この `terminal_id` を `agent.events.unregister` に渡すと読み取りを止め、キャッシュと処理中の結果を破棄します。登録一覧は `info.registered` で確認できます。引き継ぎ後は再登録が必要です。
+
+初回の `agent.events.read` は `target` のみ指定し、`result.stream.generation` と処理済みの番号を一緒に保存します。`after_seq` にはこの世代が必須です。再構築後は 1 から過去の記録が再送される場合があります。`agent_events_reset` では古いカーソルを破棄し、ネイティブ ID を照合してから再開します。初回に対象を確認できない場合は `agent_events_unavailable` が返ります。`first_seq` で欠落を確認してください。各ストリームは最大 32 件で、フック情報追加前のシリアライズサイズは合計 1 MiB までです。
+
+終了時の読み取り中は `info.retiring` を確認します。`info.exited` にある世代は対象を省略して `generation` と任意の `after_seq` で取得します。端末ごとに最新の終了済みストリームを一つ、全体で最大 16 件保持します。読み取り未完了時は `paused` で通知し、終了を確定しません。キャンセルまたは終了時に完了の根拠がない場合、記録済みの完全な公開回答は進捗として配信します。キャンセルを確認した場合のみキャンセルの `turn.ended` を配信します。ツール開始が終了より遅く届くことがあるため、受信時刻で所要時間を計算しないでください。
 
 Linux では Codex TUI の前景プロセスがユーザースレッドの記録ファイルを書き込み用に開いている必要があります。完了した commentary と非同期通知は進捗です。最終回答とキャンセルには同じターンの完了または中止の記録が必要です。コマンド時刻は null の場合があります。入力 ID はファイルから取得します。
 
-ネイティブ版 Claude Code と agy は、対話モードで完結した公開テキストを進捗としてのみ配信します。`public_messages` と `complete` は個別に確認してください。どちらの CLI も `final` と `complete` は false で、理由は `complete_paused` に示されます。Stop の概要やツール呼び出しのない応答の後にも作業が続く場合があります。本文の質問からリモート要求は生成しません。既存の最終回答と呼び出しの API は変わりません。
+ネイティブ版 Claude Code と agy は、対話モードで完結した公開テキストを進捗としてのみ配信します。`public_messages` と `complete` は個別に確認してください。どちらの CLI も `final` と `complete` は false で、理由は `complete_paused` に示されます。Stop の概要やツール呼び出しのない応答の後にも作業が続く場合があります。本文の質問からリモート要求は生成しません。初回のセッション認識時、`agent.replies` は連携元とネイティブセッション ID が一致する回答だけを保持します。ID のない回答は破棄し、以降のセッション変更時は会話を消去します。
 
 Claude と agy の `complete_paused=status_evidence_and_transcript_drain_pending` は、既存の状態シグナルとターン終了時の記録の再読み取りがまだ連携していないことを示します。進捗の配信は独立して利用できます。状態シグナルを受け取ったら、セッションとターンを確認し、対応する記録範囲の末尾まで読み、未配信の公開応答を順番に配信してからターンを確定します。不完全なレコードや読み取りエラーがある間は確定を保留します。応答と進捗の本文はすべて記録ファイルから取得します。`turn.ended` の `evidence` は実際に使ったシグナルを、`reason` は結果を示します。Codex はすでに `task_complete` または `turn_aborted` を根拠として報告します。
 

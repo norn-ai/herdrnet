@@ -9,18 +9,36 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::BufReader,
     sync::mpsc,
     time::{Duration, Instant},
 };
 
+const CACHE_BYTES: usize = 1024 * 1024;
+const CLOSED_STREAMS: usize = 16;
+
+fn generation() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 #[derive(Default)]
 pub(super) struct Feeds {
+    registered: HashSet<TerminalId>,
     next: Option<Instant>,
     live: HashMap<TerminalId, Feed>,
-    exited: VecDeque<Value>,
-    retiring: Vec<(TerminalId, mpsc::Receiver<Scan>)>,
+    exited: VecDeque<Feed>,
+    retiring: Vec<Feed>,
 }
 
 #[derive(PartialEq, Eq, Clone)]
@@ -52,6 +70,8 @@ impl Binding {
 
 #[derive(Default)]
 struct Scan {
+    file: Option<std::fs::File>,
+    replaced: bool,
     owner: Option<TranscriptOwner>,
     reader: Option<Reader>,
     error: Option<&'static str>,
@@ -66,9 +86,9 @@ impl Scan {
         };
         if let Some(previous) = self.owner {
             if (previous.pid, previous.born) != (owner.pid, owner.born) {
-                // A CLI restart can leave both the pane shell and the native
-                // session intact. Never carry a cursor into another process.
-                self.reader = None;
+                // Retire the original generation before polling its replacement.
+                self.replaced = true;
+                return;
             } else if previous != owner {
                 self.error = Some("source_changed");
                 return;
@@ -78,7 +98,8 @@ impl Scan {
         let reader = self
             .reader
             .get_or_insert_with(|| Reader::new(&b.cli, &b.session, owner.since));
-        reader.poll(BufReader::new(file), waiting, background);
+        reader.poll(BufReader::new(&file), waiting, background);
+        self.file = Some(file);
         self.error = reader
             .paused
             .or_else(|| (!reader.format_verified).then_some("awaiting_metadata"));
@@ -86,6 +107,11 @@ impl Scan {
 }
 
 struct Feed {
+    generation: String,
+    retry_at: Option<Instant>,
+    draining: bool,
+    bytes: usize,
+    sizes: VecDeque<usize>,
     terminal: TerminalId,
     issues: TurnIssues,
     binding: Binding,
@@ -101,6 +127,11 @@ impl Feed {
     fn new(terminal: TerminalId, binding: Binding) -> Self {
         Self {
             terminal,
+            generation: generation(),
+            retry_at: None,
+            draining: false,
+            bytes: 0,
+            sizes: VecDeque::new(),
             issues: TurnIssues::default(),
             binding,
             scan: Some(Scan::default()),
@@ -120,6 +151,9 @@ impl Feed {
         } else if self.paused.is_some_and(|r| r != "checking") {
             tracing::info!(terminal = %self.terminal, cli = %self.binding.cli, previous = self.paused, "transcript resumed");
         }
+        self.retry_at = reason
+            .filter(|r| recovery(r) == "new_binding")
+            .map(|_| Instant::now() + Duration::from_secs(2));
         self.paused = reason;
     }
     fn accept(&mut self, mut scan: Scan, held: bool) {
@@ -127,7 +161,10 @@ impl Feed {
         if let Some(owner) = scan.owner {
             let instance = format!("{}-{}", owner.pid, owner.born);
             if self.instance.as_ref().is_some_and(|old| old != &instance) {
+                self.generation = generation();
                 self.events.clear();
+                self.sizes.clear();
+                self.bytes = 0;
                 self.issues = TurnIssues::default();
                 self.version = None;
             }
@@ -155,9 +192,17 @@ impl Feed {
                 };
                 event["instance"] = json!(self.instance);
                 event["committed_at_ms"] = json!(crate::wall_clock::now_unix_ms());
-                if self.events.len() == MAX_EVENTS {
-                    self.events.pop_front();
+                let size = event.to_string().len();
+                if size > CACHE_BYTES {
+                    self.transition(Some("event_too_large"));
+                    continue;
                 }
+                while self.events.len() == MAX_EVENTS || self.bytes + size > CACHE_BYTES {
+                    self.events.pop_front();
+                    self.bytes -= self.sizes.pop_front().expect("one size per cached event");
+                }
+                self.bytes += size;
+                self.sizes.push_back(size);
                 self.events.push_back(event);
             }
         }
@@ -167,6 +212,11 @@ impl Feed {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(mut scan) => {
+                    if scan.replaced {
+                        self.pending = None;
+                        self.scan = Some(scan);
+                        return;
+                    }
                     if scan.error.is_none() {
                         if let Some(reader) = &mut scan.reader {
                             reader.confirm_blocked(scan.blocked && blocked && !waiting);
@@ -178,6 +228,13 @@ impl Feed {
                 Err(mpsc::TryRecvError::Disconnected) => self.transition(Some("reader_failed")),
             }
             self.pending = None;
+        }
+        if self.retry_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        self.retry_at = None;
+        if self.paused.is_some_and(|r| recovery(r) == "new_binding") {
+            self.retry_at = Some(Instant::now() + Duration::from_secs(2));
         }
         // A blocked reader refuses more records, but keep checking for a
         // newly verified foreground process, including after a CLI update.
@@ -193,9 +250,40 @@ impl Feed {
             let _ = tx.send(scan);
         });
     }
+    // Wait for any outstanding ownership check without blocking the UI.
+    // Only the worker touches the pinned file, never a newly resolved path.
+    fn retire(&mut self) -> bool {
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(scan) => self.scan = Some(scan),
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => self.transition(Some("reader_failed")),
+            }
+            self.pending = None;
+        }
+        let Some(mut scan) = self.scan.take() else {
+            return true;
+        };
+        if self.draining {
+            self.accept(scan, false);
+            self.scan = None;
+            return true;
+        }
+        self.draining = true;
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        tokio::task::spawn_blocking(move || {
+            scan.error = match (&mut scan.reader, &mut scan.file) {
+                (Some(reader), Some(file)) => reader.drain_exit(file).err(),
+                _ => Some("ownership_unverified"),
+            };
+            let _ = tx.send(scan);
+        });
+        false
+    }
     fn status(&self, id: &TerminalId) -> Value {
         json!({
-            "terminal_id":id, "cli":self.binding.cli, "session_id":self.binding.session,
+            "terminal_id":id,"generation":self.generation,"cached_bytes":self.bytes, "cli":self.binding.cli, "session_id":self.binding.session,
             "instance":self.instance, "cli_version":self.version, "paused":self.paused,
             "recovery":self.paused.map(recovery),
             "isolated_turns":self.issues.count, "last_turn_issue":self.issues.last_reason,
@@ -207,6 +295,45 @@ impl Feed {
 }
 
 impl Feeds {
+    pub(super) fn register(&mut self, id: TerminalId) {
+        self.registered.insert(id);
+        self.wake();
+    }
+
+    pub(super) fn unregister(&mut self, id: &str) {
+        self.registered.retain(|t| t.as_str() != id);
+        self.live.retain(|t, _| t.as_str() != id);
+        self.retiring.retain(|f| f.terminal.as_str() != id);
+        self.exited.retain(|f| f.terminal.as_str() != id);
+    }
+
+    pub(super) fn closed_stream(&self, generation: &str, after: Option<u64>) -> Option<Value> {
+        let feed = self.exited.iter().find(|f| f.generation == generation)?;
+        let mut status = feed.status(&feed.terminal);
+        status["events"] = json!(feed
+            .events
+            .iter()
+            .filter(|e| e["seq"].as_u64() > after)
+            .collect::<Vec<_>>());
+        Some(status)
+    }
+
+    fn reap(&mut self) {
+        let mut i = 0;
+        while i < self.retiring.len() {
+            if !self.retiring[i].retire() {
+                i += 1;
+                continue;
+            }
+            let feed = self.retiring.remove(i);
+            self.exited.retain(|old| old.terminal != feed.terminal);
+            if self.exited.len() == CLOSED_STREAMS {
+                self.exited.pop_front();
+            }
+            self.exited.push_back(feed);
+        }
+    }
+
     pub(super) fn wake(&mut self) {
         self.next = None;
     }
@@ -239,7 +366,10 @@ impl Feeds {
         json!({
             "server_instance":server, "generation":1, "log_id":null, "replay_range":null,
             "durable_accept":false, "continuous_replay":false, "ack":false,
-            "handoff":false, "ready":false, "active":active, "exited":self.exited,
+            "handoff":false, "ready":false, "active":active, "registered":self.registered,
+            "max_events":MAX_EVENTS,"max_cached_bytes":CACHE_BYTES,
+            "retiring":self.retiring.iter().map(|f|f.status(&f.terminal)).collect::<Vec<_>>(),
+            "exited":self.exited.iter().map(|f|f.status(&f.terminal)).collect::<Vec<_>>(),
             "integrations":{
                 "codex":{
                     "format":"event_msg.item_completed", "owner_evidence":"writable_transcript",
@@ -272,20 +402,6 @@ impl Feeds {
     }
 }
 
-fn record_exit(exited: &mut VecDeque<Value>, id: &TerminalId, scan: Scan) {
-    let (Some(mut reader), Some(owner)) = (scan.reader, scan.owner) else {
-        return;
-    };
-    reader.exit();
-    if let Some(mut event) = reader.events.pop_back().filter(|e| e["type"] == "exited") {
-        event["instance"] = json!(format!("{}-{}", owner.pid, owner.born));
-        if exited.len() == MAX_EVENTS {
-            exited.pop_front();
-        }
-        exited.push_back(json!({"terminal_id":id,"event":event}));
-    }
-}
-
 impl App {
     pub(crate) fn poll_transcripts(&mut self, now: Instant) {
         if self.transcripts.next.is_some_and(|at| at > now) {
@@ -293,49 +409,41 @@ impl App {
         }
         self.transcripts.next = Some(now + Duration::from_millis(250));
         let feeds = &mut self.transcripts;
-        let exited = &mut feeds.exited;
-        // Never wait on file I/O in the server loop. Let the last in-flight
-        // scan settle under its old identity, even if the pane is reused.
-        let retiring = &mut feeds.retiring;
-        retiring.retain(|(id, rx)| match rx.try_recv() {
-            Ok(scan) => {
-                record_exit(exited, id, scan);
-                false
-            }
-            Err(mpsc::TryRecvError::Empty) => true,
-            Err(mpsc::TryRecvError::Disconnected) => false,
-        });
-        feeds.live.retain(|id, f| {
-            if self
-                .state
-                .terminals
-                .get(id)
-                .is_some_and(|t| Binding::current(t, f.binding.child).as_ref() == Some(&f.binding))
-                && self.terminal_runtimes.get(id).and_then(|rt| rt.child_pid())
-                    == Some(f.binding.child)
+        feeds.reap();
+        feeds
+            .registered
+            .retain(|id| self.state.terminals.contains_key(id));
+        let mut removed = Vec::new();
+        for (id, feed) in &feeds.live {
+            let t = self.state.terminals.get(id);
+            let child = self.terminal_runtimes.get(id).and_then(|rt| rt.child_pid());
+            let exited = child != Some(feed.binding.child)
+                || t.is_none_or(|t| t.agent_process_exited_within(now, Duration::MAX))
+                || feed.scan.as_ref().is_some_and(|s| s.replaced);
+            if exited
+                || t.and_then(|t| Binding::current(t, feed.binding.child))
+                    .as_ref()
+                    != Some(&feed.binding)
             {
-                return true;
+                removed.push((id.clone(), exited));
             }
-            // A new native session can replace the old binding in the
-            // same process. Only a real process/terminal exit is an exit.
-            if self
-                .state
-                .terminals
-                .get(id)
-                .is_some_and(|t| !t.agent_process_exited_within(now, Duration::MAX))
-                && self.terminal_runtimes.get(id).and_then(|rt| rt.child_pid())
-                    == Some(f.binding.child)
+        }
+        for (id, exited) in removed {
+            if let Some(feed) = feeds.live.remove(&id) {
+                if exited {
+                    feeds.retiring.push(feed);
+                }
+            }
+        }
+        for id in &feeds.registered {
+            let Some(t) = self.state.terminals.get(id) else {
+                continue;
+            };
+            if t.agent_process_exited_within(now, Duration::MAX)
+                || feeds.retiring.iter().any(|f| &f.terminal == id)
             {
-                return false;
+                continue;
             }
-            if let Some(scan) = f.scan.take() {
-                record_exit(exited, id, scan);
-            } else if let Some(rx) = f.pending.take() {
-                retiring.push((id.clone(), rx));
-            }
-            false
-        });
-        for (id, t) in &self.state.terminals {
             let Some(child) = self.terminal_runtimes.get(id).and_then(|rt| rt.child_pid()) else {
                 continue;
             };
@@ -489,8 +597,7 @@ mod tests {
         assert_eq!(feed.events[0]["instance"], "42-456");
     }
 
-    #[tokio::test]
-    async fn read_checks_the_current_binding_before_the_next_scan() {
+    fn bound_app() -> (App, TerminalId, String) {
         let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
@@ -516,7 +623,24 @@ mod tests {
         let (runtime, _rx) = TerminalRuntime::test_with_channel(80, 24);
         runtime.test_set_child_pid(40000);
         app.terminal_runtimes.insert(id.clone(), runtime);
-        let mut feed = Feed::new(id.clone(), Binding::current(t, 40000).unwrap());
+        let target = app.public_pane_id(0, pane).unwrap();
+        (app, id, target)
+    }
+    fn read(app: &mut App, params: Value) -> Value {
+        let request = serde_json::from_value(
+            json!({"id":"sample","method":"agent.events.read","params":params}),
+        )
+        .unwrap();
+        serde_json::from_str(&app.handle_api_request(request)).unwrap()
+    }
+    #[tokio::test]
+    async fn read_checks_the_current_binding_before_the_next_scan() {
+        let (mut app, id, target) = bound_app();
+        app.transcripts.register(id.clone());
+        let mut feed = Feed::new(
+            id.clone(),
+            Binding::current(&app.state.terminals[&id], 40000).unwrap(),
+        );
         let mut reader = Reader::new("codex", "main", 0);
         reader.events.extend([
             json!({"seq":1,"type":"reply","phase":"progress","text":"waiting"}),
@@ -533,10 +657,12 @@ mod tests {
         assert_eq!(feed.events.len(), 1);
         let scan = feed.scan.take().unwrap();
         feed.accept(scan, false);
+        let generation = feed.generation.clone();
         app.transcripts.live.insert(id.clone(), feed);
-        let target = app.public_pane_id(0, pane).unwrap();
-        let request=serde_json::from_value(json!({"id":"sample","method":"agent.events.read","params":{"target":target,"after_seq":1}})).unwrap();
-        let response: Value = serde_json::from_str(&app.handle_api_request(request)).unwrap();
+        let response = read(
+            &mut app,
+            json!({"target":target,"generation":generation,"after_seq":1}),
+        );
         let events = response["result"]["stream"]["events"].as_array().unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0]["phase"], "final");
@@ -544,5 +670,158 @@ mod tests {
         assert!(t.agent_replies().latest_seq().is_none());
         t.clear_agent_conversation();
         assert!(app.read_transcript(&id, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn registration_rebuild_and_revocation_fence_old_cursors_and_workers() {
+        let (mut app, id, target) = bound_app();
+        let now = Instant::now();
+        app.poll_transcripts(now);
+        assert!(app.transcripts.live.is_empty());
+        app.transcripts.register(id.clone());
+        app.poll_transcripts(now);
+        let first = read(&mut app, json!({"target":target}))["result"]["stream"]["generation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            read(&mut app, json!({"target":target,"after_seq":1}))["error"]["code"],
+            "invalid_request"
+        );
+        let (tx, rx) = mpsc::channel();
+        app.transcripts.live.get_mut(&id).unwrap().pending = Some(rx);
+        app.state
+            .terminals
+            .get_mut(&id)
+            .unwrap()
+            .clear_agent_conversation();
+        app.poll_transcripts(now + Duration::from_secs(1));
+        assert!(tx.send(Scan::default()).is_err());
+        assert_ne!(app.transcripts.live[&id].generation, first);
+        assert_eq!(
+            read(
+                &mut app,
+                json!({"target":target,"after_seq":1,"generation":first})
+            )["error"]["code"],
+            "agent_events_reset"
+        );
+        let (tx, rx) = mpsc::channel();
+        app.transcripts.live.get_mut(&id).unwrap().pending = Some(rx);
+        app.transcripts.unregister(id.as_str());
+        assert!(tx.send(Scan::default()).is_err());
+        app.poll_transcripts(now + Duration::from_secs(2));
+        assert!(app.transcripts.live.is_empty() && app.transcripts.retiring.is_empty());
+        assert_eq!(
+            read(&mut app, json!({"target":target}))["error"]["code"],
+            "agent_events_unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn exit_drains_pinned_file_after_in_flight_scan_before_reporting_exit() {
+        use std::io::Write;
+        for held in [false, true] {
+            let (mut app, id, _) = bound_app();
+            let binding = Binding::current(&app.state.terminals[&id], 40000).unwrap();
+            let mut feed = Feed::new(id.clone(), binding);
+            let generation = feed.generation.clone();
+            let path = std::env::temp_dir().join(format!("exit-{generation}"));
+            let mut writer = std::fs::File::create_new(&path).unwrap();
+            let mut file = std::fs::File::open(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+            for row in [
+                json!({"type":"session_meta","payload":{"id":"main","session_id":"main","source":"cli","thread_source":"user","originator":"codex-tui"}}),
+                event(json!({"type":"task_started","turn_id":"t","started_at":1})),
+                event(
+                    json!({"type":"item_completed","turn_id":"t","thread_id":"main","item":{"type":"UserMessage","id":"u"}}),
+                ),
+                event(
+                    json!({"type":"item_completed","turn_id":"t","thread_id":"main","item":{"type":"AgentMessage","id":"a","phase":"final_answer","content":[{"type":"Text","text":"done"}]}}),
+                ),
+            ] {
+                writeln!(writer, "{row}").unwrap();
+            }
+            let end =
+                event(json!({"type":"task_complete","turn_id":"t","last_agent_message":"done"}));
+            if held {
+                writeln!(writer, "{end}").unwrap();
+            }
+            let mut reader = Reader::new("codex", "main", 0);
+            reader.poll(BufReader::new(&mut file), true, false);
+            assert!(reader.events.is_empty());
+            let (tx, rx) = mpsc::channel();
+            feed.scan = None;
+            feed.pending = Some(rx);
+            app.transcripts.register(id.clone());
+            app.transcripts.live.insert(id.clone(), feed);
+            app.terminal_runtimes.remove(&id);
+            app.poll_transcripts(Instant::now());
+            app.transcripts.reap();
+            assert_eq!(app.transcripts.retiring.len(), 1);
+            assert!(app.transcripts.exited.is_empty());
+            if !held {
+                writeln!(writer, "{end}").unwrap();
+            }
+            assert!(tx
+                .send(Scan {
+                    file: Some(file),
+                    reader: Some(reader),
+                    owner: Some(TranscriptOwner {
+                        pid: 42,
+                        born: 1,
+                        since: 0,
+                        device: 1,
+                        inode: 1
+                    }),
+                    ..Default::default()
+                })
+                .is_ok());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while app.transcripts.exited.is_empty() {
+                    app.transcripts.reap();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let response = read(&mut app, json!({"generation":generation,"after_seq":0}));
+            let events = &response["result"]["stream"]["events"];
+            assert_eq!(events[0]["phase"], "final", "{response}");
+            assert_eq!(events[0]["text"], "done");
+            assert_eq!(events[1]["type"], "turn.ended");
+            assert_eq!(events[2]["type"], "exited");
+            assert_eq!(events[2]["seq"], 3);
+            assert_eq!(events.as_array().unwrap().len(), 3);
+            app.transcripts.unregister(id.as_str());
+            assert!(app.transcripts.exited.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_evicts_oldest_by_bytes_and_count() {
+        let (app, id, _) = bound_app();
+        for size in [1, 65536] {
+            let mut feed = Feed::new(
+                id.clone(),
+                Binding::current(&app.state.terminals[&id], 40000).unwrap(),
+            );
+            for seq in 1..=50 {
+                let mut reader = Reader::new("codex", "main", 0);
+                reader
+                    .events
+                    .push_back(json!({"seq":seq,"text":"a".repeat(size)}));
+                feed.accept(
+                    Scan {
+                        reader: Some(reader),
+                        ..Default::default()
+                    },
+                    false,
+                );
+            }
+            assert_eq!(feed.events.len(), if size == 1 { MAX_EVENTS } else { 15 });
+            assert_eq!(feed.events.back().unwrap()["seq"], 50);
+            assert!(feed.bytes <= CACHE_BYTES);
+        }
     }
 }

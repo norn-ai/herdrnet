@@ -11,7 +11,7 @@ mod codex;
 mod tests;
 
 const MAX_LINE: u64 = 16 * 1024 * 1024;
-pub(crate) const MAX_EVENTS: usize = 128;
+pub(crate) const MAX_EVENTS: usize = 32;
 type Check = Result<(), &'static str>;
 
 // Only explicitly turn-local errors may advance past an unpublishable
@@ -70,6 +70,7 @@ pub(crate) struct Reader {
     finished: HashSet<String>,
     pending: Option<Value>,
     end: Option<Value>,
+    exit_limit: Option<u64>,
     exited: bool,
     stuck: bool,
 }
@@ -149,6 +150,7 @@ impl Reader {
 
     fn scan(&mut self, file: &mut (impl BufRead + Seek), waiting: bool, background: bool) -> Check {
         let len = file.seek(SeekFrom::End(0)).map_err(|_| "read_failed")?;
+        let len = len.min(self.exit_limit.unwrap_or(len));
         if len < self.offset {
             return Err("file_truncated");
         }
@@ -198,7 +200,8 @@ impl Reader {
         }
         if !waiting
             && !background
-            && file.seek(SeekFrom::End(0)).map_err(|_| "read_failed")? == self.offset
+            && (self.exit_limit == Some(self.offset)
+                || file.seek(SeekFrom::End(0)).map_err(|_| "read_failed")? == self.offset)
         {
             self.finish();
         }
@@ -252,8 +255,35 @@ impl Reader {
         }
     }
 
+    // The descriptor was opened while ownership was verifiable. Read the
+    // exit snapshot only, even if a replacement later appends to this inode.
+    pub(crate) fn drain_exit(&mut self, file: &mut std::fs::File) -> Check {
+        let end = file.metadata().map_err(|_| "read_failed")?.len();
+        self.exit_limit = Some(end);
+        let mut buf = std::io::BufReader::new(file);
+        loop {
+            let before = self.offset;
+            self.poll(&mut buf, false, false);
+            if let Some(reason) = self.paused {
+                return Err(reason);
+            }
+            if self.offset == end {
+                if !self.format_verified {
+                    return Err("missing_metadata");
+                }
+                // Without completion evidence this public item can only be progress.
+                self.publish_pending_progress();
+                self.exit();
+                return Ok(());
+            }
+            if self.offset > end || self.offset == before {
+                return Err("incomplete_exit");
+            }
+        }
+    }
+
     pub(crate) fn exit(&mut self) {
-        if !self.exited && self.turn.is_some() {
+        if !self.exited {
             self.publish(json!({"type":"exited","turn_id":self.turn,"code":null,"signal":null}));
         }
         self.exited = true;

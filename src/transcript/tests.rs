@@ -73,7 +73,7 @@ fn long_wait_and_async_notice_before_stop() {
     let progress = of(&r, "reply");
     assert_eq!(progress.len(), 2);
     assert!(progress.iter().all(|e| e["phase"] == "progress"));
-    assert!(of(&r, "turn.ended").is_empty() && of(&r, "opened").is_empty());
+    assert_eq!(r.events.len(), 2);
     rows.push(complete("one", "later"));
     r.poll(Cursor::new(lines(&rows)), true, false);
     assert!(of(&r, "turn.ended").is_empty());
@@ -154,7 +154,7 @@ fn cancellation_at_screen_tool_or_question_and_exit_are_distinct() {
         assert_eq!(of(&r, "turn.ended")[0]["reason"], "cancelled");
         assert_eq!(of(&r, "turn.ended")[0]["evidence"], "turn_aborted");
         assert_eq!(of(&r, "reply").len(), usize::from(point != "screen"));
-        assert!(of(&r, "exited").is_empty());
+        assert_eq!(of(&r, "exited").len(), 1);
     }
 }
 #[test]
@@ -231,66 +231,99 @@ fn mixed_and_background_replies_publish_only_public_text() {
 }
 #[test]
 fn capability_method_is_read_only_and_decodable() {
-    serde_json::from_value::<crate::api::schema::Request>(
-        json!({"id":"test","method":"agent.events.info","params":{}}),
-    )
-    .unwrap();
+    for (method, params) in [
+        ("agent.events.info", json!({})),
+        ("agent.events.read", json!({"target":"w1:p1"})),
+    ] {
+        let request = serde_json::from_value::<crate::api::schema::Request>(
+            json!({"id":"test","method":method,"params":params}),
+        )
+        .unwrap();
+        assert!(!crate::api::request_changes_ui(&request));
+    }
 }
 
-// First observations per marker within each experiment in UTC (screen, complete
-// line, reply hook, legacy read). Screens may still show the prior turn.
-// Tool tuples are hook call id, phase, explicit failure, receive time.
-// Exit tuples are log time, code and signal, never inferred from pane.exited.
+// Reconstruct the recorded order with synthetic public messages and private
+// tool/reasoning data. The observations themselves contain no message bodies.
 #[test]
-fn seven_experiments_per_cli() {
+fn replay_observed_record_orders_through_each_reader() {
     let samples: Value = serde_json::from_str(include_str!("observations.json")).unwrap();
     for cli in ["claude", "agy", "codex"] {
-        let sample = &samples[cli];
-        for stage in [
-            "first",
-            "wait",
-            "repeat",
-            "adjacent",
-            "parallel",
-            "plain",
-            "structured",
-            "cancel_progress",
-            "cancel_tool",
-            if cli == "codex" {
-                "enabled_question"
+        for (stage, sample) in samples[cli].as_object().unwrap() {
+            if stage == "exits" {
+                continue;
+            }
+            let mut rows = if cli == "codex" {
+                codex()
             } else {
-                "cancel_question"
-            },
-        ] {
-            assert!(
-                !sample[stage]["records"].as_array().unwrap().is_empty(),
-                "{cli} {stage}"
-            );
-        }
-        let waiting = &sample["wait"]["LABWAITING"];
-        assert!(
-            waiting[0].as_str() < waiting[1].as_str()
-                && waiting[1].as_str() < sample["wait"]["LABFINISHED"][2].as_str()
-        );
-        assert!(waiting[2].is_null() && waiting[3].is_null());
-        let tools = sample["parallel"]["tools"].as_array().unwrap();
-        assert_eq!(
-            tools.iter().filter(|t| t[1] == "start").count(),
-            if cli == "agy" { 0 } else { 3 }
-        );
-        assert_eq!(tools.iter().any(|t| t[2] == true), cli == "claude");
-        let exits = sample["exits"].as_array().unwrap();
-        assert!(exits.iter().any(|e| e[1] == 0) && exits.iter().any(|e| e[2] == "Killed"));
-        for _ in exits {
-            let mut r = if cli == "codex" {
-                replay(cli, &codex())
-            } else {
-                replay(cli, &candidate_rows(cli))
+                vec![candidate_rows(cli)[0].clone()]
             };
+            let mut replies = 0;
+            let mut tools = 0;
+            let mut ended = None;
+            let records = sample["records"].as_array().unwrap();
+            for (i, record) in records.iter().enumerate() {
+                let id = format!("event-{i}");
+                match record.as_str().unwrap() {
+                    "AgentMessage" => {
+                        let phase = if records.get(i + 1) == Some(&json!("task_complete")) {
+                            "final_answer"
+                        } else {
+                            "commentary"
+                        };
+                        rows.push(message("one", &id, phase, stage));
+                        replies += 1;
+                    }
+                    "Reasoning" => rows.push(item(
+                        "one",
+                        json!({"type":"Reasoning","id":id,"text":"private"}),
+                    )),
+                    "CommandExecution" => {
+                        rows.push(item(
+                            "one",
+                            json!({"type":"CommandExecution","id":id,"command":"private"}),
+                        ));
+                        tools += 1;
+                    }
+                    "task_complete" => {
+                        rows.push(complete("one", stage));
+                        ended = Some("completed");
+                    }
+                    "turn_aborted" => {
+                        rows.push(event(json!({"type":"turn_aborted","turn_id":"one"})));
+                        ended = Some("cancelled");
+                    }
+                    "assistant" => {
+                        let mut row = candidate_rows(cli).pop().unwrap();
+                        row["uuid"] = json!(id);
+                        row["message"]["id"] = json!(id);
+                        row["message"]["content"][0]["text"] = json!(stage);
+                        rows.push(row);
+                        replies += 1;
+                    }
+                    "PLANNER_RESPONSE" => {
+                        let mut row = candidate_rows(cli).pop().unwrap();
+                        row["step_index"] = json!(i);
+                        row["content"] = json!(stage);
+                        rows.push(row);
+                        replies += 1;
+                    }
+                    "task_started" | "UserMessage" | "USER_INPUT" | "user" => {}
+                    kind => rows.push(json!({"type":kind,"text":"private"})),
+                }
+            }
+            let mut r = replay(cli, &rows);
+            assert_eq!(r.paused, None, "{cli} {stage}");
+            assert_eq!(of(&r, "reply").len(), replies, "{cli} {stage}");
+            assert!(of(&r, "reply").iter().all(|e| e["text"] == *stage));
+            assert_eq!(of(&r, "tool").len(), tools);
+            assert_eq!(of(&r, "turn.ended").len(), usize::from(ended.is_some()));
+            if let Some(reason) = ended {
+                assert_eq!(of(&r, "turn.ended")[0]["reason"], reason);
+            }
             r.exit();
             r.exit();
-            assert_eq!(of(&r, "exited").len(), 1, "{cli}");
-            assert!(of(&r, "turn.ended").is_empty());
+            assert_eq!(of(&r, "exited").len(), 1);
         }
     }
 }
@@ -354,7 +387,7 @@ fn resume_skips_old_turn_and_tracks_joined_input_positions() {
 fn a_late_command_after_cancel_never_reopens_the_turn() {
     let mut rows = codex();
     rows.extend([
-        message("one", "a", "final_answer", "private"),
+        message("one", "a", "final_answer", "visible"),
         event(json!({"type":"turn_aborted","turn_id":"one"})),
     ]);
     let mut r = replay("codex", &rows);
@@ -367,12 +400,14 @@ fn a_late_command_after_cancel_never_reopens_the_turn() {
         json!({"type":"task_complete","turn_id":"two","last_agent_message":null}),
     ));
     r.poll(Cursor::new(lines(&rows)), false, false);
-    assert_eq!(r.events.len(), 3);
-    assert_eq!(r.events[0]["reason"], "cancelled");
-    assert_eq!(r.events[1]["turn_id"], "one");
-    assert_eq!(r.events[1]["result"], "unknown");
-    assert_eq!(r.events[2]["reason"], "completed");
-    assert!(of(&r, "reply").is_empty());
+    assert_eq!(r.events.len(), 4);
+    assert_eq!(r.events[0]["phase"], "progress");
+    assert_eq!(r.events[0]["text"], "visible");
+    assert_eq!(r.events[1]["reason"], "cancelled");
+    assert_eq!(r.events[2]["turn_id"], "one");
+    assert_eq!(r.events[2]["result"], "unknown");
+    assert_eq!(r.events[3]["reason"], "completed");
+    assert_eq!(of(&r, "reply").len(), 1);
 }
 
 #[test]
@@ -425,7 +460,8 @@ fn rechecked_block_without_a_waiter_is_stuck_once_and_never_answerable() {
     r.confirm_blocked(true);
     r.confirm_blocked(true);
     assert_eq!(of(&r, "stuck").len(), 1);
-    assert!(of(&r, "opened").is_empty());
+    assert_eq!(r.events.len(), 1);
+    assert_eq!(r.events[0]["source"], "terminal");
     r.confirm_blocked(false);
     r.confirm_blocked(true);
     assert_eq!(of(&r, "stuck").len(), 2);
@@ -881,5 +917,59 @@ fn changed_public_formats_are_not_silently_accepted() {
         let reader = replay(cli, &rows);
         assert_eq!(reader.paused, Some(reason));
         assert!(reader.events.is_empty());
+    }
+}
+
+#[test]
+fn rejects_non_text_even_with_a_valid_text_field() {
+    let mut rows = codex();
+    let mut mixed = message("one", "a", "commentary", "prefix");
+    mixed["payload"]["item"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"Reasoning","text":"private"}));
+    rows.push(mixed);
+    let r = replay("codex", &rows);
+    assert_eq!(r.paused, Some("unknown_content"));
+    assert!(r.events.is_empty());
+}
+
+#[test]
+fn rejects_other_thread_even_in_current_turn() {
+    let mut rows = codex();
+    let mut foreign = message("one", "a", "commentary", "private");
+    foreign["payload"]["thread_id"] = json!("nested");
+    rows.push(foreign);
+    let r = replay("codex", &rows);
+    assert_eq!(r.paused, Some("thread_mismatch"));
+    assert!(r.events.is_empty());
+}
+
+#[test]
+fn exit_requires_an_intact_tail_and_never_invents_completion() {
+    use std::io::Write;
+    let mut rows = codex();
+    rows.push(message("one", "a", "final_answer", "ready"));
+    for partial in [true, false] {
+        let path = std::env::temp_dir().join(crate::terminal::TerminalId::alloc().as_str());
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        file.write_all(lines(&rows).as_bytes()).unwrap();
+        if partial {
+            file.write_all(b"{").unwrap();
+        }
+        let mut reader = Reader::new("codex", "main", 0);
+        let result = reader.drain_exit(&mut file);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+        if partial {
+            assert_eq!(result, Err("incomplete_exit"));
+            assert!(reader.events.is_empty());
+        } else {
+            assert_eq!(result, Ok(()));
+            assert_eq!(reader.events.len(), 2);
+            assert_eq!(reader.events[0]["phase"], "progress");
+            assert_eq!(reader.events[0]["text"], "ready");
+            assert_eq!(reader.events[1]["type"], "exited");
+        }
     }
 }

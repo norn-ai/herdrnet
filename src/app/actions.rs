@@ -3703,7 +3703,7 @@ mod tests {
             (Agent::Codex, "codex", "herdr:codex"),
             (Agent::Antigravity, "agy", "herdr:antigravity_cli"),
         ] {
-            for id in ["main", "other"] {
+            for id in [Some("main"), Some("other"), None] {
                 let mut app = app_with_workspaces(&["one"]);
                 let pane_id = app.workspaces[0].tabs[0].root_pane;
                 app.handle_app_event(state_changed(pane_id, Some(agent), AgentState::Working));
@@ -3714,7 +3714,7 @@ mod tests {
                             source: source.into(),
                             agent_label: label.into(),
                             seq: Some(1),
-                            agent_session_id: Some(id.into()),
+                            agent_session_id: id.map(String::from),
                             text: "first".into(),
                             truncated: false
                         }
@@ -3732,8 +3732,8 @@ mod tests {
                 });
                 assert_eq!(
                     latest_reply_seq(&app, 0, pane_id),
-                    (id == "main").then_some(1),
-                    "{label}: {id}"
+                    (id == Some("main")).then_some(1),
+                    "{label}: {id:?}"
                 );
                 app.assert_invariants_for_test();
             }
@@ -3766,7 +3766,12 @@ mod tests {
         report_session(&mut app, 3, "old-session", "resume");
         assert_eq!(latest_reply_seq(&app, 0, pane_id), Some(1));
 
+        let terminal = app.workspaces[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let epoch = app.terminals[&terminal].conversation_epoch;
         report_session(&mut app, 4, "new-session", "clear");
+        assert_eq!(app.terminals[&terminal].conversation_epoch, epoch + 1);
         assert_eq!(latest_reply_seq(&app, 0, pane_id), None);
     }
 

@@ -134,17 +134,48 @@ impl App {
         })
     }
 
-    pub(super) fn handle_agent_events(&mut self, id: String, params: AgentRepliesParams) -> String {
-        let resolved = match self.resolve_agent(&params.target) {
-            Ok(agent) => agent,
-            Err(err) => return encode_error_body(id, err),
+    pub(super) fn handle_agent_events(
+        &mut self,
+        id: String,
+        params: crate::api::schema::AgentEventsParams,
+    ) -> String {
+        if params.generation.is_none() && (params.after_seq.is_some() || params.target.is_none()) {
+            return encode_error(
+                id,
+                "invalid_request",
+                "a cursor or a closed stream requires generation",
+            );
+        }
+        let stream = if let Some(target) = params.target {
+            let resolved = match self.resolve_agent(&target) {
+                Ok(agent) => agent,
+                Err(err) => return encode_error_body(id, err),
+            };
+            self.read_transcript(&resolved.terminal_id, params.after_seq)
+        } else {
+            self.transcripts.closed_stream(
+                params.generation.as_deref().unwrap_or_default(),
+                params.after_seq,
+            )
         };
-        match self.read_transcript(&resolved.terminal_id, params.after_seq) {
+        if let Some(generation) = params.generation {
+            if stream
+                .as_ref()
+                .is_none_or(|s| s["generation"] != generation)
+            {
+                return encode_error(
+                    id,
+                    "agent_events_reset",
+                    "stream generation unavailable or changed",
+                );
+            }
+        }
+        match stream {
             Some(stream) => encode_success(id, ResponseResult::AgentEvents { stream }),
             None => encode_error(
                 id,
                 "agent_events_unavailable",
-                "no matching live transcript",
+                "no matching registered transcript",
             ),
         }
     }
@@ -1234,12 +1265,39 @@ mod tests {
     }
 
     #[test]
-    fn transcript_info_reports_pauses_and_no_replay() {
+    fn transcript_info_reflects_registration_without_starting_or_resetting_a_reader() {
         use crate::api::schema::{EmptyParams, Method};
-        let (mut app, _) = claude_app();
+        let (mut app, target) = claude_app();
         let result = api_request(&mut app, Method::AgentEventsInfo(EmptyParams::default()));
         let info = &result["result"]["info"];
         assert_eq!(info["active"], serde_json::json!([]));
+        assert_eq!(info["registered"], serde_json::json!([]));
+        let response = api_request(
+            &mut app,
+            Method::AgentEventsRegister(crate::api::schema::AgentTarget { target }),
+        );
+        let terminal = response["result"]["stream"]["terminal_id"]
+            .as_str()
+            .unwrap();
+        for _ in 0..2 {
+            let registered = api_request(&mut app, Method::AgentEventsInfo(EmptyParams::default()));
+            assert_eq!(
+                registered["result"]["info"]["registered"],
+                serde_json::json!([terminal])
+            );
+            assert_eq!(
+                registered["result"]["info"]["active"],
+                serde_json::json!([])
+            );
+        }
+        api_request(
+            &mut app,
+            Method::AgentEventsUnregister(crate::api::schema::AgentEventsUnregisterParams {
+                terminal_id: terminal.into(),
+            }),
+        );
+        let cleared = api_request(&mut app, Method::AgentEventsInfo(EmptyParams::default()));
+        assert_eq!(cleared["result"]["info"], *info);
         assert!(info["server_instance"].is_string());
         for flag in [
             "durable_accept",

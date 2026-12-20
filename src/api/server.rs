@@ -644,6 +644,8 @@ pub(crate) fn api_method_name(method: &Method) -> &'static str {
         Method::AgentRead(_) => "agent.read",
         Method::AgentExplain(_) => "agent.explain",
         Method::AgentEventsInfo(_) => "agent.events.info",
+        Method::AgentEventsRegister(_) => "agent.events.register",
+        Method::AgentEventsUnregister(_) => "agent.events.unregister",
         Method::AgentEventsRead(_) => "agent.events.read",
         Method::AgentReplies(_) => "agent.replies",
         Method::AgentHistory(_) => "agent.history",

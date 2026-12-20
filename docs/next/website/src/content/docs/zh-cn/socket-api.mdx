@@ -103,7 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | 窗格 | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_agent_reply`、`pane.report_agent_tool_call`、`pane.report_agent_request`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.set_remote_answers`、`pane.close`、`pane.wait_for_output` |
 | 弹窗 | `popup.close` |
 | 布局 | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| 智能体 | `agent.list`、`agent.list_network`、`agent.get`、`agent.events.info`、`agent.events.read`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
+| 智能体 | `agent.list`、`agent.list_network`、`agent.get`、`agent.events.info`、`agent.events.register`、`agent.events.unregister`、`agent.events.read`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
 | 事件 | `events.subscribe`、`events.wait` |
 | 集成 | `integration.install`、`integration.uninstall` |
 | 插件 | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -642,16 +642,24 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 ```
 
 ```json
-{"id":"read","method":"agent.events.read","params":{"target":"w1:p1","after_seq":2}}
+{"id":"enable","method":"agent.events.register","params":{"target":"w1:p1"}}
+```
+
+```json
+{"id":"read","method":"agent.events.read","params":{"target":"w1:p1"}}
 ```
 
 在运行中的服务上查询 `result.info`，核对服务实例、协议代次、各 CLI 的格式、判定依据和实际文件检查。第一代没有持久日志、重放、确认或热交接恢复，`ready` 始终为 false。缺少方法或 `paused` 非空时暂停切换。
 
-`agent.events.read` 按 `agent.get` 的规则解析本地目标。`result.stream` 返回序号大于可选参数 `after_seq` 的内存事件，最多保留 128 条。推进游标前核对终端、会话、进程实例和最早保留序号。绑定不可用时返回 `agent_events_unavailable`。未结算退出列在 `info.exited`，不推断退出码或信号。
+默认不读取。用本地 `target` 调用 `agent.events.register` 登记终端，保存 `result.stream.terminal_id`。用该 `terminal_id` 调用 `agent.events.unregister` 即可停读并丢弃缓存和在途结果。登记列表见 `info.registered`，热交接后须重新登记。
+
+首次调用 `agent.events.read` 只传 `target`，将 `result.stream.generation` 与已消费序号一起保存。传 `after_seq` 时必须带上该代次。重建后可能从 1 开始并重放先前记录。收到 `agent_events_reset` 后丢弃旧游标，按原生事件身份核对后再继续。首次读取时绑定不可用会返回 `agent_events_unavailable`。用 `first_seq` 检查是否有事件被淘汰。每条流最多缓存 32 条事件，补充 hook 证据前的序列化总量不超过 1 MiB。
+
+退出后通过 `info.retiring` 查看补读状态。读取 `info.exited` 中的流时传 `generation`，省略目标，可带 `after_seq`。每个终端只留最近一条已关闭的流，全局最多 16 条。补读未完成时以 `paused` 报错，不能确认退出事件。取消或退出时，已完整写入但没有完成证据的公开回复作为进展发布。只有确认取消后才以取消原因发布 `turn.ended`。工具开始事件可能比结束事件更晚收到，不能用接收时间计算耗时。
 
 在 Linux 上，Codex TUI 的前台进程须以可写方式打开用户线程的记录文件。完整的 commentary 和异步通知属于进展，最终回复需要同轮完成记录核对，取消需要同轮中止记录。命令时间可为空，输入标识来自文件。
 
-原生安装的 Claude Code 和 agy 在交互模式下只将完整公开正文发布为进展。请分别检查 `public_messages` 和 `complete`。两者的 `final` 和 `complete` 均为 false，原因见 `complete_paused`。Stop 摘要或无工具调用的正文之后仍可能有后续工作。文本提问不会生成远程请求。旧最终回复和调用接口的语义不变。
+原生安装的 Claude Code 和 agy 在交互模式下只将完整公开正文发布为进展。请分别检查 `public_messages` 和 `complete`。两者的 `final` 和 `complete` 均为 false，原因见 `complete_paused`。Stop 摘要或无工具调用的正文之后仍可能有后续工作。文本提问不会生成远程请求。首次识别会话时，`agent.replies` 只保留集成来源和原生会话 ID 都相符的回复，丢弃缺少 ID 的回复。之后切换会话会清空对话。
 
 Claude 和 agy 的 `complete_paused=status_evidence_and_transcript_drain_pending` 表示现有状态信号尚未接入轮末文件补读流程。进展发布独立可用。状态信号可以触发结算检查。读取器须先核对会话和轮次，读到对应文件范围的末尾，按顺序补发全部已产生的公开回复，再结算。记录不完整或读取失败时须等待。回复和进展正文一律取自文件。`turn.ended` 的 `evidence` 记录本轮实际采用的信号，`reason` 记录结算结果。Codex 已上报 `task_complete` 或 `turn_aborted` 作为证据。
 

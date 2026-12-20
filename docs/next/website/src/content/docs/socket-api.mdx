@@ -107,7 +107,7 @@ Raw socket method names use dot notation:
 | Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.graphics.info`, `pane.graphics.set`, `pane.graphics.clear`, `pane.graphics.stream`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_agent_reply`, `pane.report_agent_tool_call`, `pane.report_agent_request`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.set_remote_answers`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
-| Agent | `agent.list`, `agent.list_network`, `agent.get`, `agent.events.info`, `agent.events.read`, `agent.replies`, `agent.history`, `agent.tool_calls`, `agent.requests`, `agent.answer`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.call`, `agent.deliver_call_notice`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.hide`, `agent.show`, `agent.start`, `agent.start_in_new_workspace`, `agent.view.set`, `agent.view.clear` |
+| Agent | `agent.list`, `agent.list_network`, `agent.get`, `agent.events.info`, `agent.events.register`, `agent.events.unregister`, `agent.events.read`, `agent.replies`, `agent.history`, `agent.tool_calls`, `agent.requests`, `agent.answer`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.call`, `agent.deliver_call_notice`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.hide`, `agent.show`, `agent.start`, `agent.start_in_new_workspace`, `agent.view.set`, `agent.view.clear` |
 | Events | `events.subscribe`, `events.wait` |
 | Integrations | `integration.install`, `integration.uninstall` |
 | Plugins | `plugin.link`, `plugin.list`, `plugin.unlink`, `plugin.enable`, `plugin.disable`, `plugin.action.list`, `plugin.action.invoke`, `plugin.log.list`, `plugin.pane.open`, `plugin.pane.focus`, `plugin.pane.close` |
@@ -992,16 +992,24 @@ Use `seq` when a hook may send updates out of order. For the same `source`, repo
 ```
 
 ```json
-{"id":"read","method":"agent.events.read","params":{"target":"w1:p1","after_seq":2}}
+{"id":"enable","method":"agent.events.register","params":{"target":"w1:p1"}}
+```
+
+```json
+{"id":"read","method":"agent.events.read","params":{"target":"w1:p1"}}
 ```
 
 Check `result.info` on the running server. It lists the server instance, generation, supported formats, evidence for each CLI and active file checks. Generation 1 has no durable log, replay, acknowledgments or handoff recovery. `ready` stays false. A missing method or a non-null `paused` reason prevents switching.
 
-`agent.events.read` resolves a local agent like `agent.get`. It returns `result.stream` with up to 128 volatile events after the optional exclusive `after_seq`. Check the terminal, session, process instance and first retained sequence before advancing. An unavailable binding returns `agent_events_unavailable`. Unsettled exits are listed in `info.exited` without inferred codes or signals.
+Reading is off by default. Call `agent.events.register` with a local `target` to opt in that terminal for this server lifetime. Save `result.stream.terminal_id`. Pass it as `terminal_id` to `agent.events.unregister` to stop reading and discard cached and in-flight results. Check `info.registered`. Registrations do not survive handoff.
+
+First call `agent.events.read` with `target` alone. Save `result.stream.generation` with the last consumed sequence. Every `after_seq` requires that opaque generation. A rebuilt stream can start at 1 and replay earlier records. On `agent_events_reset`, discard the old cursor and reconcile by native identity before resuming. An unavailable binding returns `agent_events_unavailable` on an initial read. Check `first_seq` for eviction. Each stream retains at most 32 events and 1 MiB of serialized events before hook enrichment.
+
+After exit, check `info.retiring` until the final read completes. Read a stream in `info.exited` by passing its `generation` without a target, optionally with `after_seq`. Only the latest closed stream per terminal is retained, up to 16 globally. An incomplete drain reports `paused` and cannot certify an exit. On cancellation or exit without completion evidence, a fully recorded public answer is progress. Only a verified cancellation produces a cancelled `turn.ended`. A late tool start may arrive after the end. Never compute duration from receipt timestamps.
 
 On Linux, Codex TUI requires a writable transcript descriptor for the user thread. Complete commentary and async notifications are progress. A final needs a matching task completion. Cancellation requires a same-turn abort. Command times can be null. Input IDs come from the file.
 
-Interactive native Claude Code and interactive agy publish completed public text as progress only. Check `public_messages` separately from `complete`. Both integrations report `final` and `complete` as false and give a reason in `complete_paused`. A Stop summary or a response without tool calls can precede more work. Text questions create no remote request. Existing final-reply and call APIs are unchanged.
+Interactive native Claude Code and interactive agy publish completed public text as progress only. Check `public_messages` separately from `complete`. Both integrations report `final` and `complete` as false and give a reason in `complete_paused`. A Stop summary or a response without tool calls can precede more work. Text questions create no remote request. On the first session report, `agent.replies` retains only replies with the same integration and native session ID. Missing IDs are discarded. Later session changes clear the conversation.
 
 For Claude and agy, `complete_paused=status_evidence_and_transcript_drain_pending` means the server has yet to connect the existing status signals to a final transcript read. Progress remains available. Status may trigger settlement only after the reader verifies the same session and turn, reads through the end of the corresponding file range and publishes all outstanding public replies in order. An incomplete record or a read failure must hold settlement. All reply and progress text must come from the transcript. Each `turn.ended` must identify the actual signal in `evidence` separately from the outcome in `reason`. Codex already reports `task_complete` or `turn_aborted` as evidence.
 

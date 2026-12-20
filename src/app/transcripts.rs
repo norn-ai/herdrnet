@@ -1347,7 +1347,7 @@ mod tests {
         assert_eq!(integrations["claude"]["failures"], json!([]));
     }
 
-    fn bound_app() -> (App, TerminalId, String) {
+    pub(super) fn bound_app() -> (App, TerminalId, String) {
         let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(
             &crate::config::Config::default(),

@@ -56,6 +56,9 @@ struct Lane {
 impl Lane {
     fn load(db: &Store, log: &str) -> Result<Self> {
         let (rev, saved) = db.checkpoint(log)?;
+        if (rev == 0 && !saved.is_null()) || (rev > 0 && !saved.is_object()) {
+            return Err(Failure("journal_invalid"));
+        }
         let mut scan = Scan::default();
         if rev != 0 {
             scan.owner = serde_json::from_value(saved["owner"].clone())
@@ -311,10 +314,13 @@ impl Lane {
             )]
         });
         let mut state = self.saved.clone();
-        if state.is_null() {
+        if self.rev == 0 && state.is_null() {
             state = json!({})
         }
-        state["closed"] = json!(true);
+        state
+            .as_object_mut()
+            .ok_or(Failure("journal_invalid"))?
+            .insert("closed".into(), json!(true));
         db.save(log, self.rev, &state, &facts)?;
         self.closed = true;
         Ok(())

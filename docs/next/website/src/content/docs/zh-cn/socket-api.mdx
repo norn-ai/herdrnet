@@ -639,6 +639,8 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 在 Linux 本地服务上查询 `agent.events.info`，核对第 2 代的 `durable_accept`、`continuous_replay`、`ack`、`handoff`。恢复前检查 `journal.error` 和 `journal.streams` 中对应的实例。上述能力仅覆盖显式登记的持久日志。下方实时缓存仍在内存中。端到端集成完成前 `ready` 保持 false。
 
+队列满时返回 `journal_busy`。线程退出时报告 `journal_failed`，由接手服务重新启动日志线程。数据库损坏时报告 `journal_invalid`。日志不可用时仍可交接 pane。接手方验证日志并取得写锁后，重新核对能力和日志身份再续读。示例脚本只允许一个发送者，每次调用最多尝试三次。退出码 75 表示仍有待确认文件，下一次调用或 `--resume` 会重试。隔离项需人工核查或修复登记。
+
 ```json
 {"id":"start","method":"agent.events.open","params":{"target":"w1:p1","instance":"run-7","session_id":"session-7","reader":"adapter","start":"process"}}
 ```
@@ -658,7 +660,7 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 1. 用稳定的实例名、读者名和预期原生会话 ID 调用 `agent.events.open`。首条输入前用 `process`，接管时用 `takeover` 排除已有字节并等待新轮次。在途工作另行登记。`result.stream` 原子快照包含 `binding`、`log_id`、`ack`、`floor`、`last_seq`。重开须保持绑定一致。用这里的实例日志 ID 替换示例占位值。能力查询中的 ID 标识整个数据库。
 2. 用本地最后提交的位置调用 `agent.events`，省略 `after_seq` 时从服务端确认位置开始。核对 `log_id`、前驱位置和 `events` 中连续的 `seq`。每项带 `source_id` 和 `event`。读到快照边界后沿同一日志继续，每页最多 64 条。遇到 `cursor_expired`、`cursor_not_delivered`、`journal_gap` 或身份改变，停止推进并核对。来源缺口用 `gap_from_byte` 标明起点，上界未知。
 3. 在本地一次提交事件和游标，再用 `agent.ack` 确认该页的 `through`。确认丢失可重发。读者不能超过已提供的连续位置。全部登记读者确认后才可回收每 256 条组成的完整日志段。新读者从保留下界开始。
-4. 仅在支持 `ingest.version` 1 且有私有持久发件箱时使用 `agent.ingest`。发送前先保存稳定标识和动作阶段。超时或收到 `retry` 时按原值重试，收到 `rejected` 则保留待查。须核对 `result.stream.status` 为 `saved`、日志与动作匹配且 `seq` 为正数。旧 hook 的成功响应不能充当回执。可用阶段为 `tool_start`、`tool_success`、`tool_failure`、`completed`、`cancelled`、`request_open`、`request_withdraw`。请求两阶段都要原始数字 `request_id`，等待连接消失后重报打开只会得到撤回。完成记录仅作证据，公开正文一律来自已核验的文件。
+4. 仅在支持 `ingest.version` 1 且有私有持久发件箱时使用 `agent.ingest`。发送前先保存稳定标识和动作阶段。超时或收到 `retry`、`unavailable` 时保留原始操作等待重试。按 `error.code` 核对原因，按 `error.message` 处置。遇到 `review`（`source_conflict`）、`register`（`unknown_log`）或 `rejected` 时，将该条与原因单独隔离，继续发送其他操作。须核对 `result.stream.status` 为 `saved`、日志与动作匹配且 `seq` 为正数。旧 hook 的成功响应不能充当回执。可用阶段为 `tool_start`、`tool_success`、`tool_failure`、`completed`、`cancelled`、`request_open`、`request_withdraw`。请求两阶段都要原始数字 `request_id`，等待连接消失后重报打开只会得到撤回。完成记录仅作证据，公开正文一律来自已核验的文件。
 
 ### 实时记录事件
 

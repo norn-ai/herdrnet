@@ -24,9 +24,17 @@ impl From<rusqlite::Error> for Failure {
 fn parse(s: String) -> Result<Value> {
     serde_json::from_str(&s).map_err(|_| Failure("journal_invalid"))
 }
+// A fork inherits the open file description until exec. Closing our copy
+// alone would keep the lock live. Drop after the SQLite connection.
+struct WriterLock(File);
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 pub(super) struct Store {
     conn: Connection,
-    lock: File,
+    lock: WriterLock,
     directory: File,
     path: std::path::PathBuf,
 }
@@ -67,7 +75,7 @@ fn configure_journal(conn: &Connection) -> Result<()> {
     // EXTRA synchronizes its directory before COMMIT returns, including
     // on a replacement writer's newly opened connection.
     conn.execute_batch(
-        "PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;",
+        "PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON;",
     )?;
     let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
     if mode != "delete" {
@@ -102,6 +110,7 @@ impl Store {
             })?;
         valid(&path, false)?;
         lock.try_lock().map_err(|_| Failure("writer_busy"))?;
+        let lock = WriterLock(lock);
         let conn = Connection::open_with_flags(
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -138,6 +147,7 @@ impl Store {
         let actual = fs::symlink_metadata(&self.path).map_err(|_| Failure("journal_missing"))?;
         let pinned = self
             .lock
+            .0
             .metadata()
             .map_err(|_| Failure("journal_missing"))?;
         if (actual.dev(), actual.ino()) != (pinned.dev(), pinned.ino()) {
@@ -435,6 +445,14 @@ impl Store {
         tx.execute(
             "UPDATE streams SET floor=? WHERE log=?",
             params![floor, log],
+        )?;
+        // Preserve every decision until the slowest reader catches up and
+        // the parser has no unresolved suffix. Keep the latest summary.
+        tx.execute(
+            "DELETE FROM ranges WHERE log=?1 AND rev < (
+                SELECT rev-1 FROM streams WHERE log=?1 AND high=?2
+                AND json_extract(checkpoint,'$.pending') IS NULL)",
+            params![log, low],
         )?;
         tx.commit()?;
         Ok(json!({"log_id":log,"ack":ack,"floor":floor}))

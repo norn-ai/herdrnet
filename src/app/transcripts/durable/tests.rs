@@ -587,3 +587,121 @@ fn file_keys_follow_native_identity_and_reject_reattribution() {
         }
     }
 }
+
+#[test]
+fn malformed_checkpoint_is_rejected_before_poll_and_on_exit() {
+    let (root, mut db, log) = fixture();
+    for bad in [json!(1), json!([]), json!("broken"), Value::Null] {
+        let (rev, _) = db.checkpoint(&log).unwrap();
+        db.save(&log, rev, &bad, &[]).unwrap();
+        assert!(matches!(
+            Lane::load(&db, &log),
+            Err(Failure("journal_invalid"))
+        ));
+        let mut lane = Lane {
+            saved: bad,
+            rev: rev + 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            lane.retire(&mut db, &log, &binding("agy"), &Sweep::new(Instant::now())),
+            Err(Failure("journal_invalid"))
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn checkpoint_size_at_observed_codex_volumes() {
+    use crate::transcript::tests::{codex, complete, message, start};
+    let mut samples = vec![("smoke", 90usize, 2, 2, 10, 6, 300)];
+    if std::env::var_os("HERDR_MEASURE_GROWTH").is_some() {
+        samples = vec![
+            ("day", 13214, 42, 41, 1519, 260, 133226),
+            ("week", 14805, 33, 33, 1885, 256, 176343),
+            (
+                "seven_busy_days",
+                13214 * 7,
+                42 * 7,
+                41 * 7,
+                1519 * 7,
+                260 * 7,
+                133226 * 7,
+            ),
+        ];
+    }
+    for (label, total, turns, ends, tools, replies, bytes) in samples {
+        let (root, mut db, log) = fixture();
+        let path = root.join("source");
+        let mut rows = codex();
+        rows.truncate(1);
+        let excluded = total - 1 - 2 * turns - ends - tools - replies;
+        let group = |i: usize, n: usize| i * n / turns..(i + 1) * n / turns;
+        for i in 0..turns {
+            let turn = format!("{i:036}");
+            rows.extend(start(&turn));
+            for _ in group(i, excluded) {
+                rows.push(json!({"type":"response_item"}));
+            }
+            for n in group(i, tools) {
+                rows.push(json!({"timestamp":"2026-01-01T00:00:00Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"main","turn_id":turn,"completed_at_ms":1100,"item":{"type":"CommandExecution","id":format!("c{n:035}"),"status":"completed","exit_code":0}}}));
+            }
+            for n in group(i, replies) {
+                let body = "x".repeat(bytes / replies + usize::from(n < bytes % replies));
+                rows.push(message(&turn, &format!("m{n:035}"), "commentary", &body));
+            }
+            if i < ends {
+                let mut end = complete(&turn, "");
+                end["payload"]["last_agent_message"] = Value::Null;
+                rows.push(end);
+            }
+        }
+        assert_eq!(rows.len(), total);
+        fs::write(&path, lines(&rows)).unwrap();
+        let f = fs::File::open(path).unwrap();
+        let end = f.metadata().unwrap().len();
+        let mut lane = Lane::default();
+        lane.scan.owner = Some(synthetic_owner(&f));
+        lane.scan.file = Some(f.try_clone().unwrap());
+        lane.scan.verified_end = Some(end);
+        lane.scan.reader = Some(Reader::new("codex", "main", 0));
+        let mut sizes = Vec::new();
+        loop {
+            let r = lane.scan.reader.as_mut().unwrap();
+            let before = r.offset;
+            r.decisions = Some(Vec::new());
+            r.poll_snapshot(&f, end, false, false);
+            assert!(r.offset > before, "{:?}", r.paused);
+            let done = r.offset == end;
+            lane.persist(&mut db, &log, &binding("codex")).unwrap();
+            sizes.push(lane.saved.to_string().len());
+            if done {
+                break;
+            }
+        }
+        let file = root.join("events.db");
+        let high = (ends + tools + replies) as u64;
+        let mut cursor = 0;
+        while cursor < high {
+            let page = db.read(&log, "reader", Some(cursor)).unwrap();
+            assert_eq!(page["last_seq"], high);
+            cursor = page["events"].as_array().unwrap().last().unwrap()["seq"]
+                .as_u64()
+                .unwrap();
+        }
+        let before = fs::metadata(&file).unwrap().len();
+        db.ack(&log, "reader", high).unwrap();
+        drop(db);
+        let conn = rusqlite::Connection::open(&file).unwrap();
+        let free: u64 = conn
+            .query_row(
+                "SELECT page_size*freelist_count FROM pragma_page_size,pragma_freelist_count",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        println!("{label} high={high} before={before} after={} free={free} checkpoints={} first={} avg={} peak={} last={} total={}",fs::metadata(file).unwrap().len(),sizes.len(),sizes[0],sizes.iter().sum::<usize>()/sizes.len(),sizes.iter().max().unwrap(),sizes.last().unwrap(),sizes.iter().sum::<usize>());
+        drop(conn);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

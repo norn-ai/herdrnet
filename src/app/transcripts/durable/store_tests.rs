@@ -436,3 +436,123 @@ fn refused_journal_mode_cannot_authorize_a_writer() {
     let conn = Connection::open_in_memory().unwrap();
     assert_eq!(configure_journal(&conn), Err(Failure("journal_invalid")));
 }
+
+#[test]
+fn forked_descriptor_cannot_hold_a_closed_writer_hostage() {
+    use std::os::fd::AsRawFd;
+    let tmp = Temp::new();
+    let db = tmp.open();
+    // SAFETY: F_GETFD only inspects a valid descriptor.
+    let flags = unsafe { libc::fcntl(db.lock.0.as_raw_fd(), libc::F_GETFD) };
+    assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+    let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut byte = 0u8;
+    // SAFETY: the child does nothing but close, read and _exit. The parent
+    // retains the other socket until the competing lock probe has finished.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        unsafe {
+            libc::close(a.as_raw_fd());
+            libc::read(b.as_raw_fd(), (&mut byte as *mut u8).cast(), 1);
+            libc::_exit(0)
+        }
+    }
+    drop(db);
+    let reopened = Store::open(&tmp.0);
+    a.shutdown(std::net::Shutdown::Both).unwrap();
+    // SAFETY: wait for the child just created, with no status output.
+    unsafe {
+        libc::waitpid(pid, std::ptr::null_mut(), 0);
+    }
+    let db = reopened.unwrap();
+    assert!(matches!(Store::open(&tmp.0), Err(Failure("writer_busy"))));
+    drop(db);
+}
+
+#[test]
+fn acknowledged_payloads_are_scrubbed_and_the_latest_range_summary_survives() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let log = bind(&mut db);
+    let marker = "synthetic-reclaimed-content";
+    for n in 0..256 {
+        let fact = Fact::new(json!([n]), json!({"text":marker}));
+        db.save(
+            &log,
+            n,
+            &json!({"position":n+1,"records":[[n,n+1,"published"]]}),
+            &[fact],
+        )
+        .unwrap();
+    }
+    for n in [0, 64, 128, 192] {
+        db.read(&log, "first", Some(n)).unwrap();
+    }
+    db.ack(&log, "first", 256).unwrap();
+    assert!(!fs::read(tmp.0.join("events.db"))
+        .unwrap()
+        .windows(marker.len())
+        .any(|w| w == marker.as_bytes()));
+    assert_eq!(
+        db.conn
+            .query_row("SELECT count(*) FROM ranges", [], |r| r.get::<_, u64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.conn
+            .query_row("SELECT rev FROM ranges", [], |r| r.get::<_, u64>(0))
+            .unwrap(),
+        255
+    );
+    assert_eq!(
+        db.append(&log, &Fact::new(json!([0]), json!({"text":marker})))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn retain_decisions_until_all_readers_and_candidates_are_resolved() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let log = bind(&mut db);
+    db.register("alpha", "second", &json!({"child":5})).unwrap();
+    let count = |db: &Store| {
+        db.conn
+            .query_row("SELECT count(*) FROM ranges", [], |r| r.get::<_, u64>(0))
+            .unwrap()
+    };
+    for n in 0..2 {
+        db.save(
+            &log,
+            n,
+            &json!({"records":[n]}),
+            &[Fact::new(json!(n), json!({"text":"test"}))],
+        )
+        .unwrap();
+    }
+    db.read(&log, "first", None).unwrap();
+    db.ack(&log, "first", 2).unwrap();
+    assert_eq!(count(&db), 2);
+    db.save(&log, 2, &json!({"records":[2],"pending":0}), &[])
+        .unwrap();
+    db.read(&log, "second", None).unwrap();
+    db.ack(&log, "second", 2).unwrap();
+    assert_eq!(count(&db), 3);
+}
+
+#[test]
+fn zero_revision_cannot_restore_a_forged_checkpoint() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let log = bind(&mut db);
+    db.conn
+        .execute("UPDATE streams SET checkpoint='{}'", [])
+        .unwrap();
+    assert!(matches!(
+        super::super::Lane::load(&db, &log),
+        Err(Failure("journal_invalid"))
+    ));
+}

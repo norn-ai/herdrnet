@@ -28,7 +28,7 @@ impl HeadlessServer {
     ) -> io::Result<()> {
         info!("starting live handoff");
         #[cfg(target_os = "linux")]
-        let journal_id = self.app.journal_fence()?;
+        let (journal_id, journal_error) = self.app.journal_fence();
         let import_exe = params.import_exe.as_deref().map(std::path::PathBuf::from);
         let socket_path = crate::server::handoff::handoff_socket_path();
         let token = format!(
@@ -114,6 +114,7 @@ impl HeadlessServer {
         #[cfg(target_os = "linux")]
         let manifest = crate::server::handoff::HandoffManifest {
             journal_id,
+            journal_error,
             ..manifest
         };
         let mut import_child = match crate::server::handoff::spawn_handoff_import(

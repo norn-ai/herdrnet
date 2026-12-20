@@ -643,6 +643,8 @@ workspace の get/list 応答は結果の `tokens` マップを公開し、ス�
 
 Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世代の `durable_accept`、`continuous_replay`、`ack`、`handoff` を確認します。再開前に `journal.error` と `journal.streams` の該当項目を確認します。対象は明示的に登録した永続ログに限ります。下記のライブキャッシュは揮発性です。統合が完了するまで `ready` は false です。
 
+キューが満杯のときは `journal_busy`、ワーカー終了時は `journal_failed`、データベース破損時は `journal_invalid` が返ります。ログを利用できなくてもペインの引き継ぎは続行できます。引き継ぎ先がワーカーを起動し、ログを検証して書き込みロックを取得した後、機能とログ ID を再確認してから読み取りを再開します。付属スクリプトは送信処理を一つに制限し、呼び出しごとに最大 3 回試行します。終了コード 75 の場合、次回の呼び出しまたは `--resume` で再試行します。隔離した操作は調査または登録の修復が必要です。
+
 ```json
 {"id":"start","method":"agent.events.open","params":{"target":"w1:p1","instance":"run-7","session_id":"session-7","reader":"adapter","start":"process"}}
 ```
@@ -662,7 +664,7 @@ Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世�
 1. 固定のインスタンス名、読者名、想定するネイティブセッション ID で `agent.events.open` を呼びます。最初の入力前は `process`、既存のバイト列を除外して次のターンを待つ場合は `takeover` を指定します。進行中の作業は別途登録します。`result.stream` の同一時点のスナップショットには `binding`、`log_id`、`ack`、`floor`、`last_seq` が含まれます。再登録には同じバインドが必要です。例の仮の値をこのインスタンスのログ ID に置き換えます。サーバー情報の ID はデータベース全体を識別します。
 2. ローカルで最後にコミットした位置から `agent.events` を呼びます。`after_seq` を省略するとサーバー側の確認位置から始まります。`log_id`、直前の位置、`events` の `seq` の連続性を確認します。各項目には `source_id` と `event` が入ります。スナップショットの境界を越えて同じログを読み続けます。1 ページは最大 64 件です。`cursor_expired`、`cursor_not_delivered`、`journal_gap`、識別子変更時は停止して照合します。ソース欠落の開始位置は `gap_from_byte` で、上限は不明です。
 3. イベントとカーソルをローカルで同時にコミットしてから、`agent.ack` でページの `through` を確認します。応答消失時は再送できます。提供済みの連続位置を越える確認はできません。全登録読者の確認後に 256 件単位で完全な区間を回収できます。新規読者は保持範囲の下限から開始します。
-4. `ingest.version` 1 と非公開の永続送信キューを利用できる場合にのみ `agent.ingest` を使います。送信前に固定 ID と段階を保存します。タイムアウトや `retry` では同じ内容を再送し、`rejected` は調査用に保持します。`result.stream.status` が `saved`、ログと段階が一致し、`seq` が正数であることを確認します。旧フックの成功応答では確認できません。段階は `tool_start`、`tool_success`、`tool_failure`、`completed`、`cancelled`、`request_open`、`request_withdraw` です。要求の両段階には元の数値の `request_id` が必要です。待機接続が切れた場合、開始の再送は取り下げとして記録されます。完了は証拠に限り、公開本文は検証済みファイルからのみ取得します。
+4. `ingest.version` 1 と非公開の永続送信キューを利用できる場合にのみ `agent.ingest` を使います。送信前に固定 ID と段階を保存します。タイムアウト、`retry`、`unavailable` の場合は元の操作を再送用に保持します。`error.code` で原因を確認し、`error.message` に従って処理します。`review`（`source_conflict`）、`register`（`unknown_log`）、`rejected` の場合は該当する操作だけを理由とともに隔離し、ほかの操作の送信を続けます。`result.stream.status` が `saved`、ログと段階が一致し、`seq` が正数であることを確認します。旧フックの成功応答では確認できません。段階は `tool_start`、`tool_success`、`tool_failure`、`completed`、`cancelled`、`request_open`、`request_withdraw` です。要求の両段階には元の数値の `request_id` が必要です。待機接続が切れた場合、開始の再送は取り下げとして記録されます。完了は証拠に限り、公開本文は検証済みファイルからのみ取得します。
 
 ### ライブ記録イベント
 

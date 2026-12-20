@@ -804,3 +804,46 @@ fn pressure_exit_during_conflict_drains_through_the_last_clean_sample() {
     assert_eq!(exit["seq"], 35);
     assert!(feed.gaps(32).is_empty());
 }
+
+#[test]
+fn pinned_cache_does_not_restamp_or_reserialize_pending_events() {
+    for (count, size) in [(32, 1), (1, 200 * 1024)] {
+        let mut feed = checking_feed("codex");
+        let mut reader = Reader::new("codex", "main", 0);
+        for seq in 1..=count {
+            reader
+                .events
+                .push_back(json!({"seq":seq,"text":"a".repeat(size)}));
+        }
+        reader
+            .events
+            .push_back(json!({"seq":count+1,"text":"b".repeat(900*1024)}));
+        feed.accept(
+            Scan {
+                reader: Some(reader),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(feed.backpressured);
+        let mut scan = feed.scan.take().unwrap();
+        let pending = &mut scan.reader.as_mut().unwrap().events[0];
+        if count == 32 {
+            assert!(pending.get("committed_at_ms").is_none());
+        }
+        pending["committed_at_ms"] = json!(-1);
+        for _ in 0..3 {
+            feed.accept(scan, false);
+            scan = feed.scan.take().unwrap();
+            assert_eq!(
+                scan.reader.as_ref().unwrap().events[0]["committed_at_ms"],
+                -1
+            );
+        }
+        let generation = feed.generation.clone();
+        feed.advance_cursor(Some(&generation), Some(count));
+        feed.accept(scan, false);
+        assert_eq!(feed.through, count + 1);
+        assert_ne!(feed.events.back().unwrap()["committed_at_ms"], -1);
+    }
+}

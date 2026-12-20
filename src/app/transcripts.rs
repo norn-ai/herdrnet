@@ -436,9 +436,19 @@ impl Feed {
                     offset = self.issues.offset, isolated_turns = self.issues.count, "transcript turn isolated");
             }
             self.version = reader.version.clone();
-            scan.cache_full = false;
-            // A real waiting connection can arrive while the file read runs.
-            while let Some(next) = reader.events.front() {
+            // A byte-limited rejection cannot change until the consumer
+            // releases the oldest event. Avoid serializing it on every tick.
+            scan.cache_full &= self.prefix_pinned();
+            loop {
+                scan.cache_full |= (self.events.len() == MAX_EVENTS || self.bytes == CACHE_BYTES)
+                    && self.prefix_pinned();
+                if scan.cache_full {
+                    break;
+                }
+                let Some(next) = reader.events.front() else {
+                    break;
+                };
+                // A real waiting connection can arrive while the file read runs.
                 if !self.draining
                     && (held
                         || scan
@@ -457,18 +467,20 @@ impl Feed {
                     break;
                 }
             }
-            scan.cache_full |= !self.draining
-                && (self.events.len() == MAX_EVENTS || self.bytes == CACHE_BYTES)
-                && self
-                    .events
-                    .front()
-                    .is_some_and(|first| first.seq > self.consumed);
             self.backpressured = !self.draining
                 && self.paused != Some(INVALID_SEQUENCE)
                 && (scan.cache_full || reader.backpressured);
         }
         self.scan = Some(scan);
     }
+    fn prefix_pinned(&self) -> bool {
+        !self.draining
+            && self
+                .events
+                .front()
+                .is_some_and(|first| first.seq > self.consumed)
+    }
+
     // A cursor on a matching generation permits reclaiming only the
     // consumed prefix. Until then the worker must retain the next event.
     fn cache(&mut self, mut event: Value) -> Option<Value> {
@@ -495,13 +507,7 @@ impl Feed {
             return None;
         }
         while self.events.len() == MAX_EVENTS || self.bytes + size > CACHE_BYTES {
-            if !self.draining
-                && event["type"] != "exited"
-                && self
-                    .events
-                    .front()
-                    .is_some_and(|first| first.seq > self.consumed)
-            {
+            if event["type"] != "exited" && self.prefix_pinned() {
                 return Some(event);
             }
             let Some(old) = self.events.pop_front() else {

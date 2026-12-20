@@ -1260,7 +1260,10 @@ mod tests {
             assert_eq!(caps["mode"], "interactive");
             assert!(caps["cli_version"].is_string());
             assert!(caps["paused"].is_null());
-            assert!(caps["complete_paused"].is_string());
+            assert_eq!(
+                caps["complete_paused"],
+                "status_evidence_and_transcript_drain_pending"
+            );
             for flag in ["complete", "final", "cancel"] {
                 assert_eq!(caps[flag], false);
             }

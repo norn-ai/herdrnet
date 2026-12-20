@@ -99,6 +99,7 @@ impl Reader {
                 event["reason"] = json!("completed");
             }
             event["type"] = json!("turn.ended");
+            event["evidence"] = json!(kind);
             event["source_at_ms"] =
                 json!(p["completed_at"].as_u64().and_then(|s| s.checked_mul(1000)));
             self.end = Some(event);

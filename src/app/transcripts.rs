@@ -232,7 +232,7 @@ impl Feeds {
                 "claude":{
                     "format":"assistant.text", "cli_version":CLAUDE_VERSION, "ownership":linux,
                     "mode":"interactive","owner_evidence":"interactive_session_registry",
-                    "public_messages":linux, "complete_paused":"continuation_unverified", "build_sha256":CLAUDE_SHA256,
+                    "public_messages":linux, "complete_paused":"status_evidence_and_transcript_drain_pending", "build_sha256":CLAUDE_SHA256,
                     "identity":["sessionId","uuid","apiBlockIndex"],
                     "progress":linux, "final":false, "complete":false, "cancel":false,
                     "tools":false, "answerable":[]
@@ -241,7 +241,7 @@ impl Feeds {
                     "format":"PLANNER_RESPONSE.content", "cli_version":AGY_VERSION, "ownership":linux,
                     "mode":"interactive","owner_evidence":"presence_write_lock",
                     "launch_options":["--model","--settings","--conversation"],
-                    "public_messages":linux, "complete_paused":"background_completion_unverified", "build_sha256":AGY_SHA256,
+                    "public_messages":linux, "complete_paused":"status_evidence_and_transcript_drain_pending", "build_sha256":AGY_SHA256,
                     "identity":["session","step_index"], "progress":linux, "final":false,
                     "complete":false, "cancel":false, "tools":false, "tool_start":false,
                     "answerable":[]

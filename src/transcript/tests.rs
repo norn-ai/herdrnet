@@ -152,6 +152,7 @@ fn cancellation_at_screen_tool_or_question_and_exit_are_distinct() {
         let mut r = replay("codex", &rows);
         r.exit();
         assert_eq!(of(&r, "turn.ended")[0]["reason"], "cancelled");
+        assert_eq!(of(&r, "turn.ended")[0]["evidence"], "turn_aborted");
         assert_eq!(of(&r, "reply").len(), usize::from(point != "screen"));
         assert!(of(&r, "exited").is_empty());
     }
@@ -813,4 +814,28 @@ fn local_block_errors_wait_for_fresh_main_input() {
         assert_eq!(r.events.len(), 1);
         assert_eq!(r.issues.count, 1);
     }
+}
+
+#[test]
+fn completion_evidence_does_not_release_a_turn_before_the_tail_is_read() {
+    let mut rows = codex();
+    rows.extend([
+        message("one", "answer", "final_answer", "done"),
+        complete("one", "done"),
+        item(
+            "one",
+            json!({"type":"CommandExecution","id":"tool","status":"completed","exit_code":0}),
+        ),
+    ]);
+    let data = lines(&rows);
+    let mut reader = Reader::new("codex", "main", 0);
+    reader.poll(Cursor::new(data.trim_end()), false, false);
+    assert!(reader.events.is_empty());
+    reader.poll(Cursor::new(data), false, false);
+    assert_eq!(reader.events.len(), 3);
+    assert_eq!(reader.events[0]["type"], "tool");
+    assert_eq!(reader.events[1]["text"], "done");
+    assert_eq!(reader.events[2]["type"], "turn.ended");
+    assert_eq!(reader.events[2]["evidence"], "task_complete");
+    assert_eq!(reader.events[2]["reason"], "completed");
 }

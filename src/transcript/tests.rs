@@ -958,7 +958,8 @@ fn exit_requires_an_intact_tail_and_never_invents_completion() {
             file.write_all(b"{").unwrap();
         }
         let mut reader = Reader::new("codex", "main", 0);
-        let result = reader.drain_exit(&mut file);
+        let end = file.metadata().unwrap().len();
+        let result = reader.drain_exit(&mut file, end);
         drop(file);
         std::fs::remove_file(path).unwrap();
         if partial {
@@ -1026,8 +1027,11 @@ fn pending_progress_obeys_display_limit_on_every_release_path() {
         if trigger == "exit" {
             let path = std::env::temp_dir().join(crate::terminal::TerminalId::alloc().as_str());
             std::fs::write(&path, lines(&rows)).unwrap();
-            r.drain_exit(&mut std::fs::File::open(&path).unwrap())
-                .unwrap();
+            r.drain_exit(
+                &mut std::fs::File::open(&path).unwrap(),
+                std::fs::metadata(&path).unwrap().len(),
+            )
+            .unwrap();
             std::fs::remove_file(path).unwrap();
             assert_eq!(r.events[1]["type"], "exited");
         }
@@ -1084,7 +1088,7 @@ fn failed_drain_emits_exactly_one_exit_without_claiming_a_turn_end() {
         let mut file = std::fs::File::create_new(&path).unwrap();
         file.write_all(data.as_bytes()).unwrap();
         let mut r = Reader::new("codex", "main", 0);
-        assert_eq!(r.drain_exit(&mut file), Err(reason));
+        assert_eq!(r.drain_exit(&mut file, data.len() as u64), Err(reason));
         assert_eq!(r.events.len(), 1);
         r.exit(Some(reason));
         assert_eq!(r.events.len(), 1);
@@ -1191,7 +1195,7 @@ fn exit_continues_past_isolated_scan_budget_to_a_clean_turn() {
     file.write_all(lines(&tail).as_bytes()).unwrap();
     let end = file.metadata().unwrap().len();
     let mut reader = Reader::new("codex", "main", 0);
-    let result = reader.drain_exit(&mut file);
+    let result = reader.drain_exit(&mut file, end);
     drop(file);
     std::fs::remove_file(path).unwrap();
     assert_eq!(result, Ok(()));
@@ -1203,4 +1207,34 @@ fn exit_continues_past_isolated_scan_budget_to_a_clean_turn() {
     assert_eq!(reader.events[2]["type"], "exited");
     assert_eq!(reader.events[2]["drain_complete"], true);
     assert!(!json!(reader.events).to_string().contains("private"));
+}
+
+#[test]
+fn live_and_exit_reads_cannot_cross_the_supplied_length() {
+    let mut rows = codex();
+    rows.extend([
+        message("one", "safe", "final_answer", "visible"),
+        complete("one", "visible"),
+    ]);
+    let end = lines(&rows).len() as u64;
+    rows.extend(start("two"));
+    rows.push(message("two", "late", "commentary", "private"));
+    let path = std::env::temp_dir().join(format!(
+        "snapshot-{}-{}",
+        std::process::id(),
+        crate::terminal::TerminalId::alloc()
+    ));
+    std::fs::write(&path, lines(&rows)).unwrap();
+    let mut file = std::fs::File::open(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let mut live = Reader::new("codex", "main", 0);
+    live.poll_snapshot(&file, end, false, false);
+    assert_eq!(live.offset, end);
+    assert_eq!(live.events.len(), 2);
+    let mut exit = Reader::new("codex", "main", 0);
+    exit.drain_exit(&mut file, end).unwrap();
+    assert_eq!(exit.offset, end);
+    assert_eq!(exit.events[0]["text"], "visible");
+    assert_eq!(exit.events[2]["type"], "exited");
+    assert_eq!(exit.events.len(), 3);
 }

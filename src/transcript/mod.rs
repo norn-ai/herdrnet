@@ -60,7 +60,7 @@ pub(crate) struct TurnIssues {
     pub offset: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Reader {
     cli: String,
     session: String,
@@ -108,6 +108,18 @@ impl Reader {
                 Some("awaiting_metadata")
             }
         })
+    }
+
+    pub(crate) fn poll_snapshot(
+        &mut self,
+        file: &std::fs::File,
+        end: u64,
+        waiting: bool,
+        background: bool,
+    ) {
+        self.exit_limit = Some(end);
+        self.poll(std::io::BufReader::new(file), waiting, background);
+        self.exit_limit = None;
     }
 
     pub(crate) fn poll(&mut self, mut file: impl BufRead + Seek, waiting: bool, background: bool) {
@@ -295,14 +307,13 @@ impl Reader {
 
     // The descriptor was opened while ownership was verifiable. Read the
     // exit snapshot only, even if a replacement later appends to this inode.
-    pub(crate) fn drain_exit(&mut self, file: &mut std::fs::File) -> Check {
-        let result = self.drain(file);
+    pub(crate) fn drain_exit(&mut self, file: &mut std::fs::File, end: u64) -> Check {
+        let result = self.drain(file, end);
         self.exit(result.err());
         result
     }
 
-    fn drain(&mut self, file: &mut std::fs::File) -> Check {
-        let end = file.metadata().map_err(|_| "read_failed")?.len();
+    fn drain(&mut self, file: &mut std::fs::File, end: u64) -> Check {
         self.exit_limit = Some(end);
         let mut buf = std::io::BufReader::new(file);
         loop {

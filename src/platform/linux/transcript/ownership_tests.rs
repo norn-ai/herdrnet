@@ -219,6 +219,27 @@ fn missing_rollout_never_authorizes_or_hides_an_existing_unowned_file() {
 }
 
 #[test]
+fn owner_snapshot_excludes_growth_during_identity_recheck() {
+    let home = Home::new();
+    let pid = std::process::id();
+    let path = home.path(".codex/sessions/2026/01/01/rollout-time-main.jsonl");
+    let mut writer = File::create_new(&path).unwrap();
+    use std::io::Write;
+    writer.write_all(b"before").unwrap();
+    let mut first = true;
+    let (_, file, end) = verify_owner(&home.0, "codex", "main", &WriterChecks::default(), || {
+        if !first {
+            writer.write_all(b"after").unwrap();
+        }
+        first = false;
+        Some((pid, birth(pid)?))
+    })
+    .unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 11);
+    assert_eq!(end, 6);
+}
+
+#[test]
 fn verified_file_requires_stable_process_and_session() {
     let home = Home::new();
     let pid = std::process::id();
@@ -246,8 +267,9 @@ fn verified_file_requires_stable_process_and_session() {
                 id == "main" && after == Some((pid, born)),
                 "{id} {after:?}"
             );
-            if let Ok((owner, file)) = result {
+            if let Ok((owner, file, end)) = result {
                 assert_eq!(observations.len(), 0);
+                assert_eq!(end, 6);
                 assert_eq!((owner.pid, owner.born), (pid, born));
                 assert_eq!(owner.inode, fs::metadata(&path).unwrap().ino());
                 assert_eq!(owner.device, file.metadata().unwrap().dev());
@@ -286,7 +308,7 @@ fn owned_transcript_reads_foreground_writer() {
         let path = home.join(".codex/sessions/2026/01/01/rollout-time-main.jsonl");
         let writer = File::create_new(&path).unwrap();
         let pid = std::process::id();
-        let (owner, file) =
+        let (owner, file, _) =
             owned_transcript(pid, "codex", "main", &WriterChecks::default()).unwrap();
         assert_eq!(owner.pid, pid);
         assert_eq!(
@@ -926,7 +948,7 @@ fn measure_transcript_owner_checks() {
                 for (child, id, cli) in &writers {
                     let pid = child.id();
                     let t = Instant::now();
-                    let (owner, _file) =
+                    let (owner, _file, _) =
                         verify_owner(&home.0, cli, id, &checks, || Some((pid, birth(pid)?)))
                             .unwrap();
                     local += t.elapsed();

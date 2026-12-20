@@ -1,6 +1,6 @@
 # Transcript privacy and ownership mutation audit
 
-The Linux audit covered 326 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
+The Linux audit covered 342 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
 
 Run the baseline with inherited HERDR_* variables unset.
 
@@ -49,10 +49,10 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | A25 | Require owner information for a retained first reply | `transcript_reply_requires_both_source_and_native_id` |
 | A26 | Verify writers during live reads | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
 | A27 | Remember contested ownership | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
-| A28 | Discard staged events on conflict | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
-| A29 | Refuse exit reads from an unresolved conflict | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
+| A28 | Discard unverified staged events on conflict | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
+| A29 | Refuse an unresolved conflict without a verified prefix | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
 | A30 | Refuse exit reads after process replacement | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
-| A31 | Repeat the writer check at exit | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
+| A31 | Repeat the writer check at exit | `exit_conflict_keeps_verified_final_and_excludes_later_tail` |
 | A32 | Report exit even without a reader | `failed_worker_still_reports_exit_once` |
 | A33 | Set the recovery boundary on the first clean snapshot | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
 | A34 | Clear conflict status after setting that boundary | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
@@ -108,6 +108,19 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | A84 | Remove the isolation byte offset | `transcript_tracing_exposes_only_fixed_diagnostics` |
 | A85 | Leave the epoch unchanged when clearing a conversation | `read_checks_the_current_binding_before_the_next_scan` |
 | A86 | Bypass the current agent check when recording a reply | `transcript_conflicting_reply_never_consumes_the_hook_sequence` |
+| A87 | Bypass the fresh post-read writer check | `new_writer_after_index_cannot_reach_cache_or_advance_the_safe_limit` |
+| A88 | Retain a disputed parser and its tentative events | `new_writer_after_index_cannot_reach_cache_or_advance_the_safe_limit` |
+| A89 | Forget a post-read conflict before retirement | `new_writer_after_index_cannot_reach_cache_or_advance_the_safe_limit` |
+| A90 | Omit the verified live boundary | `exit_conflict_keeps_verified_final_and_excludes_later_tail` |
+| A91 | Advance the verified limit on a rejected batch | `new_writer_after_index_cannot_reach_cache_or_advance_the_safe_limit` |
+| A92 | Drain the full current length despite contention | `exit_conflict_keeps_verified_final_and_excludes_later_tail` |
+| A93 | Use only the original exit index after reading new bytes | `exit_conflict_keeps_verified_final_and_excludes_later_tail` |
+| A94 | Omit the concurrent writer diagnostic | `exit_conflict_keeps_verified_final_and_excludes_later_tail` |
+| A95 | Omit the excluded tail flag | `exit_conflict_keeps_verified_final_and_excludes_later_tail` |
+| A96 | Omit the trusted byte limit | `exit_conflict_keeps_verified_final_and_excludes_later_tail` |
+| A97 | Erase already verified events on a later conflict | `conflict_after_held_publication_preserves_verified_events_at_exit` |
+| A98 | Reject the verified prefix on a previously observed conflict | `conflict_after_held_publication_preserves_verified_events_at_exit` |
+| A99 | Drop the successfully rechecked exit batch | `exit_drains_pinned_file_after_in_flight_scan_before_reporting_exit` |
 
 ## Linux process and file ownership
 
@@ -176,12 +189,12 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | L61 | Match the opened Codex transcript to the foreground fdinfo inode | `descriptor_must_still_match_a_canonical_regular_file` |
 | L62 | Match the competing writable fdinfo inode to the rollout | `codex_reused_descriptor_must_match_flags_inode_and_current_file` |
 | L63 | Recheck device and inode after reading competing fdinfo | `codex_reused_descriptor_must_match_flags_inode_and_current_file` |
-| L64 | Recognize a descriptor inherited before exec | `codex_fork_window_ends_at_exec_even_for_the_same_child_and_slot` |
+| L64 | Recognize a descriptor inherited before exec | `codex_fork_exemption_is_used_by_writer_check` |
 | L65 | Require PF_FORKNOEXEC for the child exemption | `codex_fork_window_ends_at_exec_even_for_the_same_child_and_slot` |
-| L66 | Require the actual parent PID to match the owner | `codex_fork_window_ends_at_exec_even_for_the_same_child_and_slot` |
-| L67 | Recheck the parent start ticks | `codex_fork_window_ends_at_exec_even_for_the_same_child_and_slot` |
-| L68 | Require the matching slot to belong to the owner | `codex_fork_window_ends_at_exec_even_for_the_same_child_and_slot` |
-| L69 | Require matching descriptor numbers on the indexed inode | `codex_fork_window_ends_at_exec_even_for_the_same_child_and_slot` |
+| L66 | Require the actual parent PID to match the owner | `codex_fork_requires_actual_parent` |
+| L67 | Recheck the parent start ticks | `codex_fork_requires_same_parent_start` |
+| L68 | Require the matching slot to belong to the owner | `codex_fork_requires_parent_slot` |
+| L69 | Require matching descriptor numbers on the indexed inode | `codex_fork_requires_same_descriptor_number` |
 | L70 | Reopen a competing Claude registration after indexing | `claude_switch_releases_old_session_even_with_an_existing_snapshot` |
 | L71 | Compare the refreshed session ID after a TUI switch | `claude_switch_releases_old_session_even_with_an_existing_snapshot` |
 | L72 | Replace the complete competing descriptor check with write access alone | `codex_reused_descriptor_must_match_flags_inode_and_current_file` |
@@ -209,6 +222,7 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | L94 | Treat a vanished fdinfo entry as a failed check | `codex_snapshot_skips_departed_process_and_still_checks_remaining_writers` |
 | L95 | Stop checking remaining writers after a missing fdinfo entry | `codex_snapshot_skips_departed_process_and_still_checks_remaining_writers` |
 | L96 | Treat a vanished descriptor after fdinfo as a failed check | `codex_snapshot_skips_departed_process_and_still_checks_remaining_writers` |
+| L97 | Lose the length measured before the final identity observation | `owner_snapshot_excludes_growth_during_identity_recheck` |
 
 ## Claude and shared explicit input handling
 
@@ -373,3 +387,5 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | M26 | Hide parser errors behind the idle state | `only_absence_of_complete_records_is_idle` |
 | M27 | Keep a verified reader in the metadata wait | `only_absence_of_complete_records_is_idle` |
 | M28 | Stop the exit drain at a scan boundary while a turn is isolated | `exit_continues_past_isolated_scan_budget_to_a_clean_turn` |
+| M29 | Ignore the exit read limit when the descriptor has grown | `live_and_exit_reads_cannot_cross_the_supplied_length` |
+| M30 | Ignore the live read limit when the descriptor has grown | `live_and_exit_reads_cannot_cross_the_supplied_length` |

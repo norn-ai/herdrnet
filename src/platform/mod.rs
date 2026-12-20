@@ -883,7 +883,7 @@ pub(crate) fn owned_transcript(
     _: &str,
     _: &str,
     _: &WriterChecks,
-) -> Result<(TranscriptOwner, std::fs::File), &'static str> {
+) -> Result<(TranscriptOwner, std::fs::File, u64), &'static str> {
     Err("ownership_unverified")
 }
 

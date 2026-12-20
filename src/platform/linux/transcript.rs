@@ -172,7 +172,7 @@ pub(crate) fn owned_transcript(
     cli: &str,
     id: &str,
     checks: &WriterChecks,
-) -> Result<(TranscriptOwner, File), &'static str> {
+) -> Result<(TranscriptOwner, File, u64), &'static str> {
     let home = std::env::home_dir()
         .and_then(|path| path.canonicalize().ok())
         .ok_or(UNVERIFIED)?;
@@ -195,7 +195,7 @@ fn verify_owner(
     id: &str,
     checks: &WriterChecks,
     mut observe: impl FnMut() -> Option<(u32, u64)>,
-) -> Result<(TranscriptOwner, File), &'static str> {
+) -> Result<(TranscriptOwner, File, u64), &'static str> {
     let (pid, born) = observe().ok_or(UNVERIFIED)?;
     if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
         return Err(UNVERIFIED);
@@ -240,6 +240,9 @@ fn verify_owner(
             inode: actual.ino(),
         },
         file,
+        // Captured when the fd was opened, before the second observation
+        // of the foreground process. Later appends have no such proof.
+        actual.len(),
     ))
 }
 

@@ -6,7 +6,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 const MAX_PENDING_BLOCKS: usize = 128;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Evidence {
     blocks: HashSet<(String, u64)>,
     pub(super) before_tool: Vec<Value>,

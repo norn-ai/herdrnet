@@ -10,7 +10,6 @@ use crate::{
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    io::BufReader,
     sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
@@ -92,6 +91,9 @@ impl Sweep {
 
 #[derive(Default)]
 struct Scan {
+    // Last prefix observed while the foreground process was alive and
+    // confirmed uncontested after the read. Never advance on a local-only tick.
+    verified_end: Option<u64>,
     checked_round: Option<Instant>,
     deferred: bool,
     file: Option<std::fs::File>,
@@ -110,16 +112,61 @@ impl Scan {
         writers: &platform::WriterChecks,
     ) -> Result<(), &'static str> {
         let owner = self.owner.ok_or("ownership_unverified")?;
-        if self.contested {
-            return Err("writer_conflict");
-        }
         if self.replaced {
             return Err("source_changed");
         }
-        self.check_writer(binding, owner, writers)?;
-        let reader = self.reader.as_mut().ok_or("ownership_unverified")?;
+        // The descriptor was pinned while live. Its current length may
+        // already include another writer's tail, so freeze it before checking.
+        let mut issue = None;
+        if self.contested {
+            let reason = match self.error {
+                Some("writer_check_failed") => "writer_check_failed",
+                _ => "writer_conflict",
+            };
+            if self.verified_end.is_none() {
+                return Err(reason);
+            }
+            issue = Some(reason);
+        }
         let file = self.file.as_mut().ok_or("ownership_unverified")?;
-        reader.drain_exit(file)
+        let end = file.metadata().map_err(|_| "read_failed")?.len();
+        let reader = self.reader.as_mut().ok_or("ownership_unverified")?;
+        if issue.is_none() {
+            issue = writers.verify(&binding.cli, &binding.session, owner).err();
+        }
+        if issue.is_none() && self.verified_end != Some(end) && binding.cli != "agy" {
+            // Exit can race a writer absent from the shared pre-read index.
+            let mut candidate = reader.clone();
+            let result = candidate.drain_exit(file, end);
+            match Self::recheck(binding, owner) {
+                Ok(()) => {
+                    *reader = candidate;
+                    return result;
+                }
+                Err(reason) => issue = Some(reason),
+            }
+        }
+        if let Some(reason) = issue {
+            self.contested = true;
+            let Some(limit) = self.verified_end else {
+                reader.events.clear();
+                return Err(reason);
+            };
+            let result = reader.drain_exit(file, limit);
+            if let Some(exit) = reader.events.back_mut() {
+                exit["writer_issue"] = json!(reason);
+                exit["drain_limit_bytes"] = json!(limit);
+                exit["tail_excluded"] = json!(end > limit);
+            }
+            return result;
+        }
+        reader.drain_exit(file, end)
+    }
+
+    fn recheck(b: &Binding, owner: TranscriptOwner) -> Result<(), &'static str> {
+        // A fresh index is mandatory. A peer may have populated the
+        // shared one before this pane even acquired its snapshot.
+        platform::WriterChecks::default().verify(&b.cli, &b.session, owner)
     }
 
     fn check_writer(
@@ -130,7 +177,7 @@ impl Scan {
     ) -> Result<(), &'static str> {
         writers.verify(&b.cli, &b.session, owner).inspect_err(|_| {
             self.contested = true;
-            if let Some(reader) = self.reader.as_mut() {
+            if let Some(reader) = self.reader.as_mut().filter(|_| self.verified_end.is_none()) {
                 reader.events.clear();
             }
         })
@@ -138,7 +185,9 @@ impl Scan {
 
     fn run(&mut self, b: &Binding, waiting: bool, background: bool, sweep: &Sweep) {
         match platform::owned_transcript(b.child, &b.cli, &b.session, &sweep.writers) {
-            Ok((owner, file)) => self.read_verified(b, owner, file, waiting, background, sweep),
+            Ok((owner, file, end)) => {
+                self.read_verified(b, owner, (file, end), waiting, background, sweep)
+            }
             Err(reason) => self.source_error(reason),
         }
     }
@@ -156,7 +205,7 @@ impl Scan {
         &mut self,
         b: &Binding,
         owner: TranscriptOwner,
-        file: std::fs::File,
+        (file, end): (std::fs::File, u64),
         waiting: bool,
         background: bool,
         sweep: &Sweep,
@@ -185,30 +234,42 @@ impl Scan {
             self.file = Some(file);
             return;
         }
-        self.poll_file(b, owner.since, file, waiting, background);
+        self.poll_file(b, owner, (file, end), waiting, background);
     }
 
     fn poll_file(
         &mut self,
         b: &Binding,
-        since: u64,
-        file: std::fs::File,
+        owner: TranscriptOwner,
+        (file, end): (std::fs::File, u64),
         waiting: bool,
         background: bool,
     ) {
+        let changed = b.cli != "agy" && self.verified_end != Some(end) && end != 0;
+        // Keep the previous parser, including held finals and sequence
+        // numbers, untouched until the whole batch is safe to publish.
+        let previous = if changed { self.reader.clone() } else { None };
         let reader = self
             .reader
-            .get_or_insert_with(|| Reader::new(&b.cli, &b.session, since));
+            .get_or_insert_with(|| Reader::new(&b.cli, &b.session, owner.since));
         if self.contested {
-            let Ok(meta) = file.metadata() else {
-                self.error = Some("read_failed");
-                return;
-            };
-            reader.resume_after_conflict(meta.len());
+            reader.resume_after_conflict(end);
             self.contested = false;
         }
-        reader.poll(BufReader::new(&file), waiting, background);
+        reader.poll_snapshot(&file, end, waiting, background);
         self.file = Some(file);
+        let validation = if changed {
+            Self::recheck(b, owner)
+        } else {
+            Ok(())
+        };
+        if let Err(reason) = validation {
+            self.reader = previous;
+            self.contested = true;
+            self.error = Some(reason);
+            return;
+        }
+        self.verified_end = Some(end);
         self.error = reader.readiness();
     }
 }
@@ -668,6 +729,7 @@ mod tests {
         terminal::TerminalRuntime,
         workspace::Workspace,
     };
+    use std::io::BufReader;
 
     #[test]
     fn active_info_preserves_isolated_turn_diagnostics_after_recovery() {
@@ -879,7 +941,19 @@ mod tests {
         ] {
             writer.write_all(append.as_bytes()).unwrap();
             let mut scan = feed.scan.take().unwrap();
-            scan.poll_file(&feed.binding, 0, file.try_clone().unwrap(), false, false);
+            scan.poll_file(
+                &feed.binding,
+                TranscriptOwner {
+                    pid: 0,
+                    born: 0,
+                    since: 0,
+                    device: 0,
+                    inode: 0,
+                },
+                (file.try_clone().unwrap(), file.metadata().unwrap().len()),
+                false,
+                false,
+            );
             feed.accept(scan, false);
             assert_eq!(feed.paused, expected);
             assert_eq!(
@@ -1392,7 +1466,7 @@ mod tests {
             let mut scan = Scan::default();
             let read = |scan: &mut Scan, identity, round| {
                 let file = std::fs::File::open("/dev/null").unwrap();
-                scan.read_verified(&b, identity, file, false, false, &Sweep::new(round));
+                scan.read_verified(&b, identity, (file, 0), false, false, &Sweep::new(round));
             };
             read(&mut scan, owner, start);
             assert!(scan.file.take().is_some());
@@ -1410,6 +1484,185 @@ mod tests {
             read(&mut scan, owner, start + CONFLICT_INTERVAL);
             assert!(scan.file.is_some());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn codex_snapshot() -> (
+        Feed,
+        TranscriptOwner,
+        std::fs::File,
+        std::path::PathBuf,
+        u64,
+    ) {
+        use std::os::unix::fs::MetadataExt;
+        let feed = checking_feed("codex");
+        let path = std::env::temp_dir().join(generation());
+        let event = |p: Value| json!({"type":"event_msg","payload":p});
+        let rows = [
+            json!({"type":"session_meta","payload":{"id":"main","session_id":"main","source":"cli","thread_source":"user","originator":"codex-tui"}}),
+            event(json!({"type":"task_started","turn_id":"t","started_at":1})),
+            event(
+                json!({"type":"item_completed","thread_id":"main","turn_id":"t","item":{"type":"UserMessage","id":"u"}}),
+            ),
+            event(
+                json!({"type":"item_completed","thread_id":"main","turn_id":"t","item":{"type":"AgentMessage","id":"a","phase":"final_answer","content":[{"type":"Text","text":"verified"}]}}),
+            ),
+            event(json!({"type":"task_complete","turn_id":"t","last_agent_message":"verified"})),
+        ];
+        let data: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        std::fs::write(&path, data).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let meta = file.metadata().unwrap();
+        let owner = TranscriptOwner {
+            pid: 0,
+            born: 0,
+            since: 0,
+            device: meta.dev(),
+            inode: meta.ino(),
+        };
+        (feed, owner, file, path, meta.len())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn append_competing_turn(path: &std::path::Path) -> std::fs::File {
+        use std::io::Write;
+        let mut writer = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        for payload in [
+            json!({"type":"task_started","turn_id":"foreign","started_at":2}),
+            json!({"type":"item_completed","thread_id":"main","turn_id":"foreign","item":{"type":"UserMessage","id":"u2"}}),
+            json!({"type":"item_completed","thread_id":"main","turn_id":"foreign","item":{"type":"AgentMessage","id":"a2","phase":"commentary","content":[{"type":"Text","text":"other pane"}]}}),
+        ] {
+            writeln!(writer, "{}", json!({"type":"event_msg","payload":payload})).unwrap();
+        }
+        writer
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_writer_after_index_cannot_reach_cache_or_advance_the_safe_limit() {
+        let (mut feed, owner, file, path, end) = codex_snapshot();
+        let start = Instant::now();
+        let mut scan = Scan::default();
+        scan.read_verified(
+            &feed.binding,
+            owner,
+            (file.try_clone().unwrap(), end),
+            false,
+            false,
+            &Sweep::new(start),
+        );
+        feed.accept(scan, false);
+        assert_eq!(feed.events.len(), 2);
+        let original = feed.events.clone();
+        let mut scan = feed.scan.take().unwrap();
+        let sweep = Sweep::new(start + CONFLICT_INTERVAL);
+        assert_eq!(sweep.writers.verify("codex", "main", owner), Ok(()));
+        let writer = append_competing_turn(&path);
+        let grown = writer.metadata().unwrap().len();
+        assert!(grown > end);
+        // This sweep's index remains clean. Only a new scan can find the writer.
+        assert_eq!(sweep.writers.verify("codex", "main", owner), Ok(()));
+        scan.read_verified(&feed.binding, owner, (file, grown), false, false, &sweep);
+        feed.accept(scan, false);
+        assert_eq!(feed.events, original);
+        assert_eq!(feed.paused, Some("writer_conflict"));
+        let mut scan = feed.scan.take().unwrap();
+        assert_eq!(scan.verified_end, Some(end));
+        assert!(scan.contested);
+        drop(writer);
+        scan.drain(&feed.binding, &Default::default()).unwrap();
+        let reader = scan.reader.unwrap();
+        assert_eq!(reader.events.len(), 1);
+        assert_eq!(reader.events[0]["seq"], 3);
+        assert_eq!(reader.events[0]["writer_issue"], "writer_conflict");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exit_conflict_keeps_verified_final_and_excludes_later_tail() {
+        for (stale, grow) in [(false, false), (false, true), (true, true)] {
+            let (mut feed, owner, file, path, end) = codex_snapshot();
+            let mut scan = Scan::default();
+            scan.read_verified(
+                &feed.binding,
+                owner,
+                (file, end),
+                true,
+                false,
+                &Sweep::new(Instant::now()),
+            );
+            assert_eq!(scan.verified_end, Some(end));
+            assert!(scan.reader.as_ref().unwrap().events.is_empty());
+            let checks = platform::WriterChecks::default();
+            if stale {
+                assert_eq!(checks.verify("codex", "main", owner), Ok(()));
+            }
+            let _writer = if grow {
+                append_competing_turn(&path)
+            } else {
+                let writer = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap();
+                std::fs::remove_file(path).unwrap();
+                writer
+            };
+            scan.drain(&feed.binding, &checks).unwrap();
+            feed.draining = true;
+            feed.accept(scan, false);
+            assert_eq!(feed.events.len(), 3);
+            assert_eq!(feed.events[0]["text"], "verified");
+            assert_eq!(feed.events[0]["phase"], "final");
+            assert_eq!(feed.events[1]["type"], "turn.ended");
+            let exit = &feed.events[2];
+            assert_eq!(exit["type"], "exited");
+            assert_eq!(exit["drain_complete"], true);
+            assert!(exit["drain_error"].is_null());
+            assert_eq!(exit["writer_issue"], "writer_conflict");
+            assert_eq!(exit["drain_limit_bytes"], end);
+            assert_eq!(exit["tail_excluded"], grow);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn conflict_after_held_publication_preserves_verified_events_at_exit() {
+        let (mut feed, owner, file, path, end) = codex_snapshot();
+        let mut scan = Scan::default();
+        let now = Instant::now();
+        scan.read_verified(
+            &feed.binding,
+            owner,
+            (file.try_clone().unwrap(), end),
+            false,
+            false,
+            &Sweep::new(now),
+        );
+        feed.accept(scan, true);
+        assert!(feed.events.is_empty());
+        let mut scan = feed.scan.take().unwrap();
+        let _writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        scan.read_verified(
+            &feed.binding,
+            owner,
+            (file, end),
+            false,
+            false,
+            &Sweep::new(now + CONFLICT_INTERVAL),
+        );
+        assert_eq!(scan.error, Some("writer_conflict"));
+        scan.error = scan.drain(&feed.binding, &Default::default()).err();
+        feed.draining = true;
+        feed.accept(scan, false);
+        assert_eq!(feed.events.len(), 3);
+        assert_eq!(feed.events[0]["text"], "verified");
+        assert_eq!(feed.events[2]["writer_issue"], "writer_conflict");
+        assert_eq!(feed.events[2]["tail_excluded"], false);
     }
 
     #[cfg(target_os = "linux")]
@@ -1443,7 +1696,7 @@ mod tests {
                 scan.read_verified(
                     &b,
                     owner,
-                    file.try_clone().unwrap(),
+                    (file.try_clone().unwrap(), 0),
                     false,
                     false,
                     &Sweep::new(Instant::now()),
@@ -1468,7 +1721,14 @@ mod tests {
             scan.drain(&b, &platform::WriterChecks::default()),
             Err("writer_conflict")
         );
-        scan.read_verified(&b, owner, file, false, false, &Sweep::new(Instant::now()));
+        scan.read_verified(
+            &b,
+            owner,
+            (file, 0),
+            false,
+            false,
+            &Sweep::new(Instant::now()),
+        );
         assert_eq!(scan.error, Some("waiting_for_clean_turn"));
         assert!(!scan.contested);
         scan.replaced = true;
@@ -1569,7 +1829,7 @@ mod tests {
             scan.read_verified(
                 &binding,
                 owner,
-                file,
+                (file, 0),
                 false,
                 false,
                 &Sweep::new(Instant::now()),

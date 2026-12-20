@@ -7,6 +7,10 @@ cargo test --locked --bin herdr measure_transcript_owner_checks -- --nocapture
 cargo test --locked --bin herdr -- transcript agent_replies_clear_when_the_session_changes
 ```
 
+## Linux prerequisites
+
+Codex requires a readable `ino:` line in `/proc/<pid>/fdinfo/<fd>` on the running kernel. Without that evidence a writable rollout descriptor cannot authorize a read. An existing rollout then reports `ownership_unverified` in the Codex failures returned by `agent.events.info`. A genuinely absent first rollout can still be idle. The kernel version alone does not establish this prerequisite.
+
 ## Ownership cost per poll
 
 ### Current measurements
@@ -45,6 +49,12 @@ The normal 250 ms poll revalidates foreground identity and file ownership. agy h
 
 New Claude and Codex bytes and held replies wait for a fresh conflict check. This can add up to about two seconds before the next read under normal polling, plus worker and publication time. A writer entirely between samples can escape detection. The wider window is the cost of scanning less often.
 
+### Publication after the shared index
+
+The shared index can predate a writer that appears during the same sweep. Freeze the file length at the open, before the second foreground identity observation. Stage reads up to that length. For a changed nonempty Claude or Codex snapshot, check writers again using a fresh index after parsing, before handing any event to the feed. A conflict rolls back the entire batch including parser state and sequence numbers. Already published events cannot be recalled. A writer present only between samples can still go undetected. These bounds assume append-only records. A length cannot protect against an in-place rewrite.
+
+The two-second cadence controls scheduled checks. Changed snapshots pay for a separate post-read scan per affected pane. In another 80-poll probe of the same live mix, ownership and scheduled checks averaged 2.716 ms of thread CPU per poll. Simulating the extra check on every Claude and Codex pane every scheduled round raised this to 4.092 ms (1.64% of one core). This measures check cost only. It excludes parsing and staging.
+
 ### agy launch modes
 
 The session ID and exclusive presence lock establish ownership independently of optional arguments. Accept unknown options, permission settings and both argument forms. Exclude `-p`, `--print` and `--prompt` for noninteractive output, `--hub` for a web UI, `--remote-agent` for remote execution, `acp` for the protocol server and `agentview` for a view spanning conversations. The latter two are subcommands. See `excluded_launch_modes` in the capability response.
@@ -78,7 +88,7 @@ With P checked panes and R registration entries, the old conflict detector visit
 
 The first Claude worker builds the index lazily. Live reads and exit drains launched in the same poll share it. The next scheduled sample observes registrations again, including after a failed scan. The test `claude_snapshot_is_shared_across_workers_and_refreshed_next_poll` checks one initialization across simultaneous readers, conflicts for both owners, unrelated sessions and recovery after one writer exits.
 
-Codex shares a lazy index of visible regular file descriptors within each sweep. Cost depends on host process and descriptor counts. Linux permissions can hide descriptors. A writer active entirely between samples can escape detection. On detected contention, discard staged output and skip the disputed range through the first clean snapshot. Require a new explicit input or verified task start before resuming.
+Codex shares a lazy index of visible regular file descriptors within each sweep. Cost depends on host process and descriptor counts. Linux permissions can hide descriptors. A writer active entirely between samples can escape detection. On detected contention, discard the disputed batch and skip the disputed range through the first clean snapshot if live reading resumes. Require a new explicit input or verified task start before resuming.
 
 ## Checking apparent writer conflicts
 
@@ -107,6 +117,10 @@ A stalled initial check and a pending metadata verification share a 10 second de
 ## Lifecycle
 
 The lifecycle tests cover default isolation, opt-in, revocation with a pending worker, generation mismatch after rebinding, eviction by count and bytes, and exit while a read is pending. The exit cases unlink the source while holding its descriptor. Both a late completion and a held completion must yield an ordered final reply, turn end and process exit.
+
+The original exit code pinned a descriptor while the process was alive and measured its length only at retirement. The new reader also retains the last length observed before the live identity recheck and confirmed by conflict checks. Local-only ticks never advance this limit. On clean retirement the worker freezes the current length before checking writers. It stages any additional Claude or Codex bytes and verifies them again before publication. If contention is detected, drain only the last verified live prefix, including previously held final replies. Without a trusted prefix, a conflict still prevents reading. A final written after the last verified sample cannot be attributed safely during contention.
+
+On a bounded drain `exited.writer_issue` records the conflict or check failure, `drain_limit_bytes` is the selected length, and `tail_excluded` reports whether the pinned file was longer. `drain_complete` and `drain_error` refer to the selected prefix. Regression tests cover a later competing append, an already populated index and an unresolved live conflict. A separate Linux experiment held a child before exec, reaped its parent after verifying a held final and confirmed the changed parent PID with PF_FORKNOEXEC still set. The inherited writable descriptor triggered a conflict. The final, turn end and successful bounded exit arrived in order. A new writer cannot erase a verified held reply.
 
 A replacement at the old pathname cannot change the exit snapshot. If a malformed tail follows a verified final held for delivery, publish that final and its turn end before the single incomplete exit event. If an isolated turn spans the 16 MiB scan budget, continue draining up to the pinned length. Only a verified new turn can resume publication.
 

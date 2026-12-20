@@ -724,6 +724,11 @@ fn restore_tab(
                 #[cfg(unix)]
                 if let Some(epoch) = epoch {
                     terminal.conversation_epoch = epoch;
+                } else if was_imported {
+                    // An older exporter omitted the epoch. Allocate a distinct
+                    // base for future clears, never interpret the omission as zero.
+                    terminal.imported_without_epoch = true;
+                    terminal.conversation_epoch = crate::wall_clock::now_unix_ms() as u64;
                 }
                 if handoff_remote_answers {
                     terminal.restore_remote_answers_after_handoff();

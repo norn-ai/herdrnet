@@ -89,7 +89,9 @@ impl HeadlessServer {
             let terminal = self.app.state.terminals.get(terminal_id);
             let has_agent_session =
                 terminal.is_some_and(|terminal| terminal.persisted_agent_session.is_some());
-            handoff_runtime.conversation_epoch = terminal.map(|t| t.conversation_epoch);
+            handoff_runtime.conversation_epoch = terminal
+                .filter(|t| !t.imported_without_epoch)
+                .map(|t| t.conversation_epoch);
             handoff_runtime.remote_answers =
                 terminal.is_some_and(crate::terminal::TerminalState::remote_answers);
             if !has_agent_session {

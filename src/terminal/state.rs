@@ -180,6 +180,7 @@ pub struct TerminalState {
     /// notified of; see [`TerminalState::last_agent_state_change_is_quiet`].
     quiet_agent_state_change_seq: Option<u64>,
     pub(crate) conversation_epoch: u64,
+    pub(crate) imported_without_epoch: bool,
     agent_replies: AgentReplies,
     agent_requests: AgentRequests,
     agent_tool_calls: AgentToolCalls,
@@ -228,6 +229,7 @@ impl TerminalState {
             last_agent_completion_seq: None,
             quiet_agent_state_change_seq: None,
             conversation_epoch: 0,
+            imported_without_epoch: false,
             agent_replies: AgentReplies::default(),
             agent_requests: AgentRequests::default(),
             agent_tool_calls: AgentToolCalls::default(),
@@ -2444,6 +2446,7 @@ impl TerminalState {
     /// Drops the replies, tool calls, and pending requests that belong to the
     /// agent's current conversation.
     pub fn clear_agent_conversation(&mut self) {
+        self.imported_without_epoch = false;
         self.conversation_epoch += 1;
         self.agent_replies.clear();
         self.agent_tool_calls.clear();
@@ -3150,8 +3153,9 @@ mod tests {
         let mut next_reply_seq = 0;
         terminal.record_agent_request(claude_request("Bash"), &mut next_request_id);
         terminal.record_agent_reply(claude_reply(1, "reply"), &mut next_reply_seq);
-
+        terminal.imported_without_epoch = true;
         terminal.clear_agent_conversation();
+        assert!(!terminal.imported_without_epoch);
 
         assert!(request_ids(&terminal).is_empty());
         assert_eq!(terminal.agent_replies().latest_seq(), None);

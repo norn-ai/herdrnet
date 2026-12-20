@@ -793,6 +793,7 @@ fn future_schema_is_rejected_before_journal_configuration() {
         drop(db);
         let path = tmp.0.join("events.db");
         let original = std::fs::read(&path).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
         let watch = Watch::new(&tmp.0);
         assert_eq!(Store::inspect(&tmp.0), Err(Failure("journal_invalid")));
         for expected in [None, Some(id.as_str())] {
@@ -806,6 +807,7 @@ fn future_schema_is_rejected_before_journal_configuration() {
             );
         }
         watch.assert_unchanged();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
         assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
         // A read-only SQLite assertion would itself create WAL sidecars.
         if mode == "wal" {
@@ -1108,4 +1110,121 @@ fn rejected_header_never_opens_sqlite_and_recovery_rechecks_sidecar_identity() {
         Err(Failure("journal_changed"))
     ));
     assert_eq!(OPENS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cold_sqlite_contention_is_bounded_and_classified() {
+    let t = Temp::new();
+    drop(t.open());
+    let conn = Connection::open(t.0.join("events.db")).unwrap();
+    for mode in ["EXCLUSIVE", "IMMEDIATE"] {
+        conn.execute_batch(&format!("BEGIN {mode}")).unwrap();
+        let start = std::time::Instant::now();
+        let result = Store::open(&t.0);
+        assert!(
+            matches!(result, Err(Failure("writer_busy"))),
+            "{:?}",
+            result.err()
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        conn.execute_batch("ROLLBACK").unwrap();
+    }
+    drop(t.open());
+}
+#[test]
+fn interrupted_first_schema_never_publishes_an_empty_journal() {
+    use rusqlite::{auto_extension, ffi};
+    const CHILD: &str = "HERDR_TEST_CRASH_SCHEMA";
+    if let Some(p) = std::env::var_os(CHILD) {
+        unsafe extern "C" fn opened(
+            _: *mut ffi::sqlite3,
+            _: *mut *mut std::ffi::c_char,
+            _: *const ffi::sqlite3_api_routines,
+        ) -> i32 {
+            std::process::exit(73)
+        }
+        // SAFETY: only this single-test child installs the callback. It exits without unwinding.
+        unsafe { auto_extension::register_auto_extension(opened) }.unwrap();
+        let _ = Store::open(Path::new(&p));
+        panic!("no SQLite open");
+    }
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("db");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(CHILD, &path)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+    assert!(!path.exists());
+    let id = Store::open(&path).unwrap().id().unwrap();
+    assert_eq!(Store::open(&path).unwrap().id().unwrap(), id);
+}
+#[test]
+fn permanent_source_fault_exposes_gap_on_every_replay() {
+    let t = Temp::new();
+    let mut db = t.open();
+    let log = bind(&mut db);
+    db.save(&log, 0, &json!({"position":777}), &[]).unwrap();
+    assert!(db.read(&log, "first", None).unwrap()["gap_from_byte"].is_null());
+    for code in ["binding_changed", "file_truncated", "source_changed"] {
+        db.mark_gap(&log, code).unwrap();
+        assert_eq!(db.read(&log, "first", None).unwrap()["gap_from_byte"], 777);
+    }
+}
+
+#[test]
+fn initialization_cannot_replace_an_existing_empty_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let existing = tmp.path().join("published");
+    fs::create_dir(&existing).unwrap();
+    let stage = tmp.path().join("stage");
+    fs::create_dir(&stage).unwrap();
+    let ino = fs::metadata(&existing).unwrap().ino();
+    assert!(publish(&stage, &existing).is_err());
+    assert_eq!(fs::metadata(existing).unwrap().ino(), ino);
+}
+
+#[test]
+fn initialization_sync_failure_never_authorizes_an_unsynced_retry() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("journal");
+    let fail = |_: &Path| Err(Failure("retry_storage"));
+    assert!(matches!(
+        Store::open_synced(&root, None, fail),
+        Err(Failure("retry_storage"))
+    ));
+    assert!(!root.exists());
+    let mut count = 0;
+    let result = Store::open_synced(&root, None, |p| {
+        count += 1;
+        if count == 1 {
+            assert!(p.join("events.db").is_file());
+            assert!(!root.exists());
+            sync_dir(p)
+        } else {
+            assert_eq!(p, parent.path());
+            assert!(root.join("events.db").is_file());
+            fail(p)
+        }
+    });
+    assert_eq!(count, 2);
+    assert!(matches!(result, Err(Failure("retry_storage"))));
+    let id = Store::inspect(&root).unwrap();
+    assert!(matches!(
+        Store::open_synced(&root, None, fail),
+        Err(Failure("retry_storage"))
+    ));
+    assert_eq!(Store::open(&root).unwrap().id().unwrap(), id);
+}
+
+#[test]
+fn pinned_does_not_create_after_loss_of_the_directory() {
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("lost");
+    assert!(matches!(
+        Store::open_expected(&path, Some("pinned")),
+        Err(Failure("journal_missing"))
+    ));
+    assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
 }

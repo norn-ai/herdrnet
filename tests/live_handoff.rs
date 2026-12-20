@@ -81,6 +81,7 @@ fn spawn_server_with_env(
     cmd.arg("server");
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
+    cmd.env_remove("HERDR_SESSION");
     cmd.env("HERDR_SOCKET_PATH", api_socket);
     cmd.env(
         "HERDR_CLIENT_SOCKET_PATH",
@@ -2808,17 +2809,26 @@ fn live_handoff_after_restored_failure_rolls_back_old_server() {
 #[cfg(target_os = "linux")]
 #[test]
 fn live_handoff_reopens_owned_journal_before_resuming_the_same_turn() {
-    check_journal_transfer(false);
+    check_journal_transfer(false, None);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn live_handoff_recovers_pending_journal_release_after_old_process_exits() {
-    check_journal_transfer(true);
+    check_journal_transfer(true, None);
 }
 
 #[cfg(target_os = "linux")]
-fn check_journal_transfer(delay_release: bool) {
+#[test]
+fn live_handoff_first_round_returns_to_original_journal() {
+    let Some(old) = std::env::var_os("HERDR_TEST_FIRST_ROUND") else {
+        return;
+    };
+    check_journal_transfer(false, Some(fs::canonicalize(old).unwrap()));
+}
+
+#[cfg(target_os = "linux")]
+fn check_journal_transfer(delay_release: bool, old: Option<std::path::PathBuf>) {
     use serde_json::json;
     let _lock = test_lock();
     let base = unique_test_dir();
@@ -2946,7 +2956,11 @@ fn check_journal_transfer(delay_release: bool) {
         conn.execute_batch("BEGIN IMMEDIATE").unwrap();
         conn
     });
-    call("server.live_handoff", json!({}));
+    call(
+        "server.live_handoff",
+        old.as_ref()
+            .map_or(json!({}), |path| json!({"import_exe":path})),
+    );
     let deadline = Instant::now() + Duration::from_secs(8);
     while server.child.try_wait().unwrap().is_none() {
         assert!(Instant::now() < deadline, "old server did not exit");
@@ -2955,6 +2969,35 @@ fn check_journal_transfer(delay_release: bool) {
     drop(blocker);
     drop(server);
     wait_for_api(&api, Duration::from_secs(10));
+    if old.is_some() {
+        assert_eq!(
+            call("agent.events.info", json!({}))["info"]["generation"],
+            1
+        );
+        reply("downgraded");
+        call(
+            "server.live_handoff",
+            json!({"import_exe":env!("CARGO_BIN_EXE_herdr")}),
+        );
+        wait_for_api(&api, Duration::from_secs(10));
+        let page = wait(2);
+        assert_eq!(page["events"][1]["event"]["text"], "downgraded");
+        assert_eq!(
+            open(),
+            json!({"version":1,"log_id":log,"instance":"fixture","binding":registered["binding"],"ack":0,"floor":0,"last_seq":2})
+        );
+        assert_eq!(info()["journal_id"], identity);
+        reply("returned");
+        assert_eq!(wait(3)["events"][2]["event"]["text"], "returned");
+        call("server.live_handoff", json!({}));
+        wait_for_api(&api, Duration::from_secs(10));
+        assert_eq!(open()["log_id"], log);
+        reply("after-next-transfer");
+        assert_eq!(wait(4)["events"][3]["event"]["text"], "after-next-transfer");
+        call("server.stop", json!({}));
+        cleanup_test_base(&base);
+        return;
+    }
     let page = wait(1);
     assert_eq!(page["events"][0]["seq"], 1);
     assert_eq!(info()["journal_id"], identity);
@@ -2986,17 +3029,23 @@ fn check_journal_transfer(delay_release: bool) {
 #[cfg(target_os = "linux")]
 #[test]
 fn live_handoff_preserves_journal_error_without_a_known_id() {
-    check_degraded_handoff("writer_busy");
+    check_degraded_handoff("writer_busy", false);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn live_handoff_rejects_future_journal_without_losing_the_pane() {
-    check_degraded_handoff("journal_invalid");
+    check_degraded_handoff("journal_invalid", true);
 }
 
 #[cfg(target_os = "linux")]
-fn check_degraded_handoff(error: &str) {
+#[test]
+fn live_handoff_checks_future_journal_before_sqlite_even_if_exclusively_locked() {
+    check_degraded_handoff("journal_invalid", false);
+}
+
+#[cfg(target_os = "linux")]
+fn check_degraded_handoff(error: &str, wal: bool) {
     use serde_json::json;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let _lock = test_lock();
@@ -3023,13 +3072,35 @@ fn check_degraded_handoff(error: &str) {
         .open(root.join("events.db"))
         .unwrap();
     let path = root.join("events.db");
+    let mut exclusive = None;
     if error == "writer_busy" {
         lock.try_lock().unwrap();
     } else {
         let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA user_version=4; CREATE TABLE future(body TEXT); INSERT INTO future VALUES('pending');").unwrap();
+        db.execute_batch(
+            "CREATE TABLE identity(id TEXT NOT NULL);
+            INSERT INTO identity VALUES(lower(hex(randomblob(16))));
+            CREATE TABLE pending(id); CREATE TABLE streams(log);
+            CREATE TABLE readers(log); CREATE TABLE events(seq);
+            CREATE TABLE receipts(seq); CREATE TABLE ranges(log);
+            PRAGMA user_version=4;",
+        )
+        .unwrap();
+        if wal {
+            db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        } else {
+            // Even an identity query would get SQLITE_BUSY. Only a raw header
+            // rejection can report journal_invalid before reaching SQLite.
+            exclusive = Some(db);
+        }
     }
     let original = fs::read(&path).unwrap();
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    // Closing any other descriptor for this inode releases the process's
+    // POSIX locks, so take the byte snapshot before starting the transaction.
+    if let Some(db) = exclusive.as_ref() {
+        db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    }
     let server = spawn_server_with_env(
         &home,
         &runtime,
@@ -3048,6 +3119,11 @@ fn check_degraded_handoff(error: &str) {
         )["result"]["info"]["journal"]
             .clone()
     };
+    let probe = request(
+        &api,
+        json!({"id":"before","method":"agent.events","params":{"log_id":"unknown","reader":"a"}}),
+    );
+    assert_eq!(probe["error"]["code"], error, "{probe}");
     let until = Instant::now() + Duration::from_secs(8);
     while info()["error"] != error {
         assert!(Instant::now() < until, "{}", info());
@@ -3072,16 +3148,25 @@ fn check_degraded_handoff(error: &str) {
         assert!(Instant::now() < until, "{}", info());
         thread::sleep(Duration::from_millis(30));
     }
+    // info can be seeded from the manifest. Force the successor itself
+    // through open before accepting its diagnostic.
+    let probe = request(
+        &api,
+        json!({"id":"probe","method":"agent.events","params":{"log_id":"unknown","reader":"a"}}),
+    );
     let state = info();
     let panes = request(&api, json!({"id":"list","method":"pane.list","params":{}}));
-    let unchanged =
-        fs::read(&path).unwrap() == original && fs::read_dir(&root).unwrap().count() == 1;
+    let unchanged = fs::metadata(&path).unwrap().modified().unwrap() == modified
+        && fs::read(&path).unwrap() == original
+        && fs::read_dir(&root).unwrap().count() == 1;
     request(
         &api,
         json!({"id":"stop","method":"server.stop","params":{}}),
     );
+    drop(exclusive);
     drop(lock);
     cleanup_test_base(&base);
+    assert_eq!(probe["error"]["code"], error, "{probe}");
     assert!(unchanged);
     assert!(
         panes["result"]["panes"]

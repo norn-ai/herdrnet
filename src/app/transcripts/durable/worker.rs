@@ -13,6 +13,7 @@ use std::{
 type Reply = mpsc::Sender<String>;
 #[derive(Clone)]
 struct Pane {
+    imported_without_epoch: bool,
     child: u32,
     epoch: u64,
     cli: Option<String>,
@@ -23,15 +24,15 @@ struct Pane {
 }
 type Panes = HashMap<String, Pane>;
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
-struct Identity {
-    child: u32,
-    born: u64,
-    boot: String,
-    pid: u32,
-    start_ticks: u64,
+pub(super) struct Identity {
+    pub(super) child: u32,
+    pub(super) born: u64,
+    pub(super) boot: String,
+    pub(super) pid: u32,
+    pub(super) start_ticks: u64,
     epoch: u64,
-    cli: String,
-    session: String,
+    pub(super) cli: String,
+    pub(super) session: String,
     start: JournalStart,
 }
 impl Identity {
@@ -102,6 +103,12 @@ impl Active {
         if self.lane.closed {
             return Ok(());
         }
+        // An unresolved legacy binding must not consume the successor's
+        // bytes. Close the old stream with its verified prefix and a gap.
+        if pane.is_some_and(|p| p.imported_without_epoch && (!i.matches(p) || p.session.is_none()))
+        {
+            return self.lane.retire(db, log, &b, sweep);
+        }
         if let Some(p) = pane {
             if p.epoch != i.epoch || p.session.as_ref().is_some_and(|s| s != &i.session) {
                 return Err(Failure("binding_changed"));
@@ -165,6 +172,7 @@ impl Active {
 struct Session {
     db: Store,
     active: HashMap<String, Active>,
+    imports: HashMap<u32, Identity>,
     round: Instant,
     next: Option<String>,
     transfer: Option<&'static str>,
@@ -180,6 +188,7 @@ impl Session {
             retirements: db.retirements()?,
             db,
             active: HashMap::new(),
+            imports: HashMap::new(),
             round: Instant::now(),
             next: Some(String::new()),
             transfer: None,
@@ -187,6 +196,38 @@ impl Session {
         s.load_page()?;
         s.transfer = s.db.claim_transfer(expected)?;
         Ok(s)
+    }
+    // Resolve the missing field once per live imported pane, before both
+    // request reconciliation and file polling. Keep ordinary epoch zero exact.
+    fn resolve_imports(&mut self, panes: &mut Panes) -> Result<()> {
+        for pane in panes
+            .values_mut()
+            .filter(|p| p.imported_without_epoch && !p.exited)
+        {
+            let Some(session) = pane.session.as_deref() else {
+                continue;
+            };
+            let entry = self.imports.entry(pane.child);
+            let id = match entry {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let Ok(mut identity) = Identity::capture(pane, session, JournalStart::Process)
+                    else {
+                        continue;
+                    };
+                    match self.db.import_epoch(&identity) {
+                        Ok(Some(epoch)) => identity.epoch = epoch,
+                        Ok(None) | Err(Failure("binding_changed")) => {}
+                        Err(error) => return Err(error),
+                    }
+                    e.insert(identity)
+                }
+            };
+            if pane.cli.as_ref() == Some(&id.cli) && session == id.session {
+                pane.epoch = id.epoch;
+            }
+        }
+        Ok(())
     }
     fn load_page(&mut self) -> Result<()> {
         let Some(cursor) = self.next.as_ref() else {
@@ -354,7 +395,9 @@ impl Session {
                 let result = (|| {
                     if matches!(
                         a.error,
-                        Some("retry_storage" | "checkpoint_changed" | "read_failed")
+                        Some(
+                            "retry_storage" | "writer_busy" | "checkpoint_changed" | "read_failed"
+                        )
                     ) {
                         let mut loaded = Lane::load(&self.db, log)?;
                         if loaded.scan.owner == a.lane.scan.owner {
@@ -364,7 +407,16 @@ impl Session {
                         }
                         a.lane = loaded;
                     }
-                    a.step(&mut self.db, log, pane, &sweep)
+                    match a.step(&mut self.db, log, pane, &sweep) {
+                        Err(Failure("source_changed" | "file_truncated"))
+                            if pane.is_some_and(|p| p.imported_without_epoch)
+                                && a.lane.scan.file.is_none() =>
+                        {
+                            a.lane
+                                .retire(&mut self.db, log, &a.identity.binding(), &sweep)
+                        }
+                        other => other,
+                    }
                 })();
                 a.error = result.err().map(|e| e.0);
                 a.retry = None;
@@ -520,6 +572,9 @@ impl Journal {
             Err(std::sync::TryLockError::WouldBlock) => json!({"error":"journal_busy"}),
             Err(std::sync::TryLockError::Poisoned(_)) => json!({"error":"journal_failed"}),
         };
+        if let Some(id) = self.expected.as_ref().filter(|_| info["error"].is_string()) {
+            info["journal_id"] = json!(id);
+        }
         if let Some(release) = self.notice.get() {
             info["release"] = json!(release);
             // A queued release can outlive the old process. We know it
@@ -632,7 +687,7 @@ impl Journal {
                 if matches!(job, Work::Tick) {
                     scheduled.store(false, Ordering::Release)
                 }
-                let Ok(snapshot) = panes.lock().map(|v| v.clone()) else {
+                let Ok(mut snapshot) = panes.lock().map(|v| v.clone()) else {
                     break;
                 };
                 if session.is_none() {
@@ -688,6 +743,17 @@ impl Journal {
                     }
                 }
                 let Some(s) = session.as_mut() else { continue };
+                if !matches!(job, Work::Fence(_)) {
+                    if let Err(e) = s.resolve_imports(&mut snapshot) {
+                        if let Ok(mut state) = status.lock() {
+                            *state = json!({"error":e.0});
+                        }
+                        if let Work::Call(req, reply) = job {
+                            respond(reply, req.id, Err(e));
+                        }
+                        continue;
+                    }
+                }
                 match job {
                     Work::Release(_) | Work::Notice(_) => break,
                     Work::Fence(tx) => {
@@ -826,6 +892,7 @@ impl App {
                     Pane {
                         child,
                         epoch: t.conversation_epoch,
+                        imported_without_epoch: t.imported_without_epoch,
                         cli: t.effective_agent_label().map(str::to_owned),
                         session: Binding::current(t, child).map(|b| b.session),
                         held: !t.agent_requests().is_empty() || t.pending_background_work_active(),
@@ -889,6 +956,7 @@ mod tests {
         let pane = Pane {
             child: std::process::id(),
             epoch: 7,
+            imported_without_epoch: false,
             cli: Some("agy".into()),
             session: None,
             held: false,
@@ -1168,6 +1236,17 @@ mod tests {
             .ok();
         assert_eq!(s.db.read(&new_log, "reader", None).unwrap()["last_seq"], 0);
         s.poll(&panes);
+        let mut legacy = panes.clone();
+        let old = legacy.get_mut("pane").unwrap();
+        old.epoch = 0;
+        old.imported_without_epoch = true;
+        s.resolve_imports(&mut legacy).unwrap();
+        assert_eq!(legacy["pane"].epoch, 7);
+        assert_eq!(s.api(open(), &legacy).unwrap()["log_id"], id);
+        let mut current = panes.clone();
+        current.get_mut("pane").unwrap().epoch = 0;
+        s.resolve_imports(&mut current).unwrap();
+        assert_eq!(s.api(open(), &current), Err(Failure("instance_conflict")));
         let mut extra = events.last().unwrap().clone();
         extra["step_index"] = json!(301);
         use std::io::Write;
@@ -1189,6 +1268,15 @@ mod tests {
         drop(s);
         let s = Session::open(&root).unwrap();
         assert_eq!(s.active[&id].error, Some("source_changed"));
+        // The takeover checkpoint still names the old inode, but this
+        // imported worker has no old descriptor from which to drain it.
+        let mut s = s;
+        s.resolve_imports(&mut legacy).unwrap();
+        s.poll(&legacy);
+        let page = s.db.read(&new_log, "reader", None).unwrap();
+        assert!(page["paused"].is_null(), "{page}");
+        assert!(page["gap_from_byte"].is_number(), "{page}");
+        assert_eq!(page["events"][0]["event"]["drain_complete"], false);
     }
 }
 
@@ -1258,6 +1346,7 @@ mod measurement {
                     Pane {
                         child: child.process_id().unwrap(),
                         epoch: 1,
+                        imported_without_epoch: false,
                         cli: Some("codex".into()),
                         session: Some(name.clone()),
                         held: false,
@@ -1359,6 +1448,18 @@ mod transfer {
             rpc(&old, read.clone())["result"]["stream"]["events"][0]["seq"],
             1
         );
+        // A live writer owns flock. Skipping the preliminary identity
+        // check here would misreport a foreign database as merely busy.
+        let mut wrong = Journal {
+            expected: Some("foreign".into()),
+            ..Default::default()
+        };
+        wrong.start(root.clone());
+        assert_eq!(
+            rpc(&wrong, read.clone())["error"]["code"],
+            "journal_changed"
+        );
+        wrong.close();
         assert!(Journal::check_transfer(&root, "wrong").is_err());
         Journal::check_transfer(&root, &id).unwrap();
         let mut new = Journal {
@@ -1405,6 +1506,36 @@ mod transfer {
 #[cfg(test)]
 mod fault_tests {
     use super::*;
+    #[test]
+    fn one_actual_alarm_per_lock_episode() {
+        use std::sync::atomic::AtomicUsize;
+        #[derive(Clone, Default)]
+        struct Count(Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Count {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().level() == &tracing::Level::ERROR {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        use tracing_subscriber::prelude::*;
+        let count = Count::default();
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(count.clone()),
+            || {
+                let t = Instant::now();
+                let mut w = WriterWait::default();
+                for i in [0, 10, 11, 12] {
+                    w.failure(Failure("writer_busy"), false, t + Duration::from_secs(i));
+                }
+                assert_eq!(count.0.load(Ordering::Relaxed), 1);
+            },
+        );
+    }
     #[test]
     fn writer_wait_resets_on_a_different_failure_and_preserves_the_grace_period() {
         let t = Instant::now();
@@ -1512,6 +1643,7 @@ mod fault_tests {
         );
         let state = &info["journal"];
         assert_eq!(state["error"], "writer_lock_stalled");
+        assert_eq!(state["journal_id"], id);
         assert_eq!(state["reason"], "previous_writer_not_released");
         assert_eq!(state["action_required"], true);
         assert!(state["elapsed_ms"].as_u64().unwrap() >= 10_000);
@@ -1882,6 +2014,69 @@ mod recovery_tests {
         json!({"child":1,"born":1,"pid":1,"start_ticks":1,"boot":"gone","epoch":1,"cli":"codex","session":"main","start":"process"})
     }
 
+    #[test]
+    fn imported_epoch_requires_one_exact_live_binding() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = Session::open(&root.path().join("db")).unwrap();
+        let v = identity();
+        let id: Identity = serde_json::from_value(v.clone()).unwrap();
+        let log = s.db.register("first", "reader", &v).unwrap()["log_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(s.db.import_epoch(&id), Ok(Some(1)));
+        for (key, value) in [
+            ("child", json!(2)),
+            ("born", json!(2)),
+            ("pid", json!(2)),
+            ("start_ticks", json!(2)),
+            ("boot", json!("other")),
+            ("cli", json!("agy")),
+            ("session", json!("other")),
+        ] {
+            let mut wrong = v.clone();
+            wrong[key] = value;
+            assert_eq!(
+                s.db.import_epoch(&serde_json::from_value(wrong).unwrap()),
+                Ok(None),
+                "{key}"
+            );
+        }
+        let mut newer = v.clone();
+        newer["epoch"] = json!(2);
+        let second = s.db.register("second", "reader", &newer).unwrap()["log_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(s.db.import_epoch(&id), Err(Failure("binding_changed")));
+        s.db.mark_gap(&second, "binding_changed").unwrap();
+        assert_eq!(s.db.import_epoch(&id), Ok(Some(1)));
+        s.db.save(&log, 0, &json!({"position":47}), &[]).unwrap();
+        s.load(&log, v).unwrap();
+        let mut pane = Pane {
+            imported_without_epoch: true,
+            child: 1,
+            epoch: 7,
+            cli: Some("codex".into()),
+            session: None,
+            held: false,
+            exited: false,
+            waiting: HashMap::new(),
+        };
+        let a = s.active.get_mut(&log).unwrap();
+        pane.imported_without_epoch = false;
+        assert_eq!(
+            a.step(&mut s.db, &log, Some(&pane), &Sweep::new(Instant::now())),
+            Err(Failure("binding_changed"))
+        );
+        pane.imported_without_epoch = true;
+        a.step(&mut s.db, &log, Some(&pane), &Sweep::new(Instant::now()))
+            .unwrap();
+        let page = s.db.read(&log, "reader", None).unwrap();
+        assert_eq!(page["gap_from_byte"], 47);
+        assert_eq!(page["events"][0]["event"]["drain_complete"], false);
+        assert_eq!(s.db.import_epoch(&id), Ok(None));
+    }
     #[test]
     fn boot_identity_comes_from_running_kernel() {
         assert_eq!(

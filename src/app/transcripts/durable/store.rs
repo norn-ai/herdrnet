@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 type Result<T> = std::result::Result<T, Failure>;
@@ -15,9 +15,8 @@ impl From<rusqlite::Error> for Failure {
     fn from(e: rusqlite::Error) -> Self {
         use rusqlite::ErrorCode::*;
         match e.sqlite_error_code() {
-            Some(DatabaseBusy | DatabaseLocked | DiskFull | SystemIoFailure | CannotOpen) => {
-                Self("retry_storage")
-            }
+            Some(DatabaseBusy | DatabaseLocked) => Self("writer_busy"),
+            Some(DiskFull | SystemIoFailure | CannotOpen) => Self("retry_storage"),
             _ => Self("journal_invalid"),
         }
     }
@@ -196,20 +195,64 @@ fn check_rollback(file: &File, path: &Path, expected: Option<&str>) -> Result<()
     same_file(file, path)
 }
 
+fn publish(source: &Path, root: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| Failure("unsafe_journal"))
+    };
+    let (from, to) = (name(source)?, name(root)?);
+    // SAFETY: the two terminated path strings live through this synchronous syscall.
+    if unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } != 0
+    {
+        return Err(Failure("retry_storage"));
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_expected(root, None)
     }
     pub fn open_expected(root: &Path, expected: Option<&str>) -> Result<Self> {
-        let create = if expected.is_some() {
-            false
+        Self::open_synced(root, expected, sync_dir)
+    }
+    fn open_synced(
+        root: &Path,
+        expected: Option<&str>,
+        mut sync: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<Self> {
+        let db = if expected.is_none() && !present(root)? {
+            // Never expose an empty directory or a partially migrated database.
+            // SQLite must close before the rename (its journal path is absolute).
+            let parent = root.parent().ok_or(Failure("unsafe_journal"))?;
+            let stage = tempfile::Builder::new()
+                .prefix(".journal-init-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(parent)
+                .map_err(|_| Failure("retry_storage"))?;
+            let db = Self::connect(stage.path(), None, true)?;
+            let id = db.id()?;
+            drop(db);
+            sync(stage.path())?;
+            publish(stage.path(), root)?;
+            Self::connect(root, Some(&id), false)?
         } else {
-            match fs::DirBuilder::new().mode(0o700).create(root) {
-                Ok(()) => true,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-                Err(_) => return Err(Failure("retry_storage")),
-            }
+            Self::connect(root, expected, false)?
         };
+        // An earlier attempt can have published the directory and failed
+        // its parent sync. Retry the barrier even on an existing journal.
+        sync(root.parent().ok_or(Failure("unsafe_journal"))?)?;
+        Ok(db)
+    }
+    fn connect(root: &Path, expected: Option<&str>, create: bool) -> Result<Self> {
         valid(root, true)?;
         let path = fs::canonicalize(root)
             .map_err(|_| Failure("retry_storage"))?
@@ -242,6 +285,7 @@ impl Store {
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
+        conn.busy_timeout(std::time::Duration::ZERO)?;
         // SQLite may now recover a verified rollback journal. Recheck
         // the actual connection before configuration and migration.
         let version = if create {
@@ -249,6 +293,8 @@ impl Store {
         } else {
             validate_existing(&conn, expected)?
         };
+        // A reserved SQLite writer can allow the identity read but prevent writes.
+        conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")?;
         configure_journal(&conn)?;
         if create {
             conn.execute_batch("BEGIN IMMEDIATE;
@@ -261,8 +307,6 @@ impl Store {
         CREATE TABLE events(log TEXT REFERENCES streams,seq INTEGER,source TEXT,body TEXT,PRIMARY KEY(log,seq));
         CREATE TABLE receipts(log TEXT REFERENCES streams,source TEXT,digest BLOB,seq INTEGER NOT NULL,PRIMARY KEY(log,source));
         PRAGMA user_version=1; COMMIT;")?;
-            sync_dir(root)?;
-            sync_dir(root.parent().ok_or(Failure("unsafe_journal"))?)?;
         }
         if version == 1 {
             conn.execute_batch("BEGIN IMMEDIATE;
@@ -278,6 +322,7 @@ impl Store {
                 CREATE TABLE claude_ids(log TEXT REFERENCES streams, rev INTEGER, ids TEXT NOT NULL, PRIMARY KEY(log,rev)) WITHOUT ROWID;
                 PRAGMA user_version=3; COMMIT;")?;
         }
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let directory = File::open(root).map_err(|_| Failure("retry_storage"))?;
         let db = Self {
             conn,
@@ -398,6 +443,31 @@ impl Store {
             None => Ok(None),
             _ => Err(Failure("journal_invalid")),
         }
+    }
+    pub fn import_epoch(&self, i: &super::worker::Identity) -> Result<Option<u64>> {
+        let mut q = self.conn.prepare(
+            "SELECT DISTINCT json_extract(binding,'$.epoch')
+            FROM streams INDEXED BY open_logs WHERE json_extract(checkpoint,'$.closed') IS NOT 1
+            AND fault IS NULL AND paused IS NULL
+            AND json_extract(binding,'$.child')=? AND json_extract(binding,'$.born')=?
+            AND json_extract(binding,'$.boot')=? AND json_extract(binding,'$.pid')=?
+            AND json_extract(binding,'$.start_ticks')=? AND json_extract(binding,'$.cli')=?
+            AND json_extract(binding,'$.session')=? LIMIT 2",
+        )?;
+        let mut rows = q.query(params![
+            i.child,
+            i.born,
+            i.boot,
+            i.pid,
+            i.start_ticks,
+            i.cli,
+            i.session
+        ])?;
+        let epoch = rows.next()?.map(|row| row.get(0)).transpose()?;
+        if rows.next()?.is_some() {
+            return Err(Failure("binding_changed"));
+        }
+        Ok(epoch)
     }
     pub fn bindings(&self, after: &str) -> Result<Vec<(String, Value)>> {
         let mut q = self.conn.prepare("SELECT log,binding FROM streams INDEXED BY open_logs WHERE log>? AND json_extract(checkpoint,'$.closed') IS NOT 1 ORDER BY log LIMIT 32")?;
@@ -630,10 +700,13 @@ impl Store {
         self.check_file()?;
         let tx = self.conn.transaction()?;
         let (ack, offered) = Self::cursor(&tx, log, reader)?;
-        let (floor, high, paused,gap): (u64, u64, Option<String>,Option<u64>) = tx.query_row(
-            "SELECT floor,high,coalesce(paused,fault),json_extract(checkpoint,'$.gap_from_byte') FROM streams WHERE log=?",
+        let (floor, high, paused, gap): (u64, u64, Option<String>, Option<u64>) = tx.query_row(
+            "SELECT floor,high,coalesce(paused,fault),
+            coalesce(json_extract(checkpoint,'$.gap_from_byte'),
+              CASE WHEN fault IN ('binding_changed','source_changed','file_truncated')
+              THEN coalesce(json_extract(checkpoint,'$.position'),0) END) FROM streams WHERE log=?",
             [log],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?,r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         let after = after.unwrap_or(ack);
         if after < floor {

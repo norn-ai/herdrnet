@@ -655,7 +655,7 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 首次调用 `agent.events.read` 只传 `target`，将 `result.stream.generation` 与已消费序号一起保存。传 `after_seq` 时必须带上该代次。重建后可能从 1 开始并重放先前记录。收到 `agent_events_reset` 后丢弃旧游标，按原生事件身份核对后再继续。首次读取时绑定不可用会返回 `agent_events_unavailable`。每条流最多缓存 32 条事件，补充 hook 证据前的序列化总量不超过 1 MiB。
 
-活动流读取请求没有携带 `after_seq` 时（包括首次只传 `target`），返回 `stream.cursor_status="after_seq_required"`。这种请求只能查看快照，无法释放缓存。一直这样读取，达到条数或字节上限就会停止交付。每代只支持一个消费方。后续请求同时传 `target`、`generation` 和 `after_seq`。游标有效时返回 `accepted`，超出流末尾时返回 `ahead_of_stream` 且不释放缓存。
+活动流读取请求没有携带 `after_seq` 时（包括首次只传 `target`），返回 `stream.cursor_status="after_seq_required"`。这种请求只能查看快照，无法释放缓存。一直这样读取，达到条数或字节上限就会停止交付。每代只支持一个消费方。后续请求同时传 `target`、`generation` 和 `after_seq`。游标有效时返回 `accepted`，超出流末尾时返回 `ahead_of_stream` 且不释放缓存。较低的游标也有效。`accepted` 只表示游标有效，后续轮询时才可能回收缓存。
 
 读取活动流时，即使上一页为空，也应将已处理的最后一个序号作为 `after_seq` 继续轮询。代次匹配且游标不超过 `last_seq` 时，服务端可回收截至该序号的事件。所有读取方共享已接受的最大游标。最快的读取方可让服务端提前回收慢读取方尚未消费的事件，慢读取方会在 `gaps` 看到缺失范围。这个位置只前进，不持久化。`backpressured` 为真时，处理缓存中的事件并用更新后的游标继续轮询。
 

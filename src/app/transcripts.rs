@@ -171,6 +171,13 @@ impl Scan {
         platform::WriterChecks::default().verify(&b.cli, &b.session, owner)
     }
 
+    fn live_recheck(b: &Binding, owner: TranscriptOwner) -> Result<(), &'static str> {
+        if b.cli == "agy" {
+            return Ok(());
+        }
+        Self::recheck(b, owner)
+    }
+
     fn check_writer(
         &mut self,
         b: &Binding,
@@ -246,7 +253,7 @@ impl Scan {
             // Otherwise a conflict quarantines every turn since the cache filled.
             self.file = Some(file);
             if self.verified_end != Some(end) || self.contested {
-                if let Err(reason) = Self::recheck(b, owner) {
+                if let Err(reason) = Self::live_recheck(b, owner) {
                     self.contested = true;
                     self.error = Some(reason);
                     return;
@@ -287,7 +294,7 @@ impl Scan {
         reader.poll_snapshot(&file, end, waiting, background);
         self.file = Some(file);
         let validation = if changed {
-            Self::recheck(b, owner)
+            Self::live_recheck(b, owner)
         } else {
             Ok(())
         };

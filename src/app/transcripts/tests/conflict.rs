@@ -899,3 +899,62 @@ fn pinned_cache_does_not_restamp_or_reserialize_pending_events() {
         assert_ne!(feed.events.back().unwrap()["committed_at_ms"], -1);
     }
 }
+
+#[test]
+fn pressure_recovers_unchanged_boundary_before_clean_growth() {
+    let (mut feed, owner, file, path) = full_codex_feed();
+    let tick = |f: &mut Feed| pressure_tick(f, owner, &file, &Sweep::new(Instant::now()));
+    let writer = OpenOptions::new().append(true).open(&path).unwrap();
+    tick(&mut feed);
+    assert_eq!(feed.paused, Some("writer_conflict"));
+    drop(writer);
+    tick(&mut feed);
+    assert!(!feed.scan.as_ref().unwrap().contested);
+    append_answer(
+        &mut OpenOptions::new().append(true).open(&path).unwrap(),
+        "clean",
+    );
+    fs::remove_file(path).unwrap();
+    tick(&mut feed);
+    let generation = feed.generation.clone();
+    feed.advance_cursor(Some(&generation), Some(32));
+    for _ in 0..3 {
+        tick(&mut feed);
+    }
+    assert_eq!(feed.events[30]["text"], "clean");
+    assert_eq!(feed.through, 34);
+}
+
+#[test]
+fn agy_pressure_uses_the_live_lock_without_an_exit_scan() {
+    let Some(home) = isolated_home("agy_pressure_uses_the_live_lock_without_an_exit_scan") else {
+        return;
+    };
+    let dir = home.join(".gemini/antigravity-cli/presence");
+    fs::create_dir_all(&dir).unwrap();
+    let lock = std::fs::File::create(dir.join("main.lock")).unwrap();
+    lock.lock().unwrap();
+    let (_, owner, file, path, _) = codex_snapshot();
+    let feed = checking_feed("agy");
+    let rows = candidate_rows("agy");
+    fs::write(&path, lines(&rows)).unwrap();
+    fs::remove_file(path).unwrap();
+    let end = file.metadata().unwrap().len();
+    assert_eq!(Scan::recheck(&feed.binding, owner), Err("writer_conflict"));
+    // Inject an already verified live descriptor. Only exit uses the process index.
+    let mut scan = Scan {
+        cache_full: true,
+        ..Default::default()
+    };
+    scan.read_verified(
+        &feed.binding,
+        owner,
+        (file, end),
+        false,
+        false,
+        &Sweep::new(Instant::now()),
+    );
+    assert_eq!(scan.error, None);
+    assert_eq!(scan.verified_end, Some(end));
+    assert!(scan.reader.is_none());
+}

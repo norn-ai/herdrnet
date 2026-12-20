@@ -619,3 +619,12 @@ Both focused tests passed with the production code. Run them with `cargo nextest
 | --- | --- | --- |
 | S15 | Remove the early return for an invalid sequence in `Feed::accept` | `held_final_cannot_clear_an_invalid_sequence_failure_on_a_clean_scan` saw a null pause in the capability response while the malformed final was held. |
 | P10 (repeat) | Use the last cached sequence plus one for the fallback exit | `synthetic_exit_does_not_fill_an_oversized_trailing_gap` retained only event 1. Oversized event 2 had advanced the sequence, so reusing 2 lost the exit. The test requires exit 3, an incomplete drain with `event_too_large` and the gap [2, 2]. |
+
+## Live ownership under pressure
+
+The Linux baseline passed. Apply each mutation alone and run `cargo nextest run --bin herdr -E 'test(pressure_recovers_unchanged) | test(agy_pressure_uses)'`.
+
+| ID | Deleted protection | Failing test |
+| --- | --- | --- |
+| K1 | Drop the contested alternative when the verified length is unchanged | `pressure_recovers_unchanged_boundary_before_clean_growth` |
+| K2 | Bypass the live agy exemption and use exit verification on growth | `agy_pressure_uses_the_live_lock_without_an_exit_scan` |

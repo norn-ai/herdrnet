@@ -1103,7 +1103,7 @@ fn rejected_header_never_opens_sqlite_and_recovery_rechecks_sidecar_identity() {
             .unwrap();
     }
     SWAP.set(journal).unwrap();
-    // Opening the private recovery copy replaces the original sidecar.
+    // Opening the rollback preview replaces the original sidecar.
     // The live database must never be opened with the replacement.
     assert!(matches!(
         Store::open_expected(&tmp.0, Some(&id)),
@@ -1227,4 +1227,94 @@ fn pinned_does_not_create_after_loss_of_the_directory() {
         Err(Failure("journal_missing"))
     ));
     assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn killed_preview_leaves_no_plaintext_copy_or_directory_activity() {
+    use rusqlite::{auto_extension, ffi};
+    use std::{os::unix::process::ExitStatusExt, process::Command};
+    const CHILD: &str = "HERDR_TEST_PREVIEW";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = std::path::PathBuf::from(root);
+        if std::env::var_os("HERDR_TEST_SPILL").is_some() {
+            let c = Connection::open(root.join("events.db")).unwrap();
+            c.execute_batch("PRAGMA cache_size=2; BEGIN IMMEDIATE; UPDATE identity SET id='dirty'; CREATE TABLE spill(b BLOB); INSERT INTO spill VALUES(zeroblob(1000000));").unwrap();
+            std::process::exit(23);
+        }
+        unsafe extern "C" fn opened(
+            db: *mut ffi::sqlite3,
+            _: *mut *mut std::ffi::c_char,
+            _: *const ffi::sqlite3_api_routines,
+        ) -> i32 {
+            // SAFETY: the connection and filename are live during this callback.
+            let p = unsafe { ffi::sqlite3_db_filename(db, c"main".as_ptr()) };
+            if p.is_null() || unsafe { std::ffi::CStr::from_ptr(p) } != c"/herdr-preview.db" {
+                return ffi::SQLITE_ERROR;
+            }
+            // SAFETY: the trace callback has no borrowed state.
+            unsafe {
+                ffi::sqlite3_trace_v2(
+                    db,
+                    ffi::SQLITE_TRACE_PROFILE,
+                    Some(profile),
+                    std::ptr::null_mut(),
+                )
+            }
+        }
+        unsafe extern "C" fn profile(
+            _: u32,
+            _: *mut std::ffi::c_void,
+            stmt: *mut std::ffi::c_void,
+            _: *mut std::ffi::c_void,
+        ) -> i32 {
+            // SAFETY: PROFILE supplies a valid prepared statement until return.
+            let sql = unsafe { ffi::sqlite3_sql(stmt.cast()) };
+            if !sql.is_null()
+                && unsafe { std::ffi::CStr::from_ptr(sql) }
+                    .to_bytes()
+                    .starts_with(b"SELECT id FROM identity")
+            {
+                // SAFETY: terminate only this isolated test child, after rollback playback.
+                unsafe { libc::raise(libc::SIGKILL) };
+            }
+            0
+        }
+        // SAFETY: only this isolated child installs the observer.
+        unsafe { auto_extension::register_auto_extension(opened) }.unwrap();
+        let _ = Store::open_expected(&root, Some("foreign"));
+        std::process::exit(24);
+    }
+    let tmp = Temp::new();
+    let id = tmp.open().id().unwrap();
+    let child = || {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, &tmp.0);
+        c
+    };
+    assert_eq!(
+        child()
+            .env("HERDR_TEST_SPILL", "1")
+            .status()
+            .unwrap()
+            .code(),
+        Some(23)
+    );
+    let pair = || ["events.db", "events.db-journal"].map(|s| fs::read(tmp.0.join(s)).unwrap());
+    let before = pair();
+    let watch = Watch::new(&tmp.0);
+    assert_eq!(child().status().unwrap().signal(), Some(libc::SIGKILL));
+    assert!(matches!(
+        Store::open_expected(&tmp.0, Some("foreign")),
+        Err(Failure("journal_changed"))
+    ));
+    watch.assert_unchanged();
+    assert!(before == pair());
+    assert_eq!(
+        Store::open_expected(&tmp.0, Some(&id))
+            .unwrap()
+            .id()
+            .unwrap(),
+        id
+    );
 }

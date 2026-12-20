@@ -160,7 +160,10 @@ fn validate_existing(conn: &Connection, expected: Option<&str>) -> Result<u32> {
     Ok(version)
 }
 
-// The identity page can itself be uncommitted. Recover a private copy
+#[path = "preview.rs"]
+mod preview;
+
+// The identity page can itself be uncommitted. Preview rollback
 // first so that rejecting a foreign identity never consumes its journal.
 fn check_rollback(file: &File, path: &Path, expected: Option<&str>) -> Result<()> {
     let journal = path.with_file_name("events.db-journal");
@@ -168,29 +171,7 @@ fn check_rollback(file: &File, path: &Path, expected: Option<&str>) -> Result<()
         return Ok(());
     }
     let rollback = read_file(&journal)?;
-    let scratch = tempfile::Builder::new()
-        .prefix("herdr-recovery-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")
-        .map_err(|_| Failure("retry_storage"))?;
-    let copy = scratch.path().join("events.db");
-    for (mut source, target) in [
-        (file, copy.clone()),
-        (&rollback, scratch.path().join("events.db-journal")),
-    ] {
-        let mut out = File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(target)
-            .map_err(|_| Failure("retry_storage"))?;
-        std::io::copy(&mut source, &mut out).map_err(|_| Failure("retry_storage"))?;
-    }
-    let probe = Connection::open_with_flags(
-        copy,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    validate_existing(&probe, expected)?;
+    preview::validate(file, &rollback, expected)?;
     same_file(&rollback, &journal)?;
     same_file(file, path)
 }

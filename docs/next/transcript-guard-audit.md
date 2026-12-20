@@ -1059,7 +1059,7 @@ The initial outbox digest mutation survived because the corrupted sample also fa
 | PF9 | Accept a stray shared memory file | `wal_and_wal_sidecars_are_rejected_without_transient_files` |
 | PF10 | Ignore a substituted database inode during preflight | `preflight_checks_each_header_field_before_sqlite` |
 | PF11 | Open the original without rehearsing recovery | `successor_recovers_hot_rollback_before_identity_check` |
-| PF12 | Skip checking the recovered private copy | `successor_recovers_hot_rollback_before_identity_check` |
+| PF12 | Skip validating the recovered view | `successor_recovers_hot_rollback_before_identity_check` |
 | PF13 | Skip pinned ID comparison on the opened database | `foreign_v1_is_rejected_before_any_migration` |
 | PF14 | Accept schema 4 after recovery | `recovered_image_is_validated_even_when_the_header_passed` |
 | PF15 | Skip the base table check before migration | `cold_open_never_migrates_an_unrelated_version_one_database` |
@@ -1068,8 +1068,8 @@ The initial outbox digest mutation survived because the corrupted sample also fa
 | PF18 | Only query journal mode (DC2) | `configuration_restores_delete_on_a_private_connection` |
 | PF19 | Request WAL on configuration (DC6) | `configuration_restores_delete_on_a_private_connection` |
 | PF20 | Skip exclusive writer acquisition | `replay_after_disconnect_is_exact_even_after_ack_loss` |
-| PF21 | Leave the rollback journal out of the private copy | `successor_recovers_hot_rollback_before_identity_check` |
-| PF22 | Skip the rollback inode recheck after recovering the copy | `rejected_header_never_opens_sqlite_and_recovery_rechecks_sidecar_identity` |
+| PF21 | Hide the rollback journal during preview | `successor_recovers_hot_rollback_before_identity_check` |
+| PF22 | Skip the rollback inode recheck after preview | `rejected_header_never_opens_sqlite_and_recovery_rechecks_sidecar_identity` |
 | PF23 | Move the inspection gate after SQLite open | `rejected_header_never_opens_sqlite_and_recovery_rechecks_sidecar_identity` |
 | PF24 | Move the writer gate after SQLite open | `rejected_header_never_opens_sqlite_and_recovery_rechecks_sidecar_identity` |
 | PF25 | Restore FULL instead of EXTRA in the VFS deletion model (DC1) | `saved_position_survives_loss_of_unsynced_journal_deletion` |
@@ -1147,3 +1147,35 @@ The exclusive-lock test originally read the database after taking the POSIX lock
 | RS11 | Release the sender lock with a concurrent arrival stranded | `test_wrong_receipt_does_not_strand_a_concurrent_hook` |
 | RS12 | Let damaged pending data escape the CLI error handler | `test_damaged_hook_reports_review_without_traceback` |
 | RS13 | Ignore the response correlation ID | `test_receipt_cannot_cross_calls_and_spool_is_synced_first` |
+
+## Rollback preview without a plaintext copy
+
+The view replaces the temporary directory used when PF11, PF12, PF21 and PF22 were first audited. The full `herdr` binary test target includes the production VFS, writer and application. Each mutation changes a single production site in a separate checkout of the same source. Run `unset HERDR_SESSION` and `cargo nextest run --locked --bin herdr -E 'test(killed_preview) | test(successor_recovers_hot_rollback) | test(playback_requires_exact) | test(preview_is_thread_private)'` for the controls. Count only failures in the named witness after successful compilation.
+
+A child spills a transaction with a dirty identity page. A second child receives SIGKILL on completion of the preview identity query. The parent watches for transient directory activity, checks both original files byte for byte after rejection and then reopens with the correct identity. The old disk-copy implementation fails the observer check. In a separate syscall trace the child opened the original pair and took the exclusive lock without creating a file. The concurrent callback test covers four independent views. The real recovery test checks the committed reply after takeover.
+
+| ID | Mutation | Witness |
+| --- | --- | --- |
+| RV1 | Skip rollback preview before opening the live store | `killed_preview_leaves_no_plaintext_copy_or_directory_activity` |
+| RV2 | Drop the expected identity during preview | `successor_recovers_hot_rollback_before_identity_check` |
+| RV3 | Hide the journal from the preview pager | `successor_recovers_hot_rollback_before_identity_check` |
+| RV4 | Discard the restored page mapping | `successor_recovers_hot_rollback_before_identity_check` |
+| RV5 | Trust the last journal read without matching the actual playback bytes | `playback_requires_exact_journal_bytes_and_complete_pages` |
+| RV6 | Accept a page prefix as a complete replay | `playback_requires_exact_journal_bytes_and_complete_pages` |
+| RV7 | Accept an unaligned destination | `playback_requires_exact_journal_bytes_and_complete_pages` |
+| RV8 | Accept a non-power-of-two page | `playback_requires_exact_journal_bytes_and_complete_pages` |
+| RV9 | Mix page sizes within one preview | `playback_requires_exact_journal_bytes_and_complete_pages` |
+| RV10 | Reuse a consumed journal read | `playback_requires_exact_journal_bytes_and_complete_pages` |
+| RV11 | Allow a nested preview to replace the active view | `preview_is_thread_private_and_rejects_other_files` |
+| RV12 | Accept a different main database name | `preview_is_thread_private_and_rejects_other_files` |
+| RV13 | Allow an unknown auxiliary file in the access callback | `preview_is_thread_private_and_rejects_other_files` |
+| RV14 | Report success deleting an unrelated file | `preview_is_thread_private_and_rejects_other_files` |
+| RV15 | Accept a write to the journal handle | `preview_is_thread_private_and_rejects_other_files` |
+| RV16 | Truncate through the journal handle | `preview_is_thread_private_and_rejects_other_files` |
+| RV17 | Keep a virtually deleted journal visible | `preview_is_thread_private_and_rejects_other_files` |
+| RV18 | Ignore a virtual database truncation | `preview_is_thread_private_and_rejects_other_files` |
+| RV19 | Leave the unread suffix of a short read untouched | `preview_is_thread_private_and_rejects_other_files` |
+| RV20 | Remove the lower and upper bounds on page size | `playback_requires_exact_journal_bytes_and_complete_pages` |
+| RV21 | Install the preview VFS as SQLite's default | `successor_recovers_hot_rollback_before_identity_check` |
+
+The first RV8 probe also mismatched the preceding read length. Removing the power-of-two test survived because the length check rejected the write. The corrected witness reads exactly 513 bytes before offering all 513 bytes for playback. RV20 uses aligned, all-zero extension pages so that an unrelated journal read cannot reject them.

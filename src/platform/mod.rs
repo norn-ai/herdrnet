@@ -882,8 +882,9 @@ pub(crate) fn owned_transcript(
     _: u32,
     _: &str,
     _: &str,
-) -> Option<(TranscriptOwner, std::fs::File)> {
-    None
+    _: &WriterChecks,
+) -> Result<(TranscriptOwner, std::fs::File), &'static str> {
+    Err("ownership_unverified")
 }
 
 pub(crate) const TRANSCRIPT_OWNERSHIP: bool = cfg!(target_os = "linux");

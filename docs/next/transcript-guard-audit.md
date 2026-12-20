@@ -1,6 +1,6 @@
 # Transcript privacy and ownership mutation audit
 
-The Linux audit covered 262 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
+The Linux audit covered 279 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
 
 Run the baseline with inherited HERDR_* variables unset.
 
@@ -70,6 +70,12 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | A48 | Report the initial check as an immediate error | `metadata_loop_counts_only_changes_and_resets_after_success` |
 | A49 | Omit the affected generation from the failure | `metadata_deadline_is_shared_and_visible_without_another_worker_result` |
 | A50 | Omit the current wait state from the failure | `metadata_deadline_is_shared_and_visible_without_another_worker_result` |
+| A51 | Report an idle stream as a failure | `idle_stream_is_visible_without_a_failure_and_starts_grace_on_first_record` |
+| A52 | Include idle time in the metadata deadline | `idle_stream_is_visible_without_a_failure_and_starts_grace_on_first_record` |
+| A53 | Hide disappearance of a previously bound transcript | `idle_stream_is_visible_without_a_failure_and_starts_grace_on_first_record` |
+| A54 | Report a missing first file as a lost source | `idle_stream_is_visible_without_a_failure_and_starts_grace_on_first_record` |
+| A55 | Remove the reader readiness classification from the poll | `empty_file_then_unverified_record_then_valid_input_keeps_one_reader` |
+| A56 | Relabel failed ownership as a missing source | `idle_stream_is_visible_without_a_failure_and_starts_grace_on_first_record` |
 
 ## Linux process and file ownership
 
@@ -147,6 +153,14 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | L70 | Reopen a competing Claude registration after indexing | `claude_switch_releases_old_session_even_with_an_existing_snapshot` |
 | L71 | Compare the refreshed session ID after a TUI switch | `claude_switch_releases_old_session_even_with_an_existing_snapshot` |
 | L72 | Replace the complete competing descriptor check with write access alone | `codex_reused_descriptor_must_match_flags_inode_and_current_file` |
+| L73 | Treat every path lookup error as an absent file | `missing_transcripts_are_distinct_from_unverified_sources` |
+| L74 | Follow dangling links when checking for a missing file | `missing_transcripts_are_distinct_from_unverified_sources` |
+| L75 | Hide an existing Codex rollout without a verified writer | `missing_rollout_never_authorizes_or_hides_an_existing_unowned_file` |
+| L76 | Reject an absent Codex rollout as an ownership failure | `missing_rollout_never_authorizes_or_hides_an_existing_unowned_file` |
+| L77 | Ignore symlinked rollout directories during absence checks | `missing_rollout_never_authorizes_or_hides_an_existing_unowned_file` |
+| L78 | Treat unrelated filenames as rollout candidates | `missing_rollout_never_authorizes_or_hides_an_existing_unowned_file` |
+| L79 | Use any rollout as evidence for this session | `missing_rollout_never_authorizes_or_hides_an_existing_unowned_file` |
+| L80 | Rebuild the absence index for every pane in the same poll | `missing_rollout_never_authorizes_or_hides_an_existing_unowned_file` |
 
 ## Claude and shared explicit input handling
 
@@ -307,3 +321,6 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | M22 | Publish exit on failed drain | `exit_requires_an_intact_tail_and_never_invents_completion` |
 | M23 | Report incomplete drain accurately | `exit_requires_an_intact_tail_and_never_invents_completion` |
 | M24 | Retain drain failure reason | `exit_requires_an_intact_tail_and_never_invents_completion` |
+| M25 | Report a zero complete-record cursor as missing metadata | `only_absence_of_complete_records_is_idle` |
+| M26 | Hide parser errors behind the idle state | `only_absence_of_complete_records_is_idle` |
+| M27 | Keep a verified reader in the metadata wait | `only_absence_of_complete_records_is_idle` |

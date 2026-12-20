@@ -675,7 +675,9 @@ Linux ではペインのエージェント種別とフックの一致が必要�
 
 `integrations` は CLI ごとに所有の根拠を `owner_evidence` に、対象端末、理由、復旧方法を `failures` に示します。`active[].cli_version` は診断用で、null の場合があります。互換性のある CLI 更新時にサーバーの再起動は不要です。
 
-事前確認では静的な機能に加え、`integrations[cli].failures` で対象端末の項目を確認します。準備未完了の状態が 10 秒続くと、現在の状態が `checking` なら `checking_timeout`、`awaiting_metadata` なら `awaiting_metadata_timeout` を報告します。同じ世代で両状態間の直接の遷移が計 4 回に達すると、10 秒を待たずに `metadata_wait_loop` を報告します。同じ状態の繰り返しは数えません。項目には `terminal_id`、`generation`、現在の状態 `paused`、ストリーム開始時または準備完了状態を失った時点からの `elapsed_ms`、遷移回数 `state_changes`、`recovery: retry` が含まれます。カーソルを維持して再試行し、メタデータを確認して読み取りに成功すると警告は消えます。タイムアウトだけでは、アイドル状態と形式の変更を区別できません。
+事前確認では `integrations[cli].failures` で対象端末を確認します。ファイルが未作成と確認できた場合、空の場合、または最初の JSONL レコードの書き込みが未完了の場合は `paused: awaiting_records` と `recovery: retry` を表示します。この状態に期限はなく、`failures` にも含めません。最初の完全なレコードが届くと待機を終了します。すでに開いたファイルの消失、所有権の確認失敗、明示的な解析エラーは引き続き障害として報告します。
+
+初回の確認が 10 秒間停止すると `checking_timeout` を報告します。完全なレコードがあってもメタデータを確認できない場合は `awaiting_metadata` に入り、同じ期限で `awaiting_metadata_timeout` を報告します。両状態はタイマーを共有し、アイドル時間を除外します。両状態間の直接の遷移が計 4 回に達すると `metadata_wait_loop` を報告します。追記がなくても未確認の記録は残ります。項目には `terminal_id`、`generation`、`paused`、`elapsed_ms`、`state_changes`、`recovery: retry` が含まれます。カーソルを維持して再試行し、確認に成功すると警告は消えます。
 
 最終回答候補の後に入力が追加された場合、その回答は元の入力に対する進捗になります。完了時の要約が null なら本文は提供されません。文字列の場合は最後の回答と一致する必要があります。
 

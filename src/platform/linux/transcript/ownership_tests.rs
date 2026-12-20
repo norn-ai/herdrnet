@@ -117,15 +117,95 @@ fn agy_path_checks_real_process_descriptor_and_lock() {
         let pid = child.id();
         let id = if mode == "other" { "different" } else { "main" };
         let path = agy_path(&home.0, pid, id);
-        let owner = verify_owner(&home.0, "agy", id, || Some((pid, birth(pid)?)));
+        let owner = verify_owner(&home.0, "agy", id, &WriterChecks::default(), || {
+            Some((pid, birth(pid)?))
+        });
         assert!(child.wait().unwrap().success());
         assert_eq!(
             path.as_ref(),
             (mode == "valid").then_some(&expected),
             "{mode}"
         );
-        assert_eq!(owner.is_some(), mode == "valid", "{mode}");
+        assert_eq!(owner.is_ok(), mode == "valid", "{mode}");
     }
+}
+
+#[test]
+fn missing_transcripts_are_distinct_from_unverified_sources() {
+    let home = Home::new();
+    let pid = std::process::id();
+    let born = birth(pid).unwrap();
+    let reason = |cli, id| {
+        verify_owner(&home.0, cli, id, &WriterChecks::default(), || {
+            Some((pid, born))
+        })
+        .err()
+    };
+    assert_eq!(reason("claude", "main"), Some(UNVERIFIED));
+    let registry = home.path(&format!(".claude/sessions/{pid}.json"));
+    fs::write(
+        &registry,
+        serde_json::json!({
+            "pid":pid,"procStart":born.to_string(),"sessionId":"main",
+            "kind":"interactive","entrypoint":"cli","cwd":"/sample"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(reason("claude", "main"), Some(NO_RECORDS));
+    assert_eq!(reason("claude", "other"), Some(UNVERIFIED));
+    let path = home.path(".claude/projects/-sample/main.jsonl");
+    fs::write(&path, b"").unwrap();
+    // ENOTDIR is a broken path, even though the requested leaf is absent.
+    assert_eq!(open_session(&path.join("child")).err(), Some(UNVERIFIED));
+    assert_eq!(reason("claude", "main"), None);
+    fs::hard_link(&path, home.path("alias")).unwrap();
+    assert_eq!(reason("claude", "main"), Some(UNVERIFIED));
+    fs::remove_file(&path).unwrap();
+    symlink(home.path("absent"), &path).unwrap();
+    assert_eq!(reason("claude", "main"), Some(UNVERIFIED));
+
+    assert_eq!(reason("agy", "main"), Some(UNVERIFIED));
+    let mut cmd = Command::new("cat");
+    cmd.stdin(Stdio::piped())
+        .stdout(File::create_new(home.path(".gemini/antigravity-cli/presence/main.lock")).unwrap());
+    lock_stdout(&mut cmd, libc::LOCK_EX);
+    let mut child = cmd.spawn().unwrap();
+    let result = verify_owner(&home.0, "agy", "main", &WriterChecks::default(), || {
+        Some((child.id(), birth(child.id())?))
+    });
+    assert!(child.wait().unwrap().success());
+    assert_eq!(result.err(), Some(NO_RECORDS));
+}
+
+#[test]
+fn missing_rollout_never_authorizes_or_hides_an_existing_unowned_file() {
+    let home = Home::new();
+    let pid = std::process::id();
+    let check = |checks: &WriterChecks| {
+        verify_owner(&home.0, "codex", "main", checks, || {
+            Some((pid, birth(pid)?))
+        })
+        .err()
+    };
+    assert_eq!(check(&WriterChecks::default()), Some(NO_RECORDS));
+    let dir = ".codex/sessions/2026/01/01";
+    for name in ["rollout-time-other.jsonl", "other-time-main.jsonl"] {
+        fs::write(home.path(&format!("{dir}/{name}")), b"").unwrap();
+    }
+    let poll = WriterChecks::default();
+    assert_eq!(check(&poll), Some(NO_RECORDS));
+    let path = home.path(&format!("{dir}/rollout-time-main.jsonl"));
+    fs::write(&path, b"sample").unwrap();
+    assert_eq!(check(&poll), Some(NO_RECORDS));
+    assert_eq!(check(&WriterChecks::default()), Some(UNVERIFIED));
+    let writer = File::options().write(true).open(&path).unwrap();
+    assert_eq!(check(&poll), None);
+    drop(writer);
+    fs::remove_file(path).unwrap();
+    let link = home.path(".codex/sessions/other");
+    symlink(&home.0, &link).unwrap();
+    assert_eq!(check(&WriterChecks::default()), Some(UNVERIFIED));
 }
 
 #[test]
@@ -148,13 +228,15 @@ fn verified_file_requires_stable_process_and_session() {
             None,
         ] {
             let mut observations = [Some((pid, born)), after].into_iter();
-            let result = verify_owner(&home.0, "claude", id, || observations.next().unwrap());
+            let result = verify_owner(&home.0, "claude", id, &WriterChecks::default(), || {
+                observations.next().unwrap()
+            });
             assert_eq!(
-                result.is_some(),
+                result.is_ok(),
                 id == "main" && after == Some((pid, born)),
                 "{id} {after:?}"
             );
-            if let Some((owner, file)) = result {
+            if let Ok((owner, file)) = result {
                 assert_eq!(observations.len(), 0);
                 assert_eq!((owner.pid, owner.born), (pid, born));
                 assert_eq!(owner.inode, fs::metadata(&path).unwrap().ino());
@@ -194,15 +276,16 @@ fn owned_transcript_reads_foreground_writer() {
         let path = home.join(".codex/sessions/2026/01/01/rollout-time-main.jsonl");
         let writer = File::create_new(&path).unwrap();
         let pid = std::process::id();
-        let (owner, file) = owned_transcript(pid, "codex", "main").unwrap();
+        let (owner, file) =
+            owned_transcript(pid, "codex", "main", &WriterChecks::default()).unwrap();
         assert_eq!(owner.pid, pid);
         assert_eq!(
             file.metadata().unwrap().ino(),
             writer.metadata().unwrap().ino()
         );
-        assert!(owned_transcript(pid, "codex", "other").is_none());
-        assert!(owned_transcript(pid, "unknown", "main").is_none());
-        assert!(owned_transcript(0, "codex", "main").is_none());
+        assert!(owned_transcript(pid, "codex", "other", &WriterChecks::default()).is_err());
+        assert!(owned_transcript(pid, "unknown", "main", &WriterChecks::default()).is_err());
+        assert!(owned_transcript(0, "codex", "main", &WriterChecks::default()).is_err());
         fs::write(home.join("checked"), b"ok").unwrap();
         return;
     }
@@ -686,7 +769,8 @@ fn measure_transcript_owner_checks() {
                     let pid = child.id();
                     let t = Instant::now();
                     let (owner, _file) =
-                        verify_owner(&home.0, cli, id, || Some((pid, birth(pid)?))).unwrap();
+                        verify_owner(&home.0, cli, id, &checks, || Some((pid, birth(pid)?)))
+                            .unwrap();
                     local += t.elapsed();
                     let t = Instant::now();
                     checks

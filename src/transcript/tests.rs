@@ -1148,3 +1148,23 @@ fn conflict_does_not_bypass_codex_metadata_or_preserve_an_open_turn() {
     assert!(r.pending.is_none());
     assert_eq!(r.paused, Some("waiting_for_clean_turn"));
 }
+
+#[test]
+fn only_absence_of_complete_records_is_idle() {
+    for cli in ["claude", "agy", "codex"] {
+        let mut r = Reader::new(cli, "main", 0);
+        for data in ["", "{"] {
+            r.poll(Cursor::new(data), false, false);
+            assert_eq!(r.readiness(), Some("awaiting_records"));
+        }
+        r.poll(Cursor::new("bad\n"), false, false);
+        assert_eq!(r.readiness(), Some("invalid_record"));
+        let rows = if cli == "codex" {
+            codex()
+        } else {
+            candidate_rows(cli)
+        };
+        let r = replay(cli, &rows);
+        assert_eq!(r.readiness(), None);
+    }
+}

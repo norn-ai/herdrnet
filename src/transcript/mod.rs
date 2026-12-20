@@ -21,6 +21,7 @@ type Check = Result<(), &'static str>;
 pub(crate) fn recovery(reason: &str) -> &'static str {
     match reason {
         "checking"
+        | "awaiting_records"
         | "awaiting_metadata"
         | "ownership_unverified"
         | "source_changed"
@@ -93,6 +94,20 @@ impl Reader {
             since,
             ..Self::default()
         }
+    }
+
+    // The cursor advances only past complete records. An unchanged EOF
+    // must not turn an unresolved record back into an idle stream.
+    pub(crate) fn readiness(&self) -> Option<&'static str> {
+        self.paused.or({
+            if self.format_verified {
+                None
+            } else if self.offset == 0 {
+                Some("awaiting_records")
+            } else {
+                Some("awaiting_metadata")
+            }
+        })
     }
 
     pub(crate) fn poll(&mut self, mut file: impl BufRead + Seek, waiting: bool, background: bool) {

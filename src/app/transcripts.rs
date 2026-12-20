@@ -123,11 +123,18 @@ impl Scan {
         background: bool,
         writers: &platform::WriterChecks,
     ) {
-        let Some((owner, file)) = platform::owned_transcript(b.child, &b.cli, &b.session) else {
-            self.error = Some("ownership_unverified");
-            return;
-        };
-        self.read_verified(b, owner, file, waiting, background, writers);
+        match platform::owned_transcript(b.child, &b.cli, &b.session, writers) {
+            Ok((owner, file)) => self.read_verified(b, owner, file, waiting, background, writers),
+            Err(reason) => self.source_error(reason),
+        }
+    }
+
+    fn source_error(&mut self, reason: &'static str) {
+        self.error = Some(if reason == "awaiting_records" && self.owner.is_some() {
+            "source_changed"
+        } else {
+            reason
+        });
     }
     fn read_verified(
         &mut self,
@@ -154,9 +161,20 @@ impl Scan {
             self.file = Some(file);
             return;
         }
+        self.poll_file(b, owner.since, file, waiting, background);
+    }
+
+    fn poll_file(
+        &mut self,
+        b: &Binding,
+        since: u64,
+        file: std::fs::File,
+        waiting: bool,
+        background: bool,
+    ) {
         let reader = self
             .reader
-            .get_or_insert_with(|| Reader::new(&b.cli, &b.session, owner.since));
+            .get_or_insert_with(|| Reader::new(&b.cli, &b.session, since));
         if self.contested {
             let Ok(meta) = file.metadata() else {
                 self.error = Some("read_failed");
@@ -167,9 +185,7 @@ impl Scan {
         }
         reader.poll(BufReader::new(&file), waiting, background);
         self.file = Some(file);
-        self.error = reader
-            .paused
-            .or_else(|| (!reader.format_verified).then_some("awaiting_metadata"));
+        self.error = reader.readiness();
     }
 }
 
@@ -218,7 +234,7 @@ impl Feed {
             return;
         }
         // A different pause reason is not evidence of a successful read.
-        if self.paused.is_none() {
+        if self.paused.is_none() || self.paused == Some("awaiting_records") {
             self.unready_since = Instant::now();
             self.metadata_changes = 0;
         } else if matches!(
@@ -228,7 +244,9 @@ impl Feed {
         ) {
             self.metadata_changes = self.metadata_changes.saturating_add(1);
         }
-        if let Some(reason) = reason {
+        if reason == Some("awaiting_records") {
+            tracing::debug!(terminal = %self.terminal, cli = %self.binding.cli, "waiting for first transcript record");
+        } else if let Some(reason) = reason {
             tracing::warn!(terminal = %self.terminal, cli = %self.binding.cli, reason, recovery = recovery(reason), "transcript paused");
         } else if self.paused.is_some_and(|r| r != "checking") {
             tracing::info!(terminal = %self.terminal, cli = %self.binding.cli, previous = self.paused, "transcript resumed");
@@ -241,6 +259,9 @@ impl Feed {
 
     fn failure(&self, now: Instant) -> Option<Value> {
         let paused = self.paused?;
+        if paused == "awaiting_records" {
+            return None;
+        }
         if !matches!(paused, "checking" | "awaiting_metadata") {
             return Some(json!({
                 "terminal_id":self.terminal, "reason":paused, "recovery":recovery(paused)
@@ -668,6 +689,76 @@ mod tests {
                 session: "main".into(),
             },
         )
+    }
+
+    #[test]
+    fn idle_stream_is_visible_without_a_failure_and_starts_grace_on_first_record() {
+        let mut feed = checking_feed("claude");
+        let id = feed.terminal.clone();
+        let mut scan = Scan::default();
+        scan.source_error("awaiting_records");
+        feed.accept(scan, false);
+        feed.unready_since -= Duration::from_secs(3600);
+        let mut feeds = Feeds::default();
+        feeds.live.insert(id.clone(), feed);
+        let info = feeds.info();
+        assert_eq!(info["active"][0]["paused"], "awaiting_records");
+        assert_eq!(info["active"][0]["recovery"], "retry");
+        assert_eq!(info["integrations"]["claude"]["failures"], json!([]));
+        let feed = feeds.live.get_mut(&id).unwrap();
+        let mut scan = feed.scan.take().unwrap();
+        let owner = TranscriptOwner {
+            pid: 1,
+            born: 1,
+            since: 0,
+            device: 1,
+            inode: 1,
+        };
+        scan.owner = Some(owner);
+        scan.source_error("awaiting_records");
+        assert_eq!(scan.error, Some("source_changed"));
+        scan.source_error("ownership_unverified");
+        assert_eq!(scan.error, Some("ownership_unverified"));
+        feed.transition(Some("awaiting_metadata"));
+        assert!(feed.failure(Instant::now()).is_none());
+        let start = feed.unready_since;
+        feed.transition(Some("awaiting_metadata"));
+        let failure = feed.failure(start + Duration::from_secs(10)).unwrap();
+        assert_eq!(failure["reason"], "awaiting_metadata_timeout");
+        assert_eq!(failure["elapsed_ms"], 10000);
+    }
+
+    #[test]
+    fn empty_file_then_unverified_record_then_valid_input_keeps_one_reader() {
+        use std::io::Write;
+        let mut feed = checking_feed("claude");
+        let path = std::env::temp_dir().join(generation());
+        let mut writer = std::fs::File::create_new(&path).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let input = json!({"type":"user","sessionId":"main","uuid":"one","isSidechain":false,
+            "promptSource":"typed","entrypoint":"cli","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"sample"}});
+        for (append, expected) in [
+            (String::new(), Some("awaiting_records")),
+            ("{".into(), Some("awaiting_records")),
+            (
+                "\"type\":\"unrecognized\"}\n".into(),
+                Some("awaiting_metadata"),
+            ),
+            (String::new(), Some("awaiting_metadata")),
+            (format!("{input}\n"), None),
+        ] {
+            writer.write_all(append.as_bytes()).unwrap();
+            let mut scan = feed.scan.take().unwrap();
+            scan.poll_file(&feed.binding, 0, file.try_clone().unwrap(), false, false);
+            feed.accept(scan, false);
+            assert_eq!(feed.paused, expected);
+            assert_eq!(
+                feed.failure(feed.unready_since + Duration::from_secs(3600))
+                    .is_some(),
+                expected == Some("awaiting_metadata")
+            );
+        }
     }
 
     #[test]

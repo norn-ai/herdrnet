@@ -671,7 +671,9 @@ Linux 要求 pane 的 Agent 种类与 hook 一致。Codex 将 hook 的会话 ID 
 
 `integrations` 按 CLI 列出归属依据 `owner_evidence`，并在 `failures` 中列出受影响的终端、原因和恢复方式。`active[].cli_version` 可为空，仅用于诊断。兼容的 CLI 升级无需重启服务。
 
-预检除静态能力外，还应检查 `integrations[cli].failures` 中目标终端的条目。活动流连续未就绪满 10 秒时，若仍处于 `checking` 或 `awaiting_metadata`，分别报告 `checking_timeout` 或 `awaiting_metadata_timeout`。同一代流在这两个状态间直接切换累计 4 次时，提前报告 `metadata_wait_loop`。重复观察同一状态不计数。条目包含 `terminal_id`、`generation`、当前状态 `paused`、从本次失去就绪状态或流启动起算的 `elapsed_ms`、切换次数 `state_changes` 和 `recovery: retry`。读取器保留游标继续重试，成功读取并验证元数据后自动解除告警。仅凭超时无法区分会话空闲和格式变化。
+预检应检查 `integrations[cli].failures` 中目标终端的条目。确认记录文件尚未创建、文件为空或首条 JSONL 记录尚未写完时，流显示 `paused: awaiting_records` 和 `recovery: retry`。这个状态没有时限，也不进 `failures`。首条完整记录到达后退出该状态。已绑定文件消失、归属校验失败和明确的解析错误仍会报告故障。
+
+首次检查卡住满 10 秒报告 `checking_timeout`。有完整记录但尚未验证元数据时进入 `awaiting_metadata`，到达同一时限报告 `awaiting_metadata_timeout`。两种状态共用计时，空闲时间不计入。两者之间直接切换累计 4 次时提前报告 `metadata_wait_loop`。文件不再增长也不会掩盖未验证的记录。条目包含 `terminal_id`、`generation`、当前状态 `paused`、持续毫秒数 `elapsed_ms`、切换次数 `state_changes` 和 `recovery: retry`。读取器保留游标继续重试，验证成功后自动解除告警。
 
 候选最终回复之后若有追加输入，先前的回复作为进展，只关联原有输入。完成摘要为 null 时不提供正文，为字符串时须与末条完整回答一致。
 

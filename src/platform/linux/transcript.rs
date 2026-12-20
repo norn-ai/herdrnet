@@ -153,11 +153,28 @@ fn agy_path(home: &Path, pid: u32, id: &str) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn owned_transcript(child: u32, cli: &str, id: &str) -> Option<(TranscriptOwner, File)> {
-    let home = std::env::home_dir()?.canonicalize().ok()?;
-    verify_owner(&home, cli, id, || {
+const UNVERIFIED: &str = "ownership_unverified";
+const NO_RECORDS: &str = "awaiting_records";
+
+pub(crate) fn owned_transcript(
+    child: u32,
+    cli: &str,
+    id: &str,
+    checks: &WriterChecks,
+) -> Result<(TranscriptOwner, File), &'static str> {
+    let home = std::env::home_dir()
+        .and_then(|path| path.canonicalize().ok())
+        .ok_or(UNVERIFIED)?;
+    verify_owner(&home, cli, id, checks, || {
         let pid = foreground_process_group_id(child)?;
         Some((pid, birth(pid)?))
+    })
+}
+
+fn open_session(path: &Path) -> Result<(File, fs::Metadata), &'static str> {
+    open_regular(path).ok_or_else(|| match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => NO_RECORDS,
+        _ => UNVERIFIED,
     })
 }
 
@@ -165,37 +182,49 @@ fn verify_owner(
     home: &Path,
     cli: &str,
     id: &str,
+    checks: &WriterChecks,
     mut observe: impl FnMut() -> Option<(u32, u64)>,
-) -> Option<(TranscriptOwner, File)> {
-    let (pid, born) = observe()?;
+) -> Result<(TranscriptOwner, File), &'static str> {
+    let (pid, born) = observe().ok_or(UNVERIFIED)?;
     if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
-        return None;
+        return Err(UNVERIFIED);
     }
-    // The pane and official hook determine the CLI and native session.
-    // Only Codex keeps the transcript itself open across writes.
-    let (file, actual) = match cli {
-        "codex" => writable_transcript(pid, home, cli, id)?,
-        "claude" => open_regular(&claude_path(home, pid, born, id)?)?,
-        "agy" => open_regular(&agy_path(home, pid, id)?)?,
-        _ => return None,
+    // Only Codex keeps the transcript itself open across writes. The absence
+    // check can explain a missing descriptor but can never authorize a read.
+    let source = match cli {
+        "codex" => writable_transcript(pid, home, cli, id).ok_or_else(|| {
+            if checks.rollout_absent(home, id) {
+                NO_RECORDS
+            } else {
+                UNVERIFIED
+            }
+        }),
+        "claude" => open_session(&claude_path(home, pid, born, id).ok_or(UNVERIFIED)?),
+        "agy" => open_session(&agy_path(home, pid, id).ok_or(UNVERIFIED)?),
+        _ => return Err(UNVERIFIED),
     };
-    let (current_pid, current_born) = observe()?;
+    let (current_pid, current_born) = observe().ok_or(UNVERIFIED)?;
     if current_born != born || current_pid != pid {
-        return None;
+        return Err(UNVERIFIED);
     }
+    let (file, actual) = source?;
     let boot = fs::read_to_string("/proc/stat")
-        .ok()?
-        .lines()
-        .find_map(|l| l.strip_prefix("btime "))?
-        .parse::<u64>()
-        .ok()?;
+        .ok()
+        .and_then(|stat| {
+            stat.lines()
+                .find_map(|l| l.strip_prefix("btime "))?
+                .parse::<u64>()
+                .ok()
+        })
+        .ok_or(UNVERIFIED)?;
     // SAFETY: sysconf reads a constant and takes no pointers.
-    let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
-    Some((
+    let ticks =
+        u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).map_err(|_| UNVERIFIED)?;
+    Ok((
         TranscriptOwner {
             pid,
             born,
-            since: boot + born.checked_div(ticks)?,
+            since: boot + born.checked_div(ticks).ok_or(UNVERIFIED)?,
             device: actual.dev(),
             inode: actual.ino(),
         },
@@ -249,6 +278,7 @@ type ClaudeIndex = HashMap<String, Vec<(u32, u64, PathBuf)>>;
 #[derive(Default)]
 pub(crate) struct WriterChecks {
     descriptors: OnceLock<Option<DescriptorIndex>>,
+    rollout_names: OnceLock<Option<Vec<String>>>,
     claude: OnceLock<Option<ClaudeIndex>>,
 }
 
@@ -294,6 +324,14 @@ impl WriterChecks {
             Some(true) => Err("writer_conflict"),
             None => Err("writer_check_failed"),
         }
+    }
+
+    fn rollout_absent(&self, home: &Path, id: &str) -> bool {
+        let suffix = format!("-{id}.jsonl");
+        self.rollout_names
+            .get_or_init(|| rollout_names(home))
+            .as_ref()
+            .is_some_and(|names| !names.iter().any(|name| name.ends_with(&suffix)))
     }
 
     fn other_codex_writer(&self, owner: TranscriptOwner) -> Option<bool> {
@@ -366,6 +404,45 @@ fn inherited_before_exec(
             .and_then(fork_parent)
             == Some(owner.pid)
         && birth(owner.pid) == Some(owner.born)
+}
+
+// A missing rollout has no fd to locate it. Inspect names only, never
+// contents, once per poll and only for Codex panes without a verified fd.
+fn rollout_names(home: &Path) -> Option<Vec<String>> {
+    let root = home.join(".codex/sessions");
+    if fs::symlink_metadata(&root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Some(Vec::new());
+    }
+    if root.canonicalize().ok()? != root {
+        return None;
+    }
+    let mut dirs = vec![root];
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for dir in dirs {
+            for entry in fs::read_dir(dir).ok()? {
+                let entry = entry.ok()?;
+                let kind = entry.file_type().ok()?;
+                if kind.is_symlink() {
+                    return None;
+                }
+                if kind.is_dir() {
+                    next.push(entry.path());
+                }
+            }
+        }
+        dirs = next;
+    }
+    let mut names = Vec::new();
+    for dir in dirs {
+        for entry in fs::read_dir(dir).ok()? {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            if name.starts_with("rollout-") {
+                names.push(name);
+            }
+        }
+    }
+    Some(names)
 }
 
 fn descriptor_index() -> Option<DescriptorIndex> {

@@ -104,6 +104,7 @@ struct Scan {
     reader: Option<Reader>,
     error: Option<&'static str>,
     blocked: bool,
+    cache_full: bool,
 }
 
 impl Scan {
@@ -240,6 +241,13 @@ impl Scan {
             self.file = Some(file);
             return;
         }
+        if self.cache_full {
+            // Still sample identity and competing writers, but retry the
+            // queued page before consuming any more file records.
+            self.file = Some(file);
+            self.error = self.reader.as_ref().and_then(Reader::readiness);
+            return;
+        }
         self.poll_file(b, owner, (file, end), waiting, background);
     }
 
@@ -286,6 +294,9 @@ struct Feed {
     metadata_changes: u32,
     retry_at: Option<Instant>,
     draining: bool,
+    consumed: u64,
+    through: u64,
+    backpressured: bool,
     bytes: usize,
     sizes: VecDeque<usize>,
     terminal: TerminalId,
@@ -308,6 +319,9 @@ impl Feed {
             metadata_changes: 0,
             retry_at: None,
             draining: false,
+            consumed: 0,
+            through: 0,
+            backpressured: false,
             bytes: 0,
             sizes: VecDeque::new(),
             issues: TurnIssues::default(),
@@ -387,6 +401,7 @@ impl Feed {
                     offset = self.issues.offset, isolated_turns = self.issues.count, "transcript turn isolated");
             }
             self.version = reader.version.clone();
+            scan.cache_full = false;
             // A real waiting connection can arrive while the file read runs.
             while let Some(next) = reader.events.front() {
                 if !self.draining
@@ -401,26 +416,71 @@ impl Feed {
                 let Some(event) = reader.events.pop_front() else {
                     break;
                 };
-                self.cache(event);
+                if let Some(pending) = self.cache(event) {
+                    reader.events.push_front(pending);
+                    scan.cache_full = true;
+                    break;
+                }
             }
+            scan.cache_full |= !self.draining
+                && (self.events.len() == MAX_EVENTS || self.bytes == CACHE_BYTES)
+                && self.events[0]["seq"].as_u64() > Some(self.consumed);
+            self.backpressured = !self.draining && (scan.cache_full || reader.backpressured);
         }
         self.scan = Some(scan);
     }
-    fn cache(&mut self, mut event: Value) {
+    // A cursor on a matching generation permits reclaiming only the
+    // consumed prefix. Until then the worker must retain the next event.
+    fn cache(&mut self, mut event: Value) -> Option<Value> {
         event["instance"] = json!(self.instance);
         event["committed_at_ms"] = json!(crate::wall_clock::now_unix_ms());
+        let seq = event["seq"].as_u64().expect("numbered transcript event");
         let size = event.to_string().len();
         if size > CACHE_BYTES {
+            self.through = seq;
             self.transition(Some("event_too_large"));
-            return;
+            return None;
         }
         while self.events.len() == MAX_EVENTS || self.bytes + size > CACHE_BYTES {
+            if !self.draining
+                && event["type"] != "exited"
+                && self.events[0]["seq"].as_u64() > Some(self.consumed)
+            {
+                return Some(event);
+            }
             self.events.pop_front();
             self.bytes -= self.sizes.pop_front().expect("one size per cached event");
         }
+        self.through = seq;
         self.bytes += size;
         self.sizes.push_back(size);
         self.events.push_back(event);
+        None
+    }
+
+    // Detect missing prefixes, internal gaps and even a final oversized
+    // event. The number of ranges is bounded by the cache length plus one.
+    fn gaps(&self, after: u64) -> Vec<Value> {
+        let mut gaps = Vec::new();
+        let mut last = after;
+        for seq in self.events.iter().filter_map(|e| e["seq"].as_u64()) {
+            if seq > last.saturating_add(1) {
+                gaps.push(json!({"first_seq":last+1,"last_seq":seq-1}));
+            }
+            last = last.max(seq);
+        }
+        if last < self.through {
+            gaps.push(json!({"first_seq":last+1,"last_seq":self.through}));
+        }
+        gaps
+    }
+
+    fn advance_cursor(&mut self, generation: Option<&str>, after: Option<u64>) {
+        if generation == Some(&self.generation) {
+            if let Some(cursor) = after.filter(|seq| *seq <= self.through) {
+                self.consumed = self.consumed.max(cursor);
+            }
+        }
     }
 
     fn ensure_exit(&mut self) {
@@ -429,15 +489,9 @@ impl Feed {
         }
         let reason = self.paused.unwrap_or("reader_failed");
         let mut event = crate::transcript::exit_event(None, Some(reason));
-        event["seq"] = json!(
-            self.events
-                .back()
-                .and_then(|e| e["seq"].as_u64())
-                .unwrap_or(0)
-                + 1
-        );
+        event["seq"] = json!(self.through + 1);
         event["session_id"] = json!(self.binding.session);
-        self.cache(event);
+        let _ = self.cache(event);
     }
 
     fn poll(&mut self, waiting: bool, background: bool, blocked: bool, sweep: Arc<Sweep>) {
@@ -524,7 +578,8 @@ impl Feed {
             "isolated_turns":self.issues.count, "last_turn_issue":self.issues.last_reason,
             "last_turn_issue_offset":self.issues.last_reason.map(|_| self.issues.offset),
             "first_seq":self.events.front().map(|e|&e["seq"]),
-            "last_seq":self.events.back().map(|e|&e["seq"])
+            "last_seq":(self.through != 0).then_some(self.through),
+            "backpressured":self.backpressured, "gaps":self.gaps(self.consumed)
         })
     }
 }
@@ -559,6 +614,7 @@ impl Feeds {
     pub(super) fn closed_stream(&self, generation: &str, after: Option<u64>) -> Option<Value> {
         let feed = self.exited.iter().find(|f| f.generation == generation)?;
         let mut status = feed.status(&feed.terminal);
+        status["gaps"] = json!(feed.gaps(after.unwrap_or_default()));
         status["events"] = json!(feed
             .events
             .iter()
@@ -706,13 +762,20 @@ impl App {
             );
         }
     }
-    pub(super) fn read_transcript(&self, id: &TerminalId, after: Option<u64>) -> Option<Value> {
-        let feed = self.transcripts.live.get(id)?;
+    pub(super) fn read_transcript(
+        &mut self,
+        id: &TerminalId,
+        after: Option<u64>,
+        generation: Option<&str>,
+    ) -> Option<Value> {
+        let feed = self.transcripts.live.get_mut(id)?;
         let child = self.terminal_runtimes.get(id)?.child_pid()?;
         if Binding::current(self.state.terminals.get(id)?, child)? != feed.binding {
             return None;
         }
+        feed.advance_cursor(generation, after);
         let mut status = feed.status(id);
+        status["gaps"] = json!(feed.gaps(after.unwrap_or_default()));
         let tools = self.state.terminals.get(id)?.agent_tool_calls();
         status["events"] = json!(feed
             .events
@@ -842,7 +905,7 @@ mod tests {
         let mut reader = Reader::new("codex", &feed.binding.session, 0);
         reader
             .events
-            .push_back(json!({"text":"private-body","turn_id":"private-turn"}));
+            .push_back(json!({"seq":1,"text":"private-body","turn_id":"private-turn"}));
         reader.issues = TurnIssues {
             count: 1,
             last_reason: Some("unknown_phase"),
@@ -1153,7 +1216,7 @@ mod tests {
         let t = app.state.terminals.get_mut(&id).unwrap();
         assert!(t.agent_replies().latest_seq().is_none());
         t.clear_agent_conversation();
-        assert!(app.read_transcript(&id, None).is_none());
+        assert!(app.read_transcript(&id, None, None).is_none());
     }
 
     #[tokio::test]
@@ -1376,7 +1439,9 @@ mod tests {
         let binding = Binding::current(&app.state.terminals[&id], 40000).unwrap();
         let mut feed = Feed::new(id.clone(), binding);
         let old = feed.generation.clone();
-        feed.cache(json!({"type":"reply","text":"old","seq":1}));
+        assert!(feed
+            .cache(json!({"type":"reply","text":"old","seq":1}))
+            .is_none());
         feed.scan.as_mut().unwrap().replaced = true;
         app.transcripts.register(id.clone());
         app.transcripts.live.insert(id.clone(), feed);
@@ -1755,30 +1820,115 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cache_evicts_oldest_by_bytes_and_count() {
-        let (app, id, _) = bound_app();
-        for size in [1, 65536] {
+    async fn feed_waits_for_matching_cursor_at_count_and_byte_limits() {
+        for (size, cap) in [(1, 32), (65536, 15)] {
+            let (mut app, id, target) = bound_app();
             let mut feed = Feed::new(
                 id.clone(),
                 Binding::current(&app.state.terminals[&id], 40000).unwrap(),
             );
-            for seq in 1..=50 {
-                let mut reader = Reader::new("codex", "main", 0);
+            let generation = feed.generation.clone();
+            let mut reader = Reader::new("codex", "main", 0);
+            for seq in 1..=cap {
                 reader
                     .events
                     .push_back(json!({"seq":seq,"text":"a".repeat(size)}));
-                feed.accept(
-                    Scan {
-                        reader: Some(reader),
-                        ..Default::default()
-                    },
-                    false,
-                );
             }
-            assert_eq!(feed.events.len(), if size == 1 { MAX_EVENTS } else { 15 });
-            assert_eq!(feed.events.back().unwrap()["seq"], 50);
+            feed.accept(
+                Scan {
+                    reader: Some(reader),
+                    ..Default::default()
+                },
+                false,
+            );
+            app.transcripts.live.insert(id.clone(), feed);
+            let first = read(&mut app, json!({"target":target}));
+            assert_eq!(first["result"]["stream"]["events"][0]["seq"], 1);
+            let stale = read(
+                &mut app,
+                json!({"target":target,"generation":"wrong","after_seq":cap}),
+            );
+            assert_eq!(stale["error"]["code"], "agent_events_reset");
+            read(
+                &mut app,
+                json!({"target":target,"generation":generation,"after_seq":cap+10}),
+            );
+            let feed = app.transcripts.live.get_mut(&id).unwrap();
+            let mut scan = feed.scan.take().unwrap();
+            scan.reader
+                .as_mut()
+                .unwrap()
+                .events
+                .push_back(json!({"seq":cap+1,"text":"b".repeat(size)}));
+            feed.accept(scan, false);
+            assert_eq!(feed.events[0]["seq"], 1);
+            assert_eq!(
+                feed.scan
+                    .as_ref()
+                    .unwrap()
+                    .reader
+                    .as_ref()
+                    .unwrap()
+                    .events
+                    .len(),
+                1
+            );
+            assert_eq!(feed.status(&id)["backpressured"], true);
+            read(
+                &mut app,
+                json!({"target":target,"generation":generation,"after_seq":1}),
+            );
+            let feed = app.transcripts.live.get_mut(&id).unwrap();
+            let scan = feed.scan.take().unwrap();
+            feed.accept(scan, false);
+            assert_eq!(feed.events[0]["seq"], 2);
+            assert_eq!(feed.events.back().unwrap()["seq"], cap + 1);
             assert!(feed.bytes <= CACHE_BYTES);
+            let stale = read(&mut app, json!({"target":target}));
+            assert_eq!(
+                stale["result"]["stream"]["gaps"],
+                json!([{"first_seq":1,"last_seq":1}])
+            );
+            let resumed = read(
+                &mut app,
+                json!({"target":target,"generation":generation,"after_seq":1}),
+            );
+            assert_eq!(resumed["result"]["stream"]["gaps"], json!([]));
         }
+    }
+
+    #[test]
+    fn exit_overflow_and_oversized_events_report_exact_gaps() {
+        let mut feed = checking_feed("codex");
+        feed.draining = true;
+        let mut reader = Reader::new("codex", "main", 0);
+        for seq in 1..=34 {
+            let size = if seq == 4 { CACHE_BYTES } else { 1 };
+            reader
+                .events
+                .push_back(json!({"seq":seq,"text":"a".repeat(size)}));
+        }
+        reader.events.push_back(json!({"seq":35,"type":"exited"}));
+        feed.accept(
+            Scan {
+                reader: Some(reader),
+                ..Default::default()
+            },
+            false,
+        );
+        let generation = feed.generation.clone();
+        let mut feeds = Feeds::default();
+        feeds.exited.push_back(feed);
+        let status = feeds.closed_stream(&generation, None).unwrap();
+        assert_eq!(
+            status["gaps"],
+            json!([{"first_seq":1,"last_seq":2},{"first_seq":4,"last_seq":4}])
+        );
+        assert_eq!(status["events"][31]["type"], "exited");
+        assert_eq!(
+            feeds.closed_stream(&generation, Some(3)).unwrap()["gaps"],
+            json!([{"first_seq":4,"last_seq":4}])
+        );
     }
 
     #[tokio::test]

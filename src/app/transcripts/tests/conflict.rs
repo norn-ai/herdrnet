@@ -385,3 +385,132 @@ sys.exit(os.waitpid(child,0)[1])
     assert_eq!(exit["drain_limit_bytes"], end);
     assert_eq!(exit["drain_complete"], true);
 }
+
+#[test]
+fn held_burst_survives_both_queues_or_reports_the_exit_gap() {
+    let (mut feed, owner, file, path, _) = codex_snapshot();
+    let mut rows = codex();
+    for n in 0..17 {
+        let name = if n == 0 {
+            "one".to_owned()
+        } else {
+            format!("t{n}")
+        };
+        if n != 0 {
+            rows.extend(start(&name));
+        }
+        rows.push(message(&name, &name, "final_answer", "sample"));
+        rows.push(complete(&name, "sample"));
+    }
+    let data = lines(&rows);
+    fs::write(&path, &data).unwrap();
+    fs::remove_file(path).unwrap();
+    let end = data.len() as u64;
+    let poll = |scan: &mut Scan, binding: &Binding, held| {
+        scan.read_verified(
+            binding,
+            owner,
+            (file.try_clone().unwrap(), end),
+            held,
+            false,
+            &Sweep::new(Instant::now()),
+        );
+    };
+    let mut scan = Scan::default();
+    poll(&mut scan, &feed.binding, true);
+    assert!(scan.reader.as_ref().unwrap().events.is_empty());
+    let mut exiting = Scan {
+        reader: scan.reader.clone(),
+        file: Some(file.try_clone().unwrap()),
+        owner: Some(owner),
+        verified_end: Some(end),
+        ..Default::default()
+    };
+    poll(&mut scan, &feed.binding, false);
+    feed.accept(scan, false);
+    assert_eq!(feed.events.len(), 32);
+    assert_eq!(feed.events.front().unwrap()["turn_id"], "one");
+    let mut scan = feed.scan.take().unwrap();
+    let state = scan.reader.clone();
+    poll(&mut scan, &feed.binding, false);
+    assert!(
+        scan.reader == state,
+        "unconsumed cache must stop file reads"
+    );
+    feed.accept(scan, false);
+    let generation = feed.generation.clone();
+    feed.advance_cursor(Some(&generation), Some(32));
+    for _ in 0..2 {
+        let mut scan = feed.scan.take().unwrap();
+        poll(&mut scan, &feed.binding, false);
+        feed.accept(scan, false);
+    }
+    assert!(feed.gaps(32).is_empty());
+    assert_eq!(feed.events[30]["seq"], 33);
+    assert_eq!(feed.events[31]["seq"], 34);
+    assert_eq!(feed.events[31]["type"], "turn.ended");
+
+    let mut closed = checking_feed("codex");
+    closed.draining = true;
+    exiting.drain(&closed.binding, &Default::default()).unwrap();
+    closed.accept(exiting, false);
+    assert_eq!(
+        closed.status(&closed.terminal)["gaps"],
+        json!([{"first_seq":1,"last_seq":3}])
+    );
+    assert_eq!(closed.events[31]["type"], "exited");
+    assert_eq!(closed.events[31]["seq"], 35);
+}
+
+#[test]
+fn cursor_only_releases_its_own_consumed_prefix() {
+    let mut feed = checking_feed("codex");
+    let generation = feed.generation.clone();
+    for seq in 1..=32 {
+        assert!(feed.cache(json!({"seq":seq})).is_none());
+    }
+    feed.advance_cursor(Some("other"), Some(32));
+    feed.advance_cursor(Some(&generation), Some(33));
+    let pending = feed.cache(json!({"seq":33})).unwrap();
+    assert_eq!(feed.events[0]["seq"], 1);
+    feed.advance_cursor(Some(&generation), Some(1));
+    feed.advance_cursor(Some(&generation), Some(0));
+    assert!(feed.cache(pending).is_none());
+    assert_eq!(feed.events.front().unwrap()["seq"], 2);
+    assert!(feed.cache(json!({"seq":34})).is_some());
+    assert_eq!(feed.gaps(0), vec![json!({"first_seq":1,"last_seq":1})]);
+    assert!(feed.gaps(1).is_empty());
+    assert!(feed
+        .cache(json!({"seq":34,"text":"x".repeat(CACHE_BYTES)}))
+        .is_none());
+    assert_eq!(feed.gaps(33), vec![json!({"first_seq":34,"last_seq":34})]);
+}
+
+#[test]
+fn byte_pressure_preserves_pending_event_until_cursor_moves() {
+    let mut feed = checking_feed("codex");
+    let mut reader = Reader::new("codex", "main", 0);
+    for seq in 1..=16 {
+        reader
+            .events
+            .push_back(json!({"seq":seq,"text":"x".repeat(CACHE_BYTES/16)}));
+    }
+    feed.accept(
+        Scan {
+            reader: Some(reader),
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(feed.backpressured);
+    assert_eq!(feed.events.len(), 15);
+    let scan = feed.scan.take().unwrap();
+    assert_eq!(scan.reader.as_ref().unwrap().events[0]["seq"], 16);
+    let generation = feed.generation.clone();
+    feed.advance_cursor(Some(&generation), Some(1));
+    feed.accept(scan, false);
+    assert!(!feed.backpressured);
+    assert_eq!(feed.events[0]["seq"], 2);
+    assert_eq!(feed.events[14]["seq"], 16);
+    assert!(feed.gaps(1).is_empty());
+}

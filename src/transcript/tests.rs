@@ -1490,3 +1490,99 @@ fn historical_claude_rows_require_uuid_and_all_exclusions() {
         }
     }
 }
+
+#[test]
+fn held_turn_burst_stops_at_record_boundary_and_resumes_in_order() {
+    let mut rows = codex();
+    for n in 0..17 {
+        let name = if n == 0 {
+            "one".to_owned()
+        } else {
+            format!("t{n}")
+        };
+        if n > 0 {
+            rows.extend(start(&name));
+        }
+        rows.push(message(&name, &name, "final_answer", "sample"));
+        rows.push(complete(&name, "sample"));
+    }
+    let data = lines(&rows);
+    let mut r = Reader::new("codex", "main", 0);
+    r.poll(Cursor::new(&data), true, false);
+    assert!(r.events.is_empty() && r.end.is_some());
+    r.poll(Cursor::new(&data), false, false);
+    assert!(r.offset < data.len() as u64);
+    assert_eq!(data.as_bytes()[r.offset as usize - 1], b'\n');
+    let at = r.offset;
+    r.poll(Cursor::new(&data), false, false);
+    assert_eq!(r.offset, at);
+    let mut events = std::mem::take(&mut r.events);
+    r.poll(Cursor::new(&data), false, false);
+    events.append(&mut r.events);
+    assert_eq!(r.offset, data.len() as u64);
+    assert_eq!(events.len(), 34);
+    for (i, e) in events.iter().enumerate() {
+        assert_eq!(e["seq"], i + 1);
+        assert_eq!(e["type"], if i % 2 == 0 { "reply" } else { "turn.ended" });
+    }
+    assert_eq!(events[0]["turn_id"], "one");
+}
+
+#[test]
+fn claude_single_tool_record_can_release_more_than_one_page() {
+    let sample = candidate_rows("claude");
+    let mut rows = vec![sample[0].clone()];
+    for n in 0..40 {
+        let mut text = sample[1].clone();
+        text["apiBlockIndex"] = json!(n);
+        text["uuid"] = json!(format!("r{n}"));
+        rows.push(text);
+    }
+    let mut tool = sample[2].clone();
+    tool["apiBlockIndex"] = json!(40);
+    rows.push(tool);
+    let data = lines(&rows);
+    let mut r = Reader::new("claude", "main", 0);
+    let mut indices = vec![];
+    for _ in 0..3 {
+        r.poll(Cursor::new(&data), false, false);
+        assert!(r.events.len() <= MAX_EVENTS);
+        indices.extend(
+            r.events
+                .drain(..)
+                .map(|e| e["apiBlockIndex"].as_u64().unwrap()),
+        );
+    }
+    assert_eq!(indices, (0..40).collect::<Vec<_>>());
+}
+
+#[test]
+fn page_reserves_final_pair_and_defers_stuck_until_space_returns() {
+    for count in [31, 32] {
+        let mut rows = codex();
+        for n in 0..count {
+            rows.push(message("one", &format!("r{n}"), "commentary", "sample"));
+        }
+        if count == 31 {
+            rows.push(message("one", "last", "final_answer", "sample"));
+            rows.push(complete("one", "sample"));
+        }
+        let data = lines(&rows);
+        let mut r = Reader::new("codex", "main", 0);
+        r.poll(Cursor::new(&data), false, false);
+        r.confirm_blocked(true);
+        assert_eq!(r.events.len(), count);
+        assert_eq!(r.events[0]["seq"], 1);
+        assert!(r.backpressured);
+        r.events.clear();
+        r.poll(Cursor::new(&data), false, false);
+        if count == 31 {
+            assert_eq!(r.events[0]["phase"], "final");
+            assert_eq!(r.events[1]["type"], "turn.ended");
+        } else {
+            r.confirm_blocked(true);
+            assert_eq!(r.events[0]["type"], "stuck");
+        }
+        assert_eq!(r.events.back().unwrap()["seq"], 33);
+    }
+}

@@ -72,6 +72,11 @@ pub(crate) struct Reader {
     offset: u64,
     seq: u64,
     pub(crate) events: VecDeque<Value>,
+    // One Claude tool record can release up to MAX_PENDING_BLOCKS at once.
+    // Move the already verified blocks here and page them before reading on.
+    ready: VecDeque<Value>,
+    draining: bool,
+    pub(crate) backpressured: bool,
     pub(crate) paused: Option<&'static str>,
     pub(crate) version: Option<String>,
     pub(crate) format_verified: bool,
@@ -230,7 +235,19 @@ impl Reader {
             .map_err(|_| "read_failed")?;
         let mut buf = Vec::new();
         let begin = self.offset;
+        self.backpressured = false;
         loop {
+            // Finishing a turn may emit a final and its end together. Leave
+            // the next complete record in the file until both slots exist.
+            let slots = if self.end.is_some() { 2 } else { 1 };
+            if !self.draining && self.events.len() + slots > MAX_EVENTS {
+                self.backpressured = true;
+                return Ok(());
+            }
+            if let Some(event) = self.ready.pop_front() {
+                self.publish(event);
+                continue;
+            }
             if self
                 .gaps
                 .front()
@@ -311,6 +328,9 @@ impl Reader {
         event["session_id"] = json!(self.session);
         event["committed_at_ms"] = json!(now_unix_ms());
         if self.events.len() == MAX_EVENTS {
+            // Retirement cannot wait on an absent client. Keep the terminal
+            // suffix including exited. Feed reports holes by sequence number.
+            debug_assert!(self.draining || self.exited);
             self.events.pop_front();
         }
         self.events.push_back(event);
@@ -337,7 +357,8 @@ impl Reader {
             self.stuck = false;
             return;
         }
-        if !self.stuck
+        if self.events.len() < MAX_EVENTS
+            && !self.stuck
             && !self.exited
             && self.paused.is_none()
             && self.turn.is_some()
@@ -355,6 +376,8 @@ impl Reader {
     // The descriptor was opened while ownership was verifiable. Read the
     // exit snapshot only, even if a replacement later appends to this inode.
     pub(crate) fn drain_exit(&mut self, file: &mut std::fs::File, end: u64) -> Check {
+        self.draining = true;
+        self.backpressured = false;
         let result = self.drain(file, end);
         self.exit(result.err());
         result
@@ -388,9 +411,9 @@ impl Reader {
 
     pub(crate) fn exit(&mut self, error: Option<&str>) {
         if !self.exited {
+            self.exited = true;
             self.publish(exit_event(self.turn.as_deref(), error));
         }
-        self.exited = true;
     }
 }
 

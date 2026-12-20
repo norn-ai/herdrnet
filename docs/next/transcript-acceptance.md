@@ -112,6 +112,8 @@ Determine idleness from file evidence. A confirmed missing first file, an empty 
 
 For Claude and agy, verify the live registry or presence lock first. Only a missing path qualifies as absent. A rejected link or a broken directory remains an ownership failure. Codex has no descriptor to locate a missing file. If the foreground check finds no verified writable transcript, workers share one lazy inventory of rollout names under the default year/month/day layout per poll. It can establish absence only. A matching name never grants read access. Losing a previously bound path reports a failure.
 
+On Claude resume, a historical typed or queued input can establish the format if it has a valid timestamp, matching session, explicit main chain, user role, CLI entrypoint and nonempty UUID, and passes the normal exclusions. A historical input cannot start a turn, populate the deduplication set or release replies. The idle reader remains verified at unchanged EOF and exits with a complete drain. A history with no qualifying input supplies no such evidence.
+
 A stalled initial check and a pending metadata verification share a 10 second deadline (40 nominal polling intervals). Idle time is excluded. Four direct transitions between the two states trigger an earlier alert. Other errors are immediately visible. Tests cover one hour without records, the 9,999 ms and 10,000 ms boundaries, a loop at four transitions, an intervening read error, a partial first line, an unchanged unverified record and successful verification on the same reader. Alerts leave retries, the cursor and pending output intact.
 
 ## Lifecycle

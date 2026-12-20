@@ -84,6 +84,11 @@ impl Reader {
         }
         let at = timestamp(&row["timestamp"]);
         if at.is_some_and(|t| t / 1000 < self.since) {
+            // A resumed TUI may stay idle indefinitely. Historical main-chain
+            // inputs establish the format, never a live turn or a reply.
+            if input && row["entrypoint"] == "cli" && required(&row["uuid"]).is_ok() {
+                self.format_verified = true;
+            }
             return Ok(());
         }
         if row["entrypoint"] != "cli" {
@@ -91,12 +96,13 @@ impl Reader {
         }
         self.version = reported_version(&row["version"]);
         if input {
-            self.format_verified = true;
-            return self.input(
+            self.input(
                 required(&row["uuid"])?.into(),
                 at,
                 row["promptSource"] == "queued",
-            );
+            )?;
+            self.format_verified = true;
+            return Ok(());
         }
         if msg["model"] == "<synthetic>" {
             return Ok(());

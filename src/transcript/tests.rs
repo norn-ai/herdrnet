@@ -1238,3 +1238,46 @@ fn live_and_exit_reads_cannot_cross_the_supplied_length() {
     assert_eq!(exit.events[2]["type"], "exited");
     assert_eq!(exit.events.len(), 3);
 }
+
+#[test]
+fn resumed_claude_verifies_history_without_starting_or_replaying_a_turn() {
+    let rows = candidate_rows("claude");
+    let data = lines(&rows);
+    let path = std::env::temp_dir().join(format!(
+        "resume-{}-{}",
+        std::process::id(),
+        crate::terminal::TerminalId::alloc()
+    ));
+    std::fs::write(&path, &data).unwrap();
+    let mut file = std::fs::File::open(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let mut r = Reader::new("claude", "main", 1767225601);
+    for _ in 0..2 {
+        r.poll_snapshot(&file, data.len() as u64, false, false);
+        assert_eq!(r.readiness(), None);
+        assert!(
+            r.events.is_empty() && r.turn.is_none() && r.inputs.is_empty() && r.seen.is_empty()
+        );
+    }
+    r.drain_exit(&mut file, data.len() as u64).unwrap();
+    assert_eq!(r.events.len(), 1);
+    assert_eq!(r.events[0]["type"], "exited");
+    assert_eq!(r.events[0]["drain_complete"], true);
+    for (key, value) in [
+        ("entrypoint", json!("sdk-cli")),
+        ("uuid", json!("")),
+        ("isSidechain", json!(true)),
+        ("isMeta", json!(true)),
+        ("promptSource", json!("hook")),
+        ("timestamp", json!("invalid")),
+        ("sessionId", json!("other")),
+        ("message", json!({"role":"assistant"})),
+    ] {
+        let mut bad = rows[0].clone();
+        bad[key] = value;
+        let mut reader = Reader::new("claude", "main", 1767225601);
+        reader.poll(Cursor::new(lines(&[bad])), false, false);
+        assert!(!reader.format_verified, "{key}");
+        assert!(reader.readiness().is_some(), "{key}");
+    }
+}

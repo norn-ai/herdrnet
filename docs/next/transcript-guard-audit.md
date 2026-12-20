@@ -1,6 +1,6 @@
 # Transcript privacy and ownership mutation audit
 
-The Linux audit covered 342 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
+The original Linux audit covered 342 single changes. Follow-up experiments are listed separately below. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
 
 Run the baseline with inherited HERDR_* variables unset.
 
@@ -389,3 +389,23 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | M28 | Stop the exit drain at a scan boundary while a turn is isolated | `exit_continues_past_isolated_scan_budget_to_a_clean_turn` |
 | M29 | Ignore the exit read limit when the descriptor has grown | `live_and_exit_reads_cannot_cross_the_supplied_length` |
 | M30 | Ignore the live read limit when the descriptor has grown | `live_and_exit_reads_cannot_cross_the_supplied_length` |
+
+## Follow-up deletion checks
+
+Each experiment used an isolated copy of the production condition and the named regression test. Both unmodified baselines passed. Each changed implementation compiled and failed an assertion. Counts include repeated checks of older guards in the new context.
+
+### Claude resume
+
+All nine changes failed `resumed_claude_verifies_history_without_starting_or_replaying_a_turn`.
+
+| ID | Single change |
+| --- | --- |
+| R01 | Remove historical format verification |
+| R02 | Accept a non-CLI historical entrypoint |
+| R03 | Accept an empty historical UUID |
+| R04 | Skip the session match |
+| R05 | Ignore the user role |
+| R06 | Allow arbitrary prompt sources |
+| R07 | Drop the metadata exclusion |
+| R08 | Start a turn from history |
+| R09 | Treat an invalid timestamp as historical |

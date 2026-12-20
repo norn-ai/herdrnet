@@ -23,6 +23,26 @@ impl Home {
             }
         }
     }
+    fn install_agy_help(&self, extra: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.path(".local/bin/agy");
+        let script = format!(
+            r#"#!/bin/sh
+test "$#" = 1 && test "$1" = --help || exit 1
+echo call >> "$0.calls"
+cat >&2 <<'HELP'
+Usage of sample:
+Available subcommands:
+  acp  Protocol
+  agentview  Viewer
+{extra}
+HELP
+"#
+        );
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         let path = self.0.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -92,12 +112,33 @@ fn agy_path_checks_real_process_descriptor_and_lock() {
         "inherited",
         "other",
         "unsupported",
+        "invalid-help",
+        "lock-replaced",
     ] {
         // A simultaneous fork can briefly inherit the previous open file
         // description. Give each scenario its own lock inode.
         let home = Home::new();
+        home.install_agy_help(if mode == "invalid-help" {
+            "broken"
+        } else {
+            "  future-mode  New command"
+        });
         let lock = home.path(".gemini/antigravity-cli/presence/main.lock");
         fs::write(&lock, b"").unwrap();
+        if mode == "lock-replaced" {
+            let script = home.path(".local/bin/agy");
+            let change = format!(
+                "mv '{}' '{}.old' && touch '{}'",
+                lock.display(),
+                lock.display(),
+                lock.display()
+            );
+            fs::write(
+                &script,
+                format!("{}\n{change}\n", fs::read_to_string(&script).unwrap()),
+            )
+            .unwrap();
+        }
         let expected =
             home.path(".gemini/antigravity-cli/brain/main/.system_generated/logs/transcript.jsonl");
         fs::write(&expected, b"sample").unwrap();
@@ -111,11 +152,15 @@ fn agy_path_checks_real_process_descriptor_and_lock() {
         }
         let mut command = Command::new("cat");
         if mode == "unsupported" {
-            // Keep the subcommand in the first positional slot. A trailing
-            // --print after a shell program would be a literal argument.
-            fs::write(home.path("acp"), b"read line || exit 0\n").unwrap();
             command = Command::new("sh");
-            command.current_dir(&home.0).arg("acp");
+            command.args([
+                "-c",
+                "read line || exit 0",
+                "fake",
+                "--future",
+                "value",
+                "future-mode",
+            ]);
         }
         command.stdin(Stdio::piped()).stdout(file);
         if !matches!(mode, "unlocked" | "inherited") {
@@ -129,7 +174,13 @@ fn agy_path_checks_real_process_descriptor_and_lock() {
         let mut child = command.spawn().unwrap();
         let pid = child.id();
         let id = if mode == "other" { "different" } else { "main" };
-        let path = agy_path(&home.0, pid, id);
+        let result = agy_path(&home.0, pid, id);
+        if mode == "invalid-help" {
+            assert_eq!(result, Err("agy_help_unavailable"));
+        } else if mode == "unsupported" {
+            assert_eq!(result, Err("agy_launch_excluded"));
+        }
+        let path = result.ok();
         let owner = verify_owner(&home.0, "agy", id, &WriterChecks::default(), || {
             Some((pid, birth(pid)?))
         });
@@ -178,6 +229,7 @@ fn missing_transcripts_are_distinct_from_unverified_sources() {
     symlink(home.path("absent"), &path).unwrap();
     assert_eq!(reason("claude", "main"), Some(UNVERIFIED));
 
+    home.install_agy_help("");
     assert_eq!(reason("agy", "main"), Some(UNVERIFIED));
     let mut cmd = Command::new("cat");
     cmd.stdin(Stdio::piped())
@@ -897,6 +949,7 @@ fn measure_transcript_owner_checks() {
         (5, 3, 2),
     ] {
         let home = Home::new();
+        home.install_agy_help("");
         let mut writers = Vec::new();
         for (cli, count) in [("agy", agy), ("claude", claude), ("codex", codex)] {
             for _ in 0..count {
@@ -1015,5 +1068,63 @@ fn measure_missing_rollout_inventory() {
             "2297 names, {scans} inventories in 80 ticks: {:.3} ms/tick",
             start.elapsed().as_secs_f64() * 1000.0 / 80.0
         );
+    }
+}
+
+#[test]
+fn agy_help_tracks_launcher_and_process_updates() {
+    let home = Home::new();
+    let pid = std::process::id();
+    let path = home.path(".local/bin/agy");
+    home.install_agy_help("  new-one  First");
+    assert_eq!(agy_help::refresh(&home.0, pid), Some(true));
+    assert_eq!(agy_help::refresh(&home.0, pid), Some(false));
+    assert_eq!(
+        fs::read_to_string(home.path(".local/bin/agy.calls")).unwrap(),
+        "call\n"
+    );
+    let mut process = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+    let refreshed = agy_help::refresh(&home.0, process.id());
+    process.wait().unwrap();
+    assert_eq!(refreshed, Some(true));
+    fs::rename(&path, path.with_extension("old")).unwrap();
+    home.install_agy_help("  new-two  Second");
+    assert_eq!(agy_help::refresh(&home.0, pid), Some(true));
+    for sub in ["new-one", "new-two"] {
+        assert!(!interactive_agy(
+            format!("agy\0--unknown\0value\0{sub}\0").as_bytes()
+        ));
+        assert!(crate::platform::agy_excluded_launch_modes()
+            .iter()
+            .any(|s| s == sub));
+    }
+    fs::rename(&path, path.with_extension("last")).unwrap();
+    home.install_agy_help("invalid-help");
+    assert_eq!(agy_help::refresh(&home.0, pid), None);
+    assert_eq!(agy_help::refresh(&home.0, pid), None);
+}
+
+#[test]
+fn agy_help_rejects_failed_or_oversized_probes() {
+    let home = Home::new();
+    let pid = std::process::id();
+    let path = home.path(".local/bin/agy");
+    let many = (0..257)
+        .map(|n| format!("  mode{n}  Description"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (i, (extra, suffix)) in [
+        (String::new(), "exit 1"),
+        ("\n".repeat(65536), ""),
+        (many, ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        home.install_agy_help(&extra);
+        let script = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("{script}\n{suffix}\n")).unwrap();
+        assert_eq!(agy_help::refresh(&home.0, pid), None, "{i}");
+        fs::rename(&path, path.with_extension(i.to_string())).unwrap();
     }
 }

@@ -887,30 +887,19 @@ pub(crate) fn owned_transcript(
     Err("ownership_unverified")
 }
 
-// These commands do not represent a single local interactive conversation.
-const AGY_SUBCOMMANDS: &[&str] = &[
-    "acp",
-    "agent",
-    "agents",
-    "agentview",
-    "changelog",
-    "conversations",
-    "help",
-    "install",
-    "login",
-    "logout",
-    "mcp",
-    "mic-serve",
-    "models",
-    "plugin",
-    "plugins",
-    "remote-control",
-    "server",
-    "update",
-    "usage",
-];
+// Seed the declaration before the first registration. Never discard known
+// exclusions when an update removes commands or old processes stay alive.
+static AGY_SUBCOMMANDS: std::sync::LazyLock<std::sync::RwLock<std::collections::BTreeSet<String>>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::RwLock::new(
+            include_str!("agy-subcommands.txt")
+                .lines()
+                .map(String::from)
+                .collect(),
+        )
+    });
 
-pub(crate) fn agy_excluded_launch_modes() -> Vec<&'static str> {
+pub(crate) fn agy_excluded_launch_modes() -> Vec<String> {
     [
         "-p",
         "--p",
@@ -924,8 +913,15 @@ pub(crate) fn agy_excluded_launch_modes() -> Vec<&'static str> {
         "--remote-agent",
     ]
     .into_iter()
-    .chain(AGY_SUBCOMMANDS.iter().copied())
-    .collect::<Vec<_>>()
+    .map(String::from)
+    .chain(
+        AGY_SUBCOMMANDS
+            .read()
+            .expect("agy command list")
+            .iter()
+            .cloned(),
+    )
+    .collect()
 }
 
 pub(crate) const TRANSCRIPT_OWNERSHIP: bool = cfg!(target_os = "linux");

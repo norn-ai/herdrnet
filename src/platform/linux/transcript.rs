@@ -1,3 +1,5 @@
+mod agy_help;
+
 use super::foreground_process_group_id;
 use crate::platform::TranscriptOwner;
 use std::{
@@ -116,23 +118,33 @@ fn interactive_agy(args: &[u8]) -> bool {
     if args.next().is_none_or(|s| s.is_empty()) {
         return false;
     }
-    // Go flag stops at the first positional argument. Only known value
-    // flags consume the following word, even when it looks like a command.
-    let positional = loop {
-        let Some(arg) = args.next() else { return true };
-        if arg == b"--" {
-            break args.next();
+    let Ok(commands) = crate::platform::AGY_SUBCOMMANDS.read() else {
+        return false;
+    };
+    let command = |word: &[u8]| std::str::from_utf8(word).is_ok_and(|s| commands.contains(s));
+    let mut flags = true;
+    for arg in args {
+        // Do not infer flag arity. An unknown option may take a value
+        // before a command, and a command-like value is ambiguous too.
+        if command(arg) {
+            return false;
         }
-        let Some(flag) = arg
-            .strip_prefix(b"--")
-            .or_else(|| arg.strip_prefix(b"-"))
-            .filter(|s| !s.is_empty())
-        else {
-            break Some(arg);
+        if arg == b"--" {
+            flags = false;
+            continue;
+        }
+        let Some(flag) = arg.strip_prefix(b"--").or_else(|| arg.strip_prefix(b"-")) else {
+            continue;
         };
         let mut parts = flag.splitn(2, |b| *b == b'=');
         let name = parts.next().unwrap_or_default();
         let value = parts.next();
+        if value.is_some_and(command) {
+            return false;
+        }
+        if !flags {
+            continue;
+        }
         match name {
             b"p" | b"print" | b"prompt" => return false,
             b"hub" | b"remote-agent"
@@ -143,36 +155,10 @@ fn interactive_agy(args: &[u8]) -> bool {
             {
                 return false
             }
-            b"add-dir"
-            | b"agent"
-            | b"conversation"
-            | b"effort"
-            | b"hub-port"
-            | b"i"
-            | b"input-format"
-            | b"json-schema"
-            | b"log-file"
-            | b"mode"
-            | b"model"
-            | b"output-format"
-            | b"print-timeout"
-            | b"project"
-            | b"prompt-interactive"
-            | b"r"
-            | b"resume"
-            | b"settings"
-                if value.is_none() =>
-            {
-                args.next();
-            }
             _ => {}
         }
-    };
-    !positional.is_some_and(|arg| {
-        crate::platform::AGY_SUBCOMMANDS
-            .iter()
-            .any(|s| s.as_bytes() == arg)
-    })
+    }
+    true
 }
 
 fn owns_lock(info: &str, pid: u32) -> bool {
@@ -183,12 +169,22 @@ fn owns_lock(info: &str, pid: u32) -> bool {
     })
 }
 
-fn agy_path(home: &Path, pid: u32, id: &str) -> Option<PathBuf> {
+fn agy_path(home: &Path, pid: u32, id: &str) -> Result<PathBuf, &'static str> {
+    let path = locked_agy_path(home, pid, id).ok_or(UNVERIFIED)?;
+    let refreshed = agy_help::refresh(home, pid).ok_or("agy_help_unavailable")?;
+    if refreshed && locked_agy_path(home, pid, id).as_ref() != Some(&path) {
+        return Err(UNVERIFIED);
+    }
+    let args = fs::read(format!("/proc/{pid}/cmdline")).map_err(|_| UNVERIFIED)?;
+    if !interactive_agy(&args) {
+        return Err("agy_launch_excluded");
+    }
+    Ok(path)
+}
+
+fn locked_agy_path(home: &Path, pid: u32, id: &str) -> Option<PathBuf> {
     let root = home.join(".gemini/antigravity-cli");
     let dir = PathBuf::from(format!("/proc/{pid}"));
-    if !interactive_agy(&fs::read(dir.join("cmdline")).ok()?) {
-        return None;
-    }
     let lock = root.join(format!("presence/{id}.lock"));
     for entry in fs::read_dir(dir.join("fd")).ok()?.take(1024).flatten() {
         if fs::read_link(entry.path()).ok().as_ref() != Some(&lock) {
@@ -251,7 +247,7 @@ fn verify_owner(
             }
         }),
         "claude" => open_session(&claude_path(home, pid, born, id).ok_or(UNVERIFIED)?),
-        "agy" => open_session(&agy_path(home, pid, id).ok_or(UNVERIFIED)?),
+        "agy" => open_session(&agy_path(home, pid, id)?),
         _ => return Err(UNVERIFIED),
     };
     let (current_pid, current_born) = observe().ok_or(UNVERIFIED)?;
@@ -657,31 +653,22 @@ mod tests {
                 }
             }
             for name in [
-                "add-dir",
-                "agent",
-                "conversation",
-                "effort",
-                "hub-port",
-                "i",
-                "input-format",
-                "json-schema",
-                "log-file",
-                "mode",
                 "model",
-                "output-format",
-                "print-timeout",
-                "project",
+                "unknown",
+                "future-option",
+                "i",
                 "prompt-interactive",
-                "r",
-                "resume",
-                "settings",
             ] {
-                assert!(interactive(&format!("{prefix}{name} acp")), "{name}");
-                assert!(!interactive(&format!("{prefix}{name} value acp")), "{name}");
+                assert!(!interactive(&format!("{prefix}{name} acp")), "{name}");
+                assert!(!interactive(&format!("{prefix}{name}=acp")), "{name}");
                 assert!(
-                    !interactive(&format!("{prefix}{name}=value agentview")),
+                    !interactive(&format!("{prefix}{name} value agentview")),
                     "{name}"
                 );
+            }
+            for name in ["i", "prompt-interactive", "r", "resume", "conversation"] {
+                assert!(interactive(&format!("{prefix}{name} sample")), "{name}");
+                assert!(interactive(&format!("{prefix}{name}=sample")), "{name}");
             }
         }
         for sub in [
@@ -709,13 +696,20 @@ mod tests {
                 !interactive(&format!("--dangerously-skip-permissions {sub}")),
                 "{sub}"
             );
-            assert!(!interactive(&format!("-- {sub}")), "{sub}");
+            assert!(!interactive(&format!("-- future {sub}")), "{sub}");
+            assert!(!interactive(&format!("--new-option value {sub}")), "{sub}");
+            assert!(!interactive(&format!("--new-option={sub}")), "{sub}");
         }
-        assert!(interactive("--model x ordinary acp"));
-        assert!(interactive(
+        assert!(!interactive("--model x ordinary acp"));
+        assert!(!interactive(
             "--unknown=value --prompt-interactive agentview"
         ));
         assert!(!interactive("--unknown acp"));
+        assert!(!interactive("--unknown value -print=sample"));
+        assert!(interactive("--remote-control --server --model acp-plus"));
+        assert!(interactive("--unknown=value ordinary"));
+        assert!(interactive("-- --print"));
+        assert!(!interactive("-- --print agentview"));
         assert!(!interactive("--model x --hub=True"));
     }
 
@@ -726,7 +720,7 @@ mod tests {
             b"agy\0--model\0sample\0--settings\0{}\0--conversation\0main\0",
             b"agy\0--dangerously-skip-permissions\0--conversation=main\0",
             b"agy\0--unknown\0sample\0--other=value\0--settings={}\0--model=abc\0",
-            b"agy\0-i\0agentview\0--remote-control\0--print-timeout=3\0",
+            b"agy\0-i\0sample\0--remote-control\0--print-timeout=3\0",
             b"agy\0--hub=false\0--remote-agent=0\0--\0--print\0",
         ] {
             assert!(interactive_agy(argv), "{argv:?}");

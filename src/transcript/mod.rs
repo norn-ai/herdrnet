@@ -23,6 +23,8 @@ pub(crate) fn recovery(reason: &str) -> &'static str {
         "checking"
         | "awaiting_records"
         | "awaiting_metadata"
+        | "agy_help_unavailable"
+        | "agy_launch_excluded"
         | "ownership_unverified"
         | "source_changed"
         | "writer_conflict"

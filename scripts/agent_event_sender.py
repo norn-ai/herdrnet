@@ -48,17 +48,26 @@ def validate(event):
     ids = {"session_id", "turn_id", "id", "log_id"}
     actions = {"request_open", "request_withdraw", "tool_start", "tool_success",
                "tool_failure", "completed", "cancelled"}
-    if event.get("action") not in actions:
+    if (not isinstance(event, dict) or not isinstance(event.get("action"), str)
+            or event["action"] not in actions):
         raise ValueError("unsupported phase")
     fields = ids | {"action"}
     if event["action"].startswith("request_"):
         fields.add("request_id")
-        if type(event.get("request_id")) is not int or event["request_id"] <= 0:
+        if type(event.get("request_id")) is not int or not 0 < event["request_id"] < 2**64:
             raise ValueError("missing waiting connection")
     if set(event) != fields or any(not isinstance(event[k], str) or
                                    not re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", event[k])
                                    for k in ids):
         raise ValueError("invalid integration metadata")
+
+
+class InvalidPending(ValueError):
+    """Keep damaged files in place. Only the sender lock holder reports them."""
+
+    def __init__(self, paths):
+        self.paths = paths
+        super().__init__(f"{len(paths)} damaged or unsafe pending event(s), retained for review")
 
 
 class Outbox:
@@ -96,6 +105,17 @@ class Outbox:
         finally:
             os.close(fd)
 
+    @staticmethod
+    def pending_bytes(path):
+        meta = path.lstat()
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
+                or meta.st_mode & 0o077):
+            raise ValueError("unsafe pending event")
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != path.stem:
+            raise ValueError("damaged pending event")
+        return data
+
     def put(self, event):
         validate(event)
         data = json.dumps(event, sort_keys=True).encode()
@@ -105,10 +125,17 @@ class Outbox:
                 tmp.write(data)
                 tmp.flush()
                 os.fsync(tmp.fileno())
+            pending = self.root / (name + ".json")
             try:
-                os.link(tmp.name, self.root / (name + ".json"))
+                os.link(tmp.name, pending)
             except FileExistsError:
-                pass
+                try:
+                    if self.pending_bytes(pending) != data:
+                        raise ValueError("conflicting pending event")
+                except FileNotFoundError:
+                    # The sender consumed the duplicate while we checked it.
+                    # Other publishers are excluded until the directory sync.
+                    os.link(tmp.name, pending)
             finally:
                 os.unlink(tmp.name)
             self.sync(self.root)
@@ -123,7 +150,17 @@ class Outbox:
                 return 0  # The current sender owns the queue.
             failures = 0
             while True:
-                if self.flush():
+                try:
+                    complete = self.flush()
+                except InvalidPending as error:
+                    # Hooks that published during this pass relied on us to
+                    # deliver their new files before releasing the sender lock.
+                    with self.publishing():
+                        if any(path not in error.paths for path in self.root.glob("*.json")):
+                            continue
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                        raise
+                if complete:
                     with self.publishing():
                         # Release while publication is excluded so a new
                         # enqueue cannot miss the last empty-queue check.
@@ -142,15 +179,14 @@ class Outbox:
         # syncing. Release the short publication lock before any socket I/O.
         with self.publishing():
             pending = sorted(self.root.glob("*.json"), key=lambda p: p.lstat().st_mtime_ns)
+        invalid = set()
         for path in pending:
-            meta = path.lstat()
-            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_mode & 0o077:
-                raise ValueError("unsafe pending event")
-            data = path.read_bytes()
-            if hashlib.sha256(data).hexdigest() != path.stem:
-                raise ValueError("damaged pending event")
-            event = json.loads(data)
-            validate(event)
+            try:
+                event = json.loads(self.pending_bytes(path))
+                validate(event)
+            except (OSError, ValueError, RecursionError):
+                invalid.add(path)
+                continue
             try:
                 response = request(self.address, dict(event, version=1))
             except (OSError, json.JSONDecodeError):
@@ -180,6 +216,8 @@ class Outbox:
                 return False
             path.unlink()
             self.sync(self.root)
+        if invalid:
+            raise InvalidPending(invalid)
         return True
 
 

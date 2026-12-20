@@ -94,10 +94,12 @@ class Sender(unittest.TestCase):
             with self.assertRaises(ValueError):
                 queue.flush()
             path.rmdir()
-            path.write_bytes(b"{}")
+            # Valid metadata with a different digest must fail on the digest alone.
+            path.write_text(json.dumps(dict(event, id="other")))
             path.chmod(0o600)
-            with self.assertRaisesRegex(ValueError, "damaged"):
+            with patch.object(sender, "request") as send, self.assertRaisesRegex(ValueError, "damaged"):
                 queue.flush()
+            send.assert_not_called()
             path.write_text(json.dumps(dict(event, body="private")))
             path.rename(root / (sender.hashlib.sha256(path.read_bytes()).hexdigest() + ".json"))
             with self.assertRaises(ValueError):
@@ -326,3 +328,68 @@ class Sender(unittest.TestCase):
                 self.assertEqual(box.deliver(), 0)
             self.assertEqual(seen, list("012345"))
             self.assertFalse(list(box.root.glob("*.json")))
+
+    def test_corrupt_local_file_never_blocks_followers_or_concurrent_arrivals(self):
+        for damage in ("digest", "json", "metadata", "permissions", "oversized_id"):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory() as d:
+                box = sender.Outbox(d, "/synthetic")
+                event = dict(log_id="log", turn_id="t", id="first", session_id="s", action="completed")
+                data = {
+                    "digest": json.dumps(dict(event, id="wrong-digest")).encode(),
+                    "json": b"{",
+                    "metadata": b'{"action":[]}',
+                    "permissions": json.dumps(dict(event, id="unsafe")).encode(),
+                    "oversized_id": json.dumps(dict(event, action="request_open", request_id=2**64)).encode(),
+                }[damage]
+                digest = sender.hashlib.sha256(data).hexdigest()
+                bad = box.root / (("0"*64 if damage=="digest" else digest)+".json")
+                bad.write_bytes(data)
+                bad.chmod(0o644 if damage == "permissions" else 0o600)
+                os.utime(bad, (1, 1))
+                box.put(event)
+                seen = []
+
+                def send(_, params):
+                    seen.append(params["id"])
+                    if len(seen) == 1:
+                        box.put(dict(event, id="next"))
+                    receipt = dict(status="saved", log_id="log", action="completed", seq=len(seen))
+                    return {"result": {"stream": receipt}}
+
+                with patch.object(sender, "request", side_effect=send), self.assertRaises(ValueError):
+                    box.deliver()
+                self.assertEqual(seen, ["first", "next"])
+                self.assertEqual(list(box.root.glob("*.json")), [bad])
+                self.assertEqual(bad.read_bytes(), data)
+
+    def test_existing_damaged_file_cannot_count_as_durable_publication(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = sender.Outbox(d, "/synthetic")
+            event = dict(log_id="a", turn_id="b", id="c", session_id="s", action="completed")
+            box.put(event)
+            box.put(event)
+            original, = box.root.glob("*.json")
+            original.write_bytes(b"damaged")
+            with self.assertRaises(ValueError):
+                box.put(event)
+            self.assertEqual(original.read_bytes(), b"damaged")
+
+    def test_disappearing_duplicate_is_published_again(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = sender.Outbox(d, "/synthetic")
+            event = dict(log_id="a", turn_id="b", id="c", session_id="s", action="completed")
+            box.put(event)
+            original, = box.root.glob("*.json")
+            link = os.link
+
+            def race(source, dest):
+                try:
+                    link(source, dest)
+                except FileExistsError:
+                    original.unlink()
+                    raise
+
+            with patch.object(os, "link", race):
+                box.put(event)
+            self.assertTrue(original.is_file())
+            self.assertEqual(json.loads(original.read_bytes()), event)

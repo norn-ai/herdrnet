@@ -717,11 +717,22 @@ fn measure_transcript_owner_checks() {
         );
         Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
     }
-    for cli in ["agy", "claude", "codex"] {
+    for (agy, claude, codex) in [
+        (1, 0, 0),
+        (15, 0, 0),
+        (40, 0, 0),
+        (0, 1, 0),
+        (0, 15, 0),
+        (0, 40, 0),
+        (0, 0, 1),
+        (0, 0, 15),
+        (0, 0, 40),
+        (5, 3, 2),
+    ] {
         let home = Home::new();
         let mut writers = Vec::new();
-        for count in [1, 15, 40] {
-            while writers.len() < count {
+        for (cli, count) in [("agy", agy), ("claude", claude), ("codex", codex)] {
+            for _ in 0..count {
                 let id = format!("sample-{}", writers.len());
                 let mut command = Command::new("cat");
                 command.stdin(Stdio::piped());
@@ -750,31 +761,37 @@ fn measure_transcript_owner_checks() {
                 let child = command.spawn().unwrap();
                 let pid = child.id();
                 if cli == "claude" {
+                    let registration = serde_json::json!({
+                        "pid":pid,"sessionId":id,"procStart":birth(pid).unwrap().to_string(),
+                        "cwd":"/example","kind":"interactive","entrypoint":"cli"
+                    })
+                    .to_string();
                     fs::write(
                         home.path(&format!(".claude/sessions/{pid}.json")),
-                        serde_json::json!({
-                            "pid":pid,"sessionId":id,"procStart":birth(pid).unwrap().to_string(),
-                            "cwd":"/example","kind":"interactive","entrypoint":"cli"
-                        })
-                        .to_string(),
+                        format!("{registration:<692}"),
                     )
                     .unwrap();
                 }
-                writers.push((child, id));
+                writers.push((child, id, cli));
             }
+        }
+        for interval in [1, 8] {
             let mut local = Duration::ZERO;
             let mut conflicts = Duration::ZERO;
             let cpu = thread_cpu();
             let start = Instant::now();
-            for _ in 0..100 {
+            for round in 0..80 {
                 let checks = WriterChecks::default();
-                for (child, id) in &writers {
+                for (child, id, cli) in &writers {
                     let pid = child.id();
                     let t = Instant::now();
                     let (owner, _file) =
                         verify_owner(&home.0, cli, id, &checks, || Some((pid, birth(pid)?)))
                             .unwrap();
                     local += t.elapsed();
+                    if round % interval != 0 {
+                        continue;
+                    }
                     let t = Instant::now();
                     checks
                         .verify_in(cli, id, owner, || Some(home.0.clone()))
@@ -783,11 +800,11 @@ fn measure_transcript_owner_checks() {
                 }
             }
             eprintln!(
-                "{cli} {count} writers: {:?} per sweep, local {:?}, conflicts {:?}, thread CPU {:?}",
-                start.elapsed() / 100, local / 100, conflicts / 100, (thread_cpu()-cpu)/100
+                "agy={agy} claude={claude} codex={codex} interval={interval}: {:?} per sweep, local {:?}, conflicts {:?}, thread CPU {:?}",
+                start.elapsed() / 80, local / 80, conflicts / 80, (thread_cpu()-cpu)/80
             );
         }
-        for (mut child, _) in writers {
+        for (mut child, _, _) in writers {
             assert!(child.wait().unwrap().success());
         }
     }

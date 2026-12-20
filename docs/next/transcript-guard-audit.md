@@ -1,6 +1,6 @@
 # Transcript privacy and ownership mutation audit
 
-The Linux audit covered 279 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
+The Linux audit covered 298 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
 
 Run the baseline with inherited HERDR_* variables unset.
 
@@ -12,7 +12,7 @@ For each row, remove the indicated predicate or bypass only its rejection path i
 
 The audit compiled the Linux and parser variants separately using the production modules and their focused tests. The application variants used copies of the affected functions in a separate test binary, selecting one changed body per process. The final suite ran against the normal checkout. An initial malformed JSON substitution produced the same invalid-record error via the object check. M17 instead skipped the invalid line to exercise the actual failure boundary.
 
-The ownership fixtures use a real foreground PTY, real descriptors and Linux locks. A supplied expected UID avoids requiring a privileged ownership change. Controlled observations simulate PID reuse and foreground replacement between checks. The conflict tests use concurrent Linux processes and synthetic Claude registrations. They cover other writers visible at the time of inspection. They cannot prove absence of an unobservable writer or one active only between polls.
+The ownership fixtures use a real foreground PTY, real descriptors and Linux locks. A supplied expected UID avoids requiring a privileged ownership change. Controlled observations simulate PID reuse and foreground replacement between checks. The conflict tests use concurrent Linux processes and synthetic Claude registrations. They cover other writers visible at the time of inspection. They cannot prove absence of an unobservable writer or one active only between conflict samples.
 
 A skipped internal block must leave the reader usable. The tests check pause reasons as well as event contents. C24–C26 distinguish an intentional skip from a parser error. C41 additionally tests accidental publication. C06 and C07 use a well-formed interruption between pending text and matching tool evidence.
 
@@ -76,6 +76,16 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | A54 | Report a missing first file as a lost source | `idle_stream_is_visible_without_a_failure_and_starts_grace_on_first_record` |
 | A55 | Remove the reader readiness classification from the poll | `empty_file_then_unverified_record_then_valid_input_keeps_one_reader` |
 | A56 | Relabel failed ownership as a missing source | `idle_stream_is_visible_without_a_failure_and_starts_grace_on_first_record` |
+| A57 | Start a new conflict round every tick | `conflict_rounds_share_only_the_deadline` |
+| A58 | Never renew the conflict round | `conflict_rounds_share_only_the_deadline` |
+| A59 | Defer agy despite its exclusive lock | `only_fresh_conflict_checks_admit_reads_but_identity_is_always_checked` |
+| A60 | Read again in the same round | `only_fresh_conflict_checks_admit_reads_but_identity_is_always_checked` |
+| A61 | Forget the last checked round | `only_fresh_conflict_checks_admit_reads_but_identity_is_always_checked` |
+| A62 | Reuse a previous round after ownership loss | `only_fresh_conflict_checks_admit_reads_but_identity_is_always_checked` |
+| A63 | Release a held final on an ownership-only tick | `ownership_only_tick_keeps_final_staged` |
+| A64 | Omit the deferred publication marker | `only_fresh_conflict_checks_admit_reads_but_identity_is_always_checked` |
+| A65 | Skip all subsequent rounds after the first check | `only_fresh_conflict_checks_admit_reads_but_identity_is_always_checked` |
+| A66 | Reuse the old round after a different inode appeared | `only_fresh_conflict_checks_admit_reads_but_identity_is_always_checked` |
 
 ## Linux process and file ownership
 
@@ -108,10 +118,10 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | L25 | Start at byte zero | `lock_requires_writable_exclusive_whole_file_and_exact_owner` |
 | L26 | Range covers EOF | `lock_requires_writable_exclusive_whole_file_and_exact_owner` |
 | L27 | Remove the complete lock predicate at the call site | `agy_path_checks_real_process_descriptor_and_lock` |
-| L28 | Allowed agy options | `agy_mode_must_be_a_verified_interactive_launch` |
-| L29 | Nonempty option value | `agy_mode_must_be_a_verified_interactive_launch` |
-| L30 | Reject a flag as an option value | `agy_mode_must_be_a_verified_interactive_launch` |
-| L31 | Nonempty argv[0] | `agy_path_checks_real_process_descriptor_and_lock` |
+| L28 | Reject noninteractive -p | `agy_mode_must_be_a_verified_interactive_launch` |
+| L29 | Reject --print | `agy_mode_must_be_a_verified_interactive_launch` |
+| L30 | Reject --prompt | `agy_mode_must_be_a_verified_interactive_launch` |
+| L31 | Nonempty argv[0] | `agy_mode_must_be_a_verified_interactive_launch` |
 | L32 | Codex session directory and filename | `owned_transcript_reads_foreground_writer` |
 | L33 | Codex writable descriptor | `writable_file_only_and_never_follow_a_replaced_path` |
 | L34 | Codex regular target | `descriptor_must_still_match_a_canonical_regular_file` |
@@ -122,7 +132,7 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | L39 | Codex rollout prefix | `codex_file_identity_and_path_are_independent` |
 | L40 | Codex exact native ID and suffix | `codex_file_identity_and_path_are_independent` |
 | L41 | NUL-terminated agy argv | `agy_mode_must_be_a_verified_interactive_launch` |
-| L42 | Required agy option argument | `agy_mode_must_be_a_verified_interactive_launch` |
+| L42 | Reject web server mode --hub | `agy_mode_must_be_a_verified_interactive_launch` |
 | L43 | Substitute the current process for foreground lookup | `owned_transcript_reads_foreground_writer` |
 | L44 | Bypass Claude concurrent writer check | `claude_conflict_needs_another_live_registration_for_same_session` |
 | L45 | Match registry PID to filename | `claude_conflict_needs_another_live_registration_for_same_session` |
@@ -161,6 +171,15 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | L78 | Treat unrelated filenames as rollout candidates | `missing_rollout_never_authorizes_or_hides_an_existing_unowned_file` |
 | L79 | Use any rollout as evidence for this session | `missing_rollout_never_authorizes_or_hides_an_existing_unowned_file` |
 | L80 | Rebuild the absence index for every pane in the same poll | `missing_rollout_never_authorizes_or_hides_an_existing_unowned_file` |
+| L81 | Reject --remote-agent | `agy_mode_must_be_a_verified_interactive_launch` |
+| L82 | Reject acp protocol sessions | `agy_mode_must_be_a_verified_interactive_launch` |
+| L83 | Reject the multi-conversation agentview | `agy_mode_must_be_a_verified_interactive_launch` |
+| L84 | Recognize noninteractive modes with equals syntax | `agy_mode_must_be_a_verified_interactive_launch` |
+| L85 | Buffer Claude registrations | `claude_registration_buffers_small_reads` |
+| L86 | Misinterpret an option value as a subcommand | `agy_mode_must_be_a_verified_interactive_launch` |
+| L87 | Parse literal arguments beyond -- as flags | `agy_mode_must_be_a_verified_interactive_launch` |
+| L88 | Treat disabled web or remote modes as enabled | `agy_mode_must_be_a_verified_interactive_launch` |
+| L89 | Skip resolving the home alias before indexing Claude registrations | `claude_snapshot_is_shared_across_workers_and_refreshed_next_poll` |
 
 ## Claude and shared explicit input handling
 

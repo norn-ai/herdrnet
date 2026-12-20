@@ -41,12 +41,16 @@ fn matches(path: &Path, home: &Path, cli: &str, id: &str) -> bool {
     }
 }
 
+fn read_registration(registry: impl Read) -> Option<serde_json::Value> {
+    serde_json::from_reader(std::io::BufReader::new(registry.take(65536))).ok()
+}
+
 // Claude closes the transcript between writes. Its interactive session
 // registry binds the foreground PID and kernel start ticks to the session.
 fn claude_path(home: &Path, pid: u32, born: u64, id: &str) -> Option<PathBuf> {
     let path = home.join(format!(".claude/sessions/{pid}.json"));
     let (registry, _) = open_regular(&path)?;
-    let row: serde_json::Value = serde_json::from_reader(registry.take(65536)).ok()?;
+    let row = read_registration(registry)?;
     if row["pid"] != pid
         || row["procStart"].as_str()?.parse::<u64>().ok()? != born
         || row["sessionId"] != id
@@ -503,7 +507,7 @@ fn claude_index(home: &Path) -> Option<ClaudeIndex> {
 fn claude_registration(path: &Path, pid: u32) -> Option<(u64, String)> {
     let start = birth(pid)?;
     let (registry, _) = open_regular(path)?;
-    let row: serde_json::Value = serde_json::from_reader(registry.take(65536)).ok()?;
+    let row = read_registration(registry)?;
     if row["pid"] != pid || row["procStart"].as_str()?.parse::<u64>().ok()? != start {
         return None;
     }
@@ -565,6 +569,26 @@ mod tests {
         ] {
             assert!(!interactive_agy(argv), "{argv:?}");
         }
+    }
+
+    #[test]
+    fn claude_registration_buffers_small_reads() {
+        struct Counted {
+            bytes: std::io::Cursor<Vec<u8>>,
+            calls: usize,
+        }
+        impl Read for Counted {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                self.bytes.read(buf)
+            }
+        }
+        let mut input = Counted {
+            bytes: std::io::Cursor::new(format!("{:<692}", "{}").into_bytes()),
+            calls: 0,
+        };
+        assert!(read_registration(&mut input).is_some());
+        assert_eq!(input.calls, 2); // one payload read and EOF
     }
 
     #[test]

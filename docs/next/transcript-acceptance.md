@@ -9,7 +9,49 @@ cargo test --locked --bin herdr -- transcript agent_replies_clear_when_the_sessi
 
 ## Ownership cost per poll
 
-The Linux test averages 100 sequential sweeps in a debug build for each CLI and writer count. Each synthetic pane has its own writer process, session and default file layout. The fixture supplies a known PID in place of the foreground PTY lookup. It uses real process start ticks, files, locks and descriptors. Each sweep starts with a fresh writer snapshot. Timings exclude transcript parsing, worker scheduling and API serialization. There is no timing threshold.
+### Current measurements
+
+The debug test averages 80 sequential polls with real descriptors, locks, processes and 692-byte synthetic Claude registrations. It supplies the writer PID in place of a foreground PTY lookup. Interval 1 forces all checks every poll. Interval 8 checks local ownership on every poll and consults the shared writer indexes once per eight polls. Each poll gets a fresh lazy index. Timings cover all writers together and exclude parsing transcript records, scheduling workers and serving the API. There is no timing threshold.
+
+| Writers | Full poll ms | Interval 8 mean ms | Interval 8 thread CPU ms |
+| --- | ---: | ---: | ---: |
+| Claude 1 | 0.153 | 0.099 | 0.099 |
+| Claude 15 | 2.124 | 1.440 | 1.435 |
+| Claude 40 | 5.725 | 4.041 | 4.023 |
+| Codex 1 | 7.158 | 0.944 | 0.926 |
+| Codex 15 | 6.462 | 2.023 | 1.992 |
+| Codex 40 | 8.912 | 3.333 | 3.293 |
+| agy 1 | 0.077 | 0.072 | 0.072 |
+| agy 15 | 1.073 | 1.063 | 1.055 |
+| agy 40 | 2.867 | 2.944 | 2.914 |
+| Codex 2, Claude 3, agy 5 | 5.511 | 1.388 | 1.366 |
+
+A separate read-only run used ten live foreground processes in that same mix, including two agy processes with automatic permission approval, one also using `--conversation=ID`. All ten passed. The probe called `owned_transcript` and `WriterChecks::verify` without reading transcript bodies. Both builds used the corrected agy mode check and canonical home directory so both measured all ten owners and all three Claude registrations. Each row averages 80 sequential polls. CPU share is thread CPU time divided by the 250 ms poll interval.
+
+| Live mix | Local ms | Claude index ms | Codex index ms | Wall ms | CPU ms | One core |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Unbuffered, full checks | 2.220 | 0.635 | 3.931 | 6.801 | 6.712 | 2.68% |
+| Buffered, full checks | 1.780 | 0.217 | 3.958 | 5.970 | 5.884 | 2.35% |
+| Buffered, local only | 1.629 | 0 | 0 | 1.630 | 1.623 | 0.65% |
+| Buffered, interval 8 | 1.701 | 0.026 | 0.498 | 2.227 | 2.209 | 0.88% |
+
+The earlier 6.430 ms result below used short registrations. Repeating the unbuffered test on `a1d8a19e` with 692 bytes and 15 Claude writers took 7.274 ms with one shared index (3.284 ms for conflicts). Moving `WriterChecks::default()` inside the pane loop took 53.505 ms (49.323 ms for conflicts). That reproduces quadratic growth under separate indexes. Production shares one index across the poll. The external 41 ms observation lacks an identical harness for comparison. The unbuffered synthetic mixed run took 8.648 ms. Visible descriptor counts change the Codex scan time even at fixed pane counts.
+
+Both registration paths now buffer reads under the same 64 KiB bound. A 692-byte fixture takes two underlying reads including EOF, down from 693. Resolve HOME before indexing, as in local ownership validation. Otherwise an aliased home makes every registration fail the canonical file check. The shared-index test uses an aliased home and two live owners of one session.
+
+### Sampling and publication
+
+The normal 250 ms poll revalidates foreground identity and file ownership. agy has an exclusive lock and needs no global scan. Claude and Codex use a common monotonic two-second interval, cutting steady-state global scans by a factor of eight. Persistent writers remain visible at the next sample. A worker that missed a deadline checks on its next available poll. First binding, recovery after losing ownership and exit drains also check immediately. No index survives its poll. After a conflict the existing turn isolation rules apply.
+
+New Claude and Codex bytes and held replies wait for a fresh conflict check. This can add up to about two seconds before the next read under normal polling, plus worker and publication time. A writer entirely between samples can escape detection. The wider window is the cost of scanning less often.
+
+### agy launch modes
+
+The session ID and exclusive presence lock establish ownership independently of optional arguments. Accept unknown options, permission settings and both argument forms. Exclude `-p`, `--print` and `--prompt` for noninteractive output, `--hub` for a web UI, `--remote-agent` for remote execution, `acp` for the protocol server and `agentview` for a view spanning conversations. The latter two are subcommands. See `excluded_launch_modes` in the capability response.
+
+### Historical baseline
+
+The original Linux test averages 100 sequential sweeps in a debug build for each CLI and writer count. Each synthetic pane has its own writer process, session and default file layout. The fixture supplies a known PID in place of the foreground PTY lookup. It uses real process start ticks, files, locks and descriptors. Each sweep starts with a fresh writer snapshot. Timings exclude transcript parsing, worker scheduling and API serialization. There is no timing threshold.
 
 Mean elapsed milliseconds for **all writers together** on the review host, with one shared snapshot per poll:
 
@@ -34,7 +76,7 @@ For the baseline, we ran the same timing loop on `2301e1e4` before changing the 
 
 With P checked panes and R registration entries, the old conflict detector visited P × R entries per sweep. With 40 distinct live sessions it visited 1,600 entries and opened 1,560 other registrations. It skipped the caller's own entry after checking start ticks. The new detector visits 40 entries once, then performs 40 session lookups. Expected work is O(R + P). The single-writer case costs slightly more because the shared index includes the first caller. This lets each worker exclude only its own PID and start ticks. The per-pane ownership check still reads its own registration independently.
 
-The first Claude worker builds the index lazily. Live reads and exit drains launched in the same poll share it. A fresh poll observes registrations again, including after a failed scan. The test `claude_snapshot_is_shared_across_workers_and_refreshed_next_poll` checks one initialization across simultaneous readers, conflicts for both owners, unrelated sessions and recovery after one writer exits.
+The first Claude worker builds the index lazily. Live reads and exit drains launched in the same poll share it. The next scheduled sample observes registrations again, including after a failed scan. The test `claude_snapshot_is_shared_across_workers_and_refreshed_next_poll` checks one initialization across simultaneous readers, conflicts for both owners, unrelated sessions and recovery after one writer exits.
 
 Codex shares a lazy index of visible regular file descriptors within each sweep. Cost depends on host process and descriptor counts. Linux permissions can hide descriptors. A writer active entirely between samples can escape detection. On detected contention, discard staged output and skip the disputed range through the first clean snapshot. Require a new explicit input or verified task start before resuming.
 

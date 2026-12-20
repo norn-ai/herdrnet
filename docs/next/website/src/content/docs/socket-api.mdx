@@ -1019,6 +1019,8 @@ For Claude and agy, `complete_paused=status_evidence_and_transcript_drain_pendin
 
 On Linux, the pane agent must match the hook. Codex checks the hook session ID against thread metadata. Claude matches the foreground PID, start ticks and session ID in its interactive registry, then checks the transcript session ID. agy requires a writable descriptor and exclusive lock on the session presence file. Its transcript path carries the session ID because individual rows omit it. `excluded_launch_modes` lists agy modes that cannot identify one local interactive conversation. Other flags and both `--flag value` and `--flag=value` are accepted.
 
+Ownership checks normally run every 250 ms. Claude and Codex read new records after a fresh writer check every two seconds, also on first binding, recovery of ownership and exit. agy checks the exclusive lock on every poll. A competing writer that disappears between checks may go undetected.
+
 Each entry in `integrations` reports `owner_evidence` and lists affected terminals, reasons and recovery in `failures`. The nullable `active[].cli_version` is diagnostic only. Compatible CLI upgrades require no server restart.
 
 Preflight should check `integrations[cli].failures` for the target terminal. A verified lookup with no transcript yet, an empty file or an unfinished first JSONL record gives `paused: awaiting_records` and `recovery: retry`. This state has no deadline and is absent from `failures`. It ends when a complete record arrives. A previously bound file disappearing, failed ownership checks and explicit parser errors still report failures.

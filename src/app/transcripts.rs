@@ -16,6 +16,7 @@ use std::{
 };
 
 const CACHE_BYTES: usize = 1024 * 1024;
+const CONFLICT_INTERVAL: Duration = Duration::from_secs(2);
 const CLOSED_STREAMS: usize = 16;
 // Forty nominal polling intervals, or two full checking/metadata cycles.
 // These are reporting thresholds only. Never stop the worker or reset its cursor.
@@ -40,6 +41,7 @@ fn generation() -> String {
 pub(super) struct Feeds {
     registered: HashSet<TerminalId>,
     next: Option<Instant>,
+    conflict_round: Option<Instant>,
     live: HashMap<TerminalId, Feed>,
     exited: VecDeque<Feed>,
     retiring: Vec<Feed>,
@@ -72,8 +74,26 @@ impl Binding {
     }
 }
 
+// Workers share indexes only within one poll. The round identifies
+// which feeds still need a sample, even if a worker missed a tick.
+struct Sweep {
+    round: Instant,
+    writers: platform::WriterChecks,
+}
+
+impl Sweep {
+    fn new(round: Instant) -> Self {
+        Self {
+            round,
+            writers: Default::default(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Scan {
+    checked_round: Option<Instant>,
+    deferred: bool,
     file: Option<std::fs::File>,
     replaced: bool,
     contested: bool,
@@ -116,20 +136,16 @@ impl Scan {
         })
     }
 
-    fn run(
-        &mut self,
-        b: &Binding,
-        waiting: bool,
-        background: bool,
-        writers: &platform::WriterChecks,
-    ) {
-        match platform::owned_transcript(b.child, &b.cli, &b.session, writers) {
-            Ok((owner, file)) => self.read_verified(b, owner, file, waiting, background, writers),
+    fn run(&mut self, b: &Binding, waiting: bool, background: bool, sweep: &Sweep) {
+        match platform::owned_transcript(b.child, &b.cli, &b.session, &sweep.writers) {
+            Ok((owner, file)) => self.read_verified(b, owner, file, waiting, background, sweep),
             Err(reason) => self.source_error(reason),
         }
     }
 
     fn source_error(&mut self, reason: &'static str) {
+        self.deferred = false;
+        self.checked_round = None;
         self.error = Some(if reason == "awaiting_records" && self.owner.is_some() {
             "source_changed"
         } else {
@@ -143,20 +159,28 @@ impl Scan {
         file: std::fs::File,
         waiting: bool,
         background: bool,
-        writers: &platform::WriterChecks,
+        sweep: &Sweep,
     ) {
+        self.deferred = false;
         if let Some(previous) = self.owner {
             if (previous.pid, previous.born) != (owner.pid, owner.born) {
                 // Retire the original generation before polling its replacement.
                 self.replaced = true;
                 return;
             } else if previous != owner {
-                self.error = Some("source_changed");
+                self.source_error("source_changed");
                 return;
             }
         }
+        // Keep validating process and inode every tick. Never consume new
+        // bytes using the previous conflict result. agy has a local flock.
+        if b.cli != "agy" && self.checked_round == Some(sweep.round) {
+            self.deferred = true;
+            return;
+        }
+        self.checked_round = Some(sweep.round);
         self.owner = Some(owner);
-        if let Err(reason) = self.check_writer(b, owner, writers) {
+        if let Err(reason) = self.check_writer(b, owner, &sweep.writers) {
             self.error = Some(reason);
             self.file = Some(file);
             return;
@@ -349,13 +373,7 @@ impl Feed {
         self.cache(event);
     }
 
-    fn poll(
-        &mut self,
-        waiting: bool,
-        background: bool,
-        blocked: bool,
-        writers: Arc<platform::WriterChecks>,
-    ) {
+    fn poll(&mut self, waiting: bool, background: bool, blocked: bool, sweep: Arc<Sweep>) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(mut scan) => {
@@ -364,12 +382,16 @@ impl Feed {
                         self.scan = Some(scan);
                         return;
                     }
-                    if scan.error.is_none() {
-                        if let Some(reader) = &mut scan.reader {
-                            reader.confirm_blocked(scan.blocked && blocked && !waiting);
+                    if scan.deferred {
+                        self.scan = Some(scan);
+                    } else {
+                        if scan.error.is_none() {
+                            if let Some(reader) = &mut scan.reader {
+                                reader.confirm_blocked(scan.blocked && blocked && !waiting);
+                            }
                         }
+                        self.accept(scan, waiting || background);
                     }
-                    self.accept(scan, waiting || background);
                 }
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => self.transition(Some("reader_failed")),
@@ -393,13 +415,13 @@ impl Feed {
         self.pending = Some(rx);
         tokio::task::spawn_blocking(move || {
             scan.blocked = blocked && !waiting;
-            scan.run(&b, waiting, background, &writers);
+            scan.run(&b, waiting, background, &sweep);
             let _ = tx.send(scan);
         });
     }
     // Wait for any outstanding ownership check without blocking the UI.
     // Only the worker touches the pinned file, never a newly resolved path.
-    fn retire(&mut self, writers: &Arc<platform::WriterChecks>) -> bool {
+    fn retire(&mut self, sweep: &Arc<Sweep>) -> bool {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(scan) => self.scan = Some(scan),
@@ -420,9 +442,9 @@ impl Feed {
         let binding = self.binding.clone();
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
-        let writers = Arc::clone(writers);
+        let sweep = Arc::clone(sweep);
         tokio::task::spawn_blocking(move || {
-            scan.error = scan.drain(&binding, &writers).err();
+            scan.error = scan.drain(&binding, &sweep.writers).err();
             let _ = tx.send(scan);
         });
         false
@@ -441,6 +463,14 @@ impl Feed {
 }
 
 impl Feeds {
+    fn sweep(&mut self, now: Instant) -> Arc<Sweep> {
+        let round = self.conflict_round.get_or_insert(now);
+        if now.saturating_duration_since(*round) >= CONFLICT_INTERVAL {
+            *round = now;
+        }
+        Arc::new(Sweep::new(*round))
+    }
+
     pub(super) fn register(&mut self, id: TerminalId) {
         self.registered.insert(id);
         self.wake();
@@ -464,10 +494,10 @@ impl Feeds {
         Some(status)
     }
 
-    fn reap(&mut self, writers: &Arc<platform::WriterChecks>) {
+    fn reap(&mut self, sweep: &Arc<Sweep>) {
         let mut i = 0;
         while i < self.retiring.len() {
-            if !self.retiring[i].retire(writers) {
+            if !self.retiring[i].retire(sweep) {
                 i += 1;
                 continue;
             }
@@ -549,8 +579,8 @@ impl App {
         }
         self.transcripts.next = Some(now + Duration::from_millis(250));
         let feeds = &mut self.transcripts;
-        let writers = Arc::new(platform::WriterChecks::default());
-        feeds.reap(&writers);
+        let sweep = feeds.sweep(now);
+        feeds.reap(&sweep);
         feeds
             .registered
             .retain(|id| self.state.terminals.contains_key(id));
@@ -599,7 +629,7 @@ impl App {
                 !t.agent_requests().is_empty(),
                 t.pending_background_work_active(),
                 t.state == crate::detect::AgentState::Blocked,
-                Arc::clone(&writers),
+                Arc::clone(&sweep),
             );
         }
     }
@@ -1024,7 +1054,7 @@ mod tests {
             app.transcripts.live.insert(id.clone(), feed);
             app.terminal_runtimes.remove(&id);
             app.poll_transcripts(Instant::now());
-            app.transcripts.reap(&Arc::default());
+            app.transcripts.reap(&Arc::new(Sweep::new(Instant::now())));
             assert_eq!(app.transcripts.retiring.len(), 1);
             assert!(app.transcripts.exited.is_empty());
             if !held {
@@ -1046,7 +1076,7 @@ mod tests {
                 .is_ok());
             tokio::time::timeout(Duration::from_secs(5), async {
                 while app.transcripts.exited.is_empty() {
-                    app.transcripts.reap(&Arc::default());
+                    app.transcripts.reap(&Arc::new(Sweep::new(Instant::now())));
                     tokio::task::yield_now().await;
                 }
             })
@@ -1090,7 +1120,7 @@ mod tests {
         assert!(!app.transcripts.live.contains_key(&id));
         tokio::time::timeout(Duration::from_secs(5), async {
             while app.transcripts.exited.is_empty() {
-                app.transcripts.reap(&Arc::default());
+                app.transcripts.reap(&Arc::new(Sweep::new(Instant::now())));
                 tokio::task::yield_now().await;
             }
         })
@@ -1116,13 +1146,93 @@ mod tests {
         feed.scan = None;
         feed.pending = Some(mpsc::channel().1);
         app.transcripts.retiring.push(feed);
-        app.transcripts.reap(&Arc::default());
-        app.transcripts.reap(&Arc::default());
+        app.transcripts.reap(&Arc::new(Sweep::new(Instant::now())));
+        app.transcripts.reap(&Arc::new(Sweep::new(Instant::now())));
         let events = &app.transcripts.exited[0].events;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["type"], "exited");
         assert_eq!(events[0]["drain_error"], "reader_failed");
         assert_eq!(events[0]["drain_complete"], false);
+    }
+
+    #[test]
+    fn conflict_rounds_share_only_the_deadline() {
+        let mut feeds = Feeds::default();
+        let start = Instant::now();
+        let first = feeds.sweep(start);
+        for tick in 1..8 {
+            let next = feeds.sweep(start + Duration::from_millis(250 * tick));
+            assert_eq!(first.round, next.round);
+            assert!(!Arc::ptr_eq(&first, &next));
+        }
+        assert_ne!(
+            first.round,
+            feeds.sweep(start + Duration::from_secs(2)).round
+        );
+    }
+
+    #[tokio::test]
+    async fn ownership_only_tick_keeps_final_staged() {
+        let (app, id, _) = bound_app();
+        let b = Binding::current(&app.state.terminals[&id], 40000).unwrap();
+        let mut feed = Feed::new(id, b);
+        let mut reader = Reader::new("codex", "main", 0);
+        reader
+            .events
+            .push_back(json!({"phase":"final","text":"held"}));
+        let (tx, rx) = mpsc::channel();
+        tx.send(Scan {
+            deferred: true,
+            reader: Some(reader),
+            ..Default::default()
+        })
+        .unwrap();
+        feed.pending = Some(rx);
+        feed.retry_at = Some(Instant::now() + Duration::from_secs(60));
+        feed.poll(false, false, false, Arc::new(Sweep::new(Instant::now())));
+        assert!(feed.events.is_empty());
+        assert_eq!(feed.scan.unwrap().reader.unwrap().events.len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_fresh_conflict_checks_admit_reads_but_identity_is_always_checked() {
+        let start = Instant::now();
+        let owner = TranscriptOwner {
+            pid: std::process::id(),
+            born: 0,
+            since: 0,
+            device: 1,
+            inode: 1,
+        };
+        for cli in ["claude", "codex", "agy"] {
+            let b = Binding {
+                child: owner.pid,
+                epoch: 1,
+                cli: cli.into(),
+                session: generation(),
+            };
+            let mut scan = Scan::default();
+            let read = |scan: &mut Scan, identity, round| {
+                let file = std::fs::File::open("/dev/null").unwrap();
+                scan.read_verified(&b, identity, file, false, false, &Sweep::new(round));
+            };
+            read(&mut scan, owner, start);
+            assert!(scan.file.take().is_some());
+            read(&mut scan, owner, start);
+            assert_eq!(scan.file.take().is_some(), cli == "agy");
+            assert_eq!(scan.deferred, cli != "agy");
+            scan.source_error("ownership_unverified");
+            read(&mut scan, owner, start);
+            assert!(scan.file.take().is_some());
+            assert!(!scan.deferred);
+            read(&mut scan, TranscriptOwner { inode: 2, ..owner }, start);
+            assert_eq!(scan.error, Some("source_changed"));
+            read(&mut scan, owner, start);
+            assert!(scan.file.take().is_some());
+            read(&mut scan, owner, start + CONFLICT_INTERVAL);
+            assert!(scan.file.is_some());
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1159,7 +1269,7 @@ mod tests {
                     file.try_clone().unwrap(),
                     false,
                     false,
-                    &platform::WriterChecks::default(),
+                    &Sweep::new(Instant::now()),
                 );
                 assert_eq!(scan.error, Some("writer_conflict"));
             } else {
@@ -1181,14 +1291,7 @@ mod tests {
             scan.drain(&b, &platform::WriterChecks::default()),
             Err("writer_conflict")
         );
-        scan.read_verified(
-            &b,
-            owner,
-            file,
-            false,
-            false,
-            &platform::WriterChecks::default(),
-        );
+        scan.read_verified(&b, owner, file, false, false, &Sweep::new(Instant::now()));
         assert_eq!(scan.error, Some("waiting_for_clean_turn"));
         assert!(!scan.contested);
         scan.replaced = true;
@@ -1266,7 +1369,7 @@ mod tests {
             inode: 78,
         };
         let mut unavailable = Scan::default();
-        unavailable.run(&binding, false, false, &Default::default());
+        unavailable.run(&binding, false, false, &Sweep::new(Instant::now()));
         assert_eq!(unavailable.error, Some("ownership_unverified"));
         assert!(unavailable.reader.is_none());
         for (owner, replaced) in [
@@ -1286,7 +1389,14 @@ mod tests {
                 ..Default::default()
             };
             let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
-            scan.read_verified(&binding, owner, file, false, false, &Default::default());
+            scan.read_verified(
+                &binding,
+                owner,
+                file,
+                false,
+                false,
+                &Sweep::new(Instant::now()),
+            );
             assert_eq!(scan.replaced, replaced);
             assert_eq!(scan.error, (!replaced).then_some("source_changed"));
             assert!(scan.reader.is_none() && scan.file.is_none());

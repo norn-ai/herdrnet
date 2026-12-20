@@ -669,6 +669,8 @@ Claude 和 agy 的 `complete_paused=status_evidence_and_transcript_drain_pending
 
 Linux 要求 pane 的 Agent 种类与 hook 一致。Codex 将 hook 的会话 ID 与线程元数据核对。Claude 核对交互会话登记中的前台 PID、进程启动时钟和会话 ID，并核对记录中的会话 ID。agy 要求前台进程持有会话锁文件的可写描述符和排他锁。其记录行没有会话 ID，需核对记录路径中的 ID。`excluded_launch_modes` 列出无法对应单个本地交互会话的 agy 模式。其他参数均可使用，支持 `--flag value` 和 `--flag=value` 两种写法。
 
+正常情况下每 250 毫秒校验一次归属。Claude 和 Codex 每两秒检查一次并发写者，通过后才读取新记录。首次绑定、归属恢复和退出补读时也会检查。agy 每轮检查排他锁。仅在两次检查之间出现的并发写者可能无法发现。
+
 `integrations` 按 CLI 列出归属依据 `owner_evidence`，并在 `failures` 中列出受影响的终端、原因和恢复方式。`active[].cli_version` 可为空，仅用于诊断。兼容的 CLI 升级无需重启服务。
 
 预检应检查 `integrations[cli].failures` 中目标终端的条目。确认记录文件尚未创建、文件为空或首条 JSONL 记录尚未写完时，流显示 `paused: awaiting_records` 和 `recovery: retry`。这个状态没有时限，也不进 `failures`。首条完整记录到达后退出该状态。已绑定文件消失、归属校验失败和明确的解析错误仍会报告故障。

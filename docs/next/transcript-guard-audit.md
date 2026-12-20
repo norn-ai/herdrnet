@@ -865,7 +865,7 @@ All 33 Rust and 17 Python mutations were detected. The clean Rust selection ran 
 
 Apply each change alone to production files on top of the changes following `95806007`. Use the full repository, the normal binaries and the existing Linux fixtures. The first seven probes use `cargo test --locked --test live_handoff -- live_handoff_reopens_owned --test-threads=1`. The other probes use `cargo test --locked --bin herdr -- <witness> --test-threads=1`. The live test launches private servers with temporary home, state and runtime directories. It transfers a real PTY and a nonempty database. Verify clean runs before and after mutation. A syntax error, compilation failure or unrelated timeout does not count.
 
-The export and restore mutations each produce `instance_conflict` when reopening. Skipping importer verification loses verified transfer status. Omitting release yields `release_unconfirmed`. The boot probe compares the binding against the host kernel's boot ID. The rollback fixture exits a child with dirty pages and checks the actual hot journal header before reopening. In JT8 the worker returns `rollback_required` and in JT37 it returns `journal_invalid` instead of recovering. JT38 injects an SQLite abort during reclamation, which must roll back the removal. The first pass of JT18, JT22, JT28 and JT30 failed early on writer contention. Discard those runs. The cold-start fixture now waits for ownership before the first tick because the main loop intentionally detaches after a slow release. Repeating each change then failed on the transfer status or the exact gap offset. JT31 and JT34 reach a different SQLite error instead of rejecting a moved database at the pinned-file check. All 38 changes were detected, including seven on the two-server path.
+The export and restore mutations each produce `instance_conflict` when reopening. Skipping importer verification loses verified transfer status. The original JT4 witness relied on `release_unconfirmed`, which could also occur on a slow clean run. The release evidence section below supersedes that criterion. The boot probe compares the binding against the host kernel's boot ID. The rollback fixture exits a child with dirty pages and checks the actual hot journal header before reopening. In JT8 the worker returns `rollback_required` and in JT37 it returns `journal_invalid` instead of recovering. JT38 injects an SQLite abort during reclamation, which must roll back the removal. The first pass of JT18, JT22, JT28 and JT30 failed early on writer contention. Discard those runs. The cold-start fixture now waits for ownership before the first tick because the main loop intentionally detaches after a slow release. Repeating each change then failed on the transfer status or the exact gap offset. JT31 and JT34 reach a different SQLite error instead of rejecting a moved database at the pinned-file check. All 38 changes were detected, including seven on the two-server path.
 
 | ID | Mutation | Failing test |
 | --- | --- | --- |
@@ -1004,3 +1004,36 @@ Run `cargo test --locked --bin herdr future_schema`. Each change below was appli
 | SC3 | Return `retry_storage` for an unsupported version | The explicit `journal_invalid` assertion failed. |
 
 The test uses a committed reply with reader acknowledgment 0 under both DELETE and WAL, checks ordinary and identity-pinned opens and reads the preserved event through a read-only connection. Run `cargo test --locked --test live_handoff -- journal --test-threads=1` for the separate process boundary. `live_handoff_rejects_future_journal_without_losing_the_pane` checks both servers' errors, the transferred diagnostic, the original pane ID and unchanged database bytes. The acceptance guide records the historical binary round trips separately.
+
+### Release evidence, readiness and reader retirement
+
+Each variant below changed one production behavior in the full tree based on `06039302` plus this patch. The unmodified controls ran before and after every group. Use `cargo test --locked --test live_handoff -- <witness> --test-threads=1` for HR1–HR6 and HR24 and `cargo test --locked --bin herdr -- <witness> --test-threads=1` for the remaining rows. Each failure was checked at its assertion. Four entries repeat existing probes after the change to handoff diagnostics.
+
+JT4 now checks the source notice separately from the transfer result. The fixture waits for natural exit before dropping the server handle. The companion test `live_handoff_recovers_pending_journal_release_after_old_process_exits` holds a reserved SQLite lock until that exit. It must see `pending`, then `recovered`, and must deliver both replies. HR17 supplies a valid peer with false confirmation. Removing the guard advances the floor from 0 to 256. Discard the earlier weaker run that failed on a missing peer. HR24 sees an unknown notice instead of a queued or confirmed request. The cold-open test inspects flags before any worker job. The migration test compares the entire foreign schema 1 file and independently opens it for a valid migration afterward.
+
+| ID | Change | Failing test |
+| --- | --- | --- |
+| HR1 | Drop journal_error at export (LW1) | `live_handoff_preserves_journal_error_without_a_known_id` |
+| HR2 | Ignore journal_error at import (LW2) | `live_handoff_preserves_journal_error_without_a_known_id` |
+| HR3 | Replace release_journal with an explicit failure byte | `live_handoff_reopens_owned_journal_before_resuming_the_same_turn` |
+| HR4 | Do not announce a release notice for a known ID | `live_handoff_reopens_owned_journal_before_resuming_the_same_turn` |
+| HR5 | Skip delivery of the notice to the successor worker | `live_handoff_reopens_owned_journal_before_resuming_the_same_turn` |
+| HR6 | Replace kernel peer attribution with zeroes | `live_handoff_reopens_owned_journal_before_resuming_the_same_turn` |
+| HR7 | Join the writer on the main loop (LW3) | `release_does_not_join_a_stalled_writer` |
+| HR8 | Treat a release timeout as failure | `release_does_not_join_a_stalled_writer` |
+| HR9 | Allow a missing or failed notice to count as pending | `pending_release_requires_exclusive_reopen_and_matching_identity` |
+| HR10 | Report recovery before obtaining the lock and checking the ID | `pending_release_requires_exclusive_reopen_and_matching_identity` |
+| HR11 | Do not classify a pending release after locked recovery | `pending_release_requires_exclusive_reopen_and_matching_identity` |
+| HR12 | Hide the cold checking state | `journal_capabilities_require_a_successful_open` |
+| HR13 | Allow durable flags without an opened journal ID | `journal_capabilities_require_a_successful_open` |
+| HR14 | Map a missing file during inspection to retry_storage | `inspection_reports_a_missing_database_in_an_existing_directory` |
+| HR15 | Remove the locked identity check | `foreign_v1_is_rejected_before_any_migration` |
+| HR16 | Move the locked identity check after migration | `foreign_v1_is_rejected_before_any_migration` |
+| HR17 | Allow confirm=false | `retire_only_the_named_reader_at_its_known_ack` |
+| HR18 | Invent a caller when peer credentials are unavailable | `retire_only_the_named_reader_at_its_known_ack` |
+| HR19 | Remove the persistent history bound | `retirement_audit_is_atomic_and_bounded` |
+| HR20 | Skip the retirement audit insert | `retirement_audit_is_atomic_and_bounded` |
+| HR21 | Report zero events reclaimed after advancing the floor | `retire_only_the_named_reader_at_its_known_ack` |
+| HR22 | Forget retirement history when reopening | `retire_only_the_named_reader_at_its_known_ack` |
+| HR23 | Commit deletion and reclamation before audit insertion | `retirement_audit_is_atomic_and_bounded` |
+| HR24 | Delete the entire source release and notification block (JT4) | `live_handoff_reopens_owned_journal_before_resuming_the_same_turn` |

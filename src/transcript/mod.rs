@@ -12,16 +12,6 @@ mod tests;
 
 const MAX_LINE: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_EVENTS: usize = 128;
-pub(crate) const VERSION: &str = "0.177.4";
-pub(crate) const CLAUDE_VERSION: &str = "2.1.352";
-pub(crate) const AGY_VERSION: &str = "1.6.1";
-// Identify the tested Linux executables independently of their installation paths.
-pub(crate) const CODEX_SHA256: &str =
-    "3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f";
-pub(crate) const CLAUDE_SHA256: &str =
-    "8bc94a846d365351c589c3e249b3c15de0f4fa7b17e32b903ad137d9cfdfa2fa";
-pub(crate) const AGY_SHA256: &str =
-    "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57";
 type Check = Result<(), &'static str>;
 
 // Only explicitly turn-local errors may advance past an unpublishable
@@ -70,6 +60,7 @@ pub(crate) struct Reader {
     pub(crate) events: VecDeque<Value>,
     pub(crate) paused: Option<&'static str>,
     pub(crate) version: Option<String>,
+    pub(crate) format_verified: bool,
     pub(crate) issues: TurnIssues,
     isolating: bool,
     evidence: candidates::Evidence,
@@ -89,8 +80,6 @@ impl Reader {
             cli: cli.into(),
             session: session.into(),
             since,
-            // Linux verifies the agy executable before constructing a reader.
-            version: (cli == "agy").then(|| AGY_VERSION.into()),
             ..Self::default()
         }
     }
@@ -187,6 +176,9 @@ impl Reader {
             if !record.is_object() {
                 return Err("invalid_record");
             }
+            if record["type"].as_str().is_none_or(str::is_empty) {
+                return Err("missing_record_type");
+            }
             // Leave the new start unread until a held, verified end can
             // be published. Waiting is not a malformed turn.
             if self.end.is_some()
@@ -266,6 +258,16 @@ impl Reader {
         }
         self.exited = true;
     }
+}
+
+// Version strings are diagnostics only. Never echo arbitrary record data.
+fn reported_version(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|v| {
+            !v.is_empty() && v.len() <= 64 && v.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+        })
+        .map(str::to_owned)
 }
 
 fn required(value: &Value) -> Result<&str, &'static str> {

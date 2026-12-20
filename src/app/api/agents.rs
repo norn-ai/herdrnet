@@ -1258,7 +1258,9 @@ mod tests {
             );
             assert_eq!(caps["progress"], crate::platform::TRANSCRIPT_OWNERSHIP);
             assert_eq!(caps["mode"], "interactive");
-            assert!(caps["cli_version"].is_string());
+            assert!(caps.get("cli_version").is_none());
+            assert!(caps.get("build_sha256").is_none());
+            assert_eq!(caps["failures"], serde_json::json!([]));
             assert!(caps["paused"].is_null());
             assert_eq!(
                 caps["complete_paused"],

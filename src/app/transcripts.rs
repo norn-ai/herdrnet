@@ -5,10 +5,7 @@ use crate::{
     agent_resume::{is_official_agent_source, AgentSessionRefKind},
     platform::{self, TranscriptOwner},
     terminal::{TerminalId, TerminalState},
-    transcript::{
-        recovery, Reader, TurnIssues, AGY_SHA256, AGY_VERSION, CLAUDE_SHA256, CLAUDE_VERSION,
-        CODEX_SHA256, MAX_EVENTS, VERSION,
-    },
+    transcript::{recovery, Reader, TurnIssues, MAX_EVENTS},
 };
 use serde_json::{json, Value};
 use std::{
@@ -67,9 +64,15 @@ impl Scan {
             self.error = Some("ownership_unverified");
             return;
         };
-        if self.owner.is_some_and(|previous| previous != owner) {
-            self.error = Some("source_changed");
-            return;
+        if let Some(previous) = self.owner {
+            if (previous.pid, previous.born) != (owner.pid, owner.born) {
+                // A CLI restart can leave both the pane shell and the native
+                // session intact. Never carry a cursor into another process.
+                self.reader = None;
+            } else if previous != owner {
+                self.error = Some("source_changed");
+                return;
+            }
         }
         self.owner = Some(owner);
         let reader = self
@@ -78,7 +81,7 @@ impl Scan {
         reader.poll(BufReader::new(file), waiting, background);
         self.error = reader
             .paused
-            .or_else(|| reader.version.is_none().then_some("awaiting_metadata"));
+            .or_else(|| (!reader.format_verified).then_some("awaiting_metadata"));
     }
 }
 
@@ -122,7 +125,13 @@ impl Feed {
     fn accept(&mut self, mut scan: Scan, held: bool) {
         self.transition(scan.error);
         if let Some(owner) = scan.owner {
-            self.instance = Some(format!("{}-{}", owner.pid, owner.born));
+            let instance = format!("{}-{}", owner.pid, owner.born);
+            if self.instance.as_ref().is_some_and(|old| old != &instance) {
+                self.events.clear();
+                self.issues = TurnIssues::default();
+                self.version = None;
+            }
+            self.instance = Some(instance);
         }
         if let Some(reader) = &mut scan.reader {
             if reader.issues.count != self.issues.count {
@@ -170,12 +179,8 @@ impl Feed {
             }
             self.pending = None;
         }
-        if self
-            .paused
-            .is_some_and(|reason| recovery(reason) == "new_binding")
-        {
-            return;
-        }
+        // A blocked reader refuses more records, but keep checking for a
+        // newly verified foreground process, including after a CLI update.
         let Some(mut scan) = self.scan.take() else {
             return;
         };
@@ -216,13 +221,29 @@ impl Feeds {
         });
         let linux = platform::TRANSCRIPT_OWNERSHIP;
         let active: Vec<_> = self.live.iter().map(|(id, f)| f.status(id)).collect();
+        let failures = |cli: &str| {
+            self.live
+                .values()
+                .filter(|feed| feed.binding.cli == cli)
+                .filter_map(|feed| {
+                    let reason = feed.paused?;
+                    if matches!(reason, "checking" | "awaiting_metadata") {
+                        return None;
+                    }
+                    Some(json!({
+                        "terminal_id":feed.terminal, "reason":reason, "recovery":recovery(reason)
+                    }))
+                })
+                .collect::<Vec<_>>()
+        };
         json!({
             "server_instance":server, "generation":1, "log_id":null, "replay_range":null,
             "durable_accept":false, "continuous_replay":false, "ack":false,
             "handoff":false, "ready":false, "active":active, "exited":self.exited,
             "integrations":{
                 "codex":{
-                    "format":"event_msg.item_completed", "cli_version":VERSION,"build_sha256":CODEX_SHA256,
+                    "format":"event_msg.item_completed", "owner_evidence":"writable_transcript",
+                    "failures":failures("codex"),
                     "ownership":linux, "public_messages":linux,
                     "identity":["thread_id","turn_id","item.id"],
                     "progress":["commentary","delivery=async","final_answer before joined input"],
@@ -230,18 +251,18 @@ impl Feeds {
                     "cancel":"turn_aborted", "tools":"CommandExecution", "answerable":[]
                 },
                 "claude":{
-                    "format":"assistant.text", "cli_version":CLAUDE_VERSION, "ownership":linux,
+                    "format":"assistant.text", "failures":failures("claude"), "ownership":linux,
                     "mode":"interactive","owner_evidence":"interactive_session_registry",
-                    "public_messages":linux, "complete_paused":"status_evidence_and_transcript_drain_pending", "build_sha256":CLAUDE_SHA256,
+                    "public_messages":linux, "complete_paused":"status_evidence_and_transcript_drain_pending",
                     "identity":["sessionId","uuid","apiBlockIndex"],
                     "progress":linux, "final":false, "complete":false, "cancel":false,
                     "tools":false, "answerable":[]
                 },
                 "agy":{
-                    "format":"PLANNER_RESPONSE.content", "cli_version":AGY_VERSION, "ownership":linux,
-                    "mode":"interactive","owner_evidence":"presence_write_lock",
+                    "format":"PLANNER_RESPONSE.content", "failures":failures("agy"), "ownership":linux,
+                    "mode":"interactive","owner_evidence":"writable_presence_lock",
                     "launch_options":["--model","--settings","--conversation"],
-                    "public_messages":linux, "complete_paused":"status_evidence_and_transcript_drain_pending", "build_sha256":AGY_SHA256,
+                    "public_messages":linux, "complete_paused":"status_evidence_and_transcript_drain_pending",
                     "identity":["session","step_index"], "progress":linux, "final":false,
                     "complete":false, "cancel":false, "tools":false, "tool_start":false,
                     "answerable":[]
@@ -406,6 +427,66 @@ mod tests {
         assert_eq!(active["isolated_turns"], 1);
         assert_eq!(active["last_turn_issue"], "final_mismatch");
         assert_eq!(active["last_turn_issue_offset"], 42);
+    }
+
+    #[test]
+    fn incompatible_records_are_reported_only_for_the_affected_cli() {
+        let id = TerminalId::alloc();
+        let mut feed = Feed::new(
+            id.clone(),
+            Binding {
+                child: 1,
+                epoch: 1,
+                cli: "agy".into(),
+                session: "main".into(),
+            },
+        );
+        feed.transition(Some("invalid_planner_format"));
+        let mut feeds = Feeds::default();
+        feeds.live.insert(id.clone(), feed);
+        let info = feeds.info();
+        let integrations = &info["integrations"];
+        assert_eq!(
+            integrations["agy"]["failures"][0]["reason"],
+            "invalid_planner_format"
+        );
+        assert_eq!(integrations["agy"]["failures"][0]["terminal_id"], json!(id));
+        assert_eq!(integrations["codex"]["failures"], json!([]));
+        assert_eq!(integrations["claude"]["failures"], json!([]));
+    }
+
+    #[test]
+    fn cli_restart_clears_old_events_even_with_same_terminal_and_session() {
+        let id = TerminalId::alloc();
+        let mut feed = Feed::new(
+            id.clone(),
+            Binding {
+                child: 1,
+                epoch: 1,
+                cli: "claude".into(),
+                session: "main".into(),
+            },
+        );
+        for born in [123, 456] {
+            let mut reader = Reader::new("claude", "main", 0);
+            reader.events.push_back(json!({"seq":1,"phase":"progress"}));
+            feed.accept(
+                Scan {
+                    owner: Some(TranscriptOwner {
+                        pid: 42,
+                        born,
+                        since: 0,
+                        device: 1,
+                        inode: 1,
+                    }),
+                    reader: Some(reader),
+                    ..Scan::default()
+                },
+                false,
+            );
+        }
+        assert_eq!(feed.events.len(), 1);
+        assert_eq!(feed.events[0]["instance"], "42-456");
     }
 
     #[tokio::test]

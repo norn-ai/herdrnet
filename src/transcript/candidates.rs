@@ -44,10 +44,20 @@ impl Reader {
     }
 
     pub(super) fn claude(&mut self, row: &Value) -> Check {
-        if row["isSidechain"] != false || row["sessionId"] != self.session {
+        if !matches!(row["type"].as_str(), Some("user" | "assistant")) || row["isSidechain"] == true
+        {
             return Ok(());
         }
+        if row["isSidechain"] != false {
+            return Err("missing_chain_identity");
+        }
+        if row["sessionId"] != self.session {
+            return Err("session_mismatch");
+        }
         let msg = &row["message"];
+        if row["type"] == "user" && msg["role"] != "user" {
+            return Err("invalid_input_format");
+        }
         if row["type"] == "user" && row["interruptedMessageId"].is_string() {
             self.evidence.before_tool.clear();
             return Ok(());
@@ -74,31 +84,35 @@ impl Reader {
         if at.is_some_and(|t| t / 1000 < self.since) {
             return Ok(());
         }
-        if row["version"] != CLAUDE_VERSION || row["entrypoint"] != "cli" {
-            return Err("unsupported_version_or_mode");
+        if row["entrypoint"] != "cli" {
+            return Err("unsupported_mode");
         }
+        self.version = reported_version(&row["version"]);
         if input {
-            self.version = Some(CLAUDE_VERSION.into());
+            self.format_verified = true;
             return self.input(
                 required(&row["uuid"])?.into(),
                 at,
                 row["promptSource"] == "queued",
             );
         }
+        if msg["model"] == "<synthetic>" {
+            return Ok(());
+        }
         if row["madeBy"] != "model"
             || msg["type"] != "message"
             || msg["role"] != "assistant"
-            || !msg["model"]
-                .as_str()
-                .is_some_and(|v| !v.is_empty() && v != "<synthetic>")
+            || msg["model"].as_str().is_none_or(str::is_empty)
         {
-            return Ok(());
+            return Err("invalid_assistant_format");
         }
         let Some([block]) = msg["content"].as_array().map(Vec::as_slice) else {
             return Err("missing_block");
         };
-        if block["type"] != "text" && block["type"] != "tool_use" {
-            return Ok(());
+        match block["type"].as_str() {
+            Some("thinking" | "redacted_thinking") => return Ok(()),
+            Some("text" | "tool_use") => {}
+            _ => return Err("unknown_content"),
         }
         let index = row["apiBlockIndex"].as_u64().ok_or("missing_block_index")?;
         let model = required(&msg["id"])?;
@@ -147,9 +161,18 @@ impl Reader {
             return Err("unverified_conversation");
         }
         let at = timestamp(&row["created_at"]);
+        if row["type"] == "USER_INPUT" && !input {
+            return Err("invalid_input_format");
+        }
         if input {
             let id = row["step_index"].as_u64().ok_or("missing_step")?;
+            self.format_verified = true;
             return self.input(id.to_string(), at, false);
+        }
+        if row["type"] == "PLANNER_RESPONSE"
+            && (!row["status"].is_string() || !row["source"].is_string())
+        {
+            return Err("invalid_planner_format");
         }
         if self.turn.is_none()
             || at.is_some_and(|t| t / 1000 < self.since)
@@ -159,8 +182,11 @@ impl Reader {
         {
             return Ok(());
         }
-        let Some(text) = row["content"].as_str().filter(|v| !v.trim().is_empty()) else {
-            return Ok(());
+        let text = match row.get("content") {
+            Some(Value::String(text)) if text.trim().is_empty() => return Ok(()),
+            Some(Value::String(text)) => text,
+            None if row.get("thinking").is_some() || row["tool_calls"].is_array() => return Ok(()),
+            _ => return Err("invalid_text"),
         };
         let step = row["step_index"].as_u64().ok_or("missing_step")?;
         if self.evidence.blocks.insert((self.session.clone(), step)) {

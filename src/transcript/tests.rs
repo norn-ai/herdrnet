@@ -158,7 +158,7 @@ fn cancellation_at_screen_tool_or_question_and_exit_are_distinct() {
     }
 }
 #[test]
-fn partial_line_version_and_child_do_not_publish() {
+fn partial_line_wrong_thread_and_child_do_not_publish() {
     let mut rows = codex();
     rows.push(message("one", "a", "commentary", "waiting"));
     let mut r = Reader::new("codex", "main", 0);
@@ -166,7 +166,7 @@ fn partial_line_version_and_child_do_not_publish() {
     assert!(of(&r, "reply").is_empty());
     r.poll(Cursor::new(lines(&rows)), false, false);
     assert_eq!(of(&r, "reply").len(), 1);
-    for key in ["cli_version", "source", "id"] {
+    for key in ["thread_source", "source", "id"] {
         let mut bad = rows.clone();
         bad[0]["payload"][key] = json!("other");
         let r = replay("codex", &bad);
@@ -194,7 +194,7 @@ fn candidate_rows(cli: &str) -> Vec<Value> {
     if cli == "claude" {
         for row in &mut rows {
             row["timestamp"] = json!("2026-01-01T00:00:00.123Z");
-            row["version"] = json!(CLAUDE_VERSION);
+            row["version"] = json!("2.1.352");
             row["entrypoint"] = json!("cli");
             if row["type"] == "assistant" {
                 row["madeBy"] = json!("model");
@@ -571,7 +571,6 @@ fn claude_waits_for_matching_tool_and_rejects_unclassified_blocks() {
     assert_eq!(r.events[0]["apiBlockIndex"], 0);
     assert_eq!(r.events[0]["message_id"], "m1");
     for (key, value) in [
-        ("version", json!("unknown")),
         ("entrypoint", json!("sdk")),
         ("isAbortedMidStream", json!(true)),
         ("isMeta", json!(true)),
@@ -838,4 +837,49 @@ fn completion_evidence_does_not_release_a_turn_before_the_tail_is_read() {
     assert_eq!(reader.events[2]["type"], "turn.ended");
     assert_eq!(reader.events[2]["evidence"], "task_complete");
     assert_eq!(reader.events[2]["reason"], "completed");
+}
+
+#[test]
+fn record_shape_controls_publication_independently_of_version() {
+    for version in [json!("0.172.0"), json!("99.50.7"), Value::Null] {
+        let mut rows = codex();
+        rows[0]["payload"]["cli_version"] = version.clone();
+        rows.extend([
+            message("one", "a", "final_answer", "done"),
+            complete("one", "done"),
+        ]);
+        let mut claude = candidate_rows("claude");
+        for row in &mut claude {
+            row["version"] = version.clone();
+        }
+        for reader in [replay("codex", &rows), replay("claude", &claude)] {
+            assert_eq!(reader.paused, None);
+            assert!(reader.format_verified);
+            assert_eq!(reader.version.as_deref(), version.as_str());
+            assert!(!of(&reader, "reply").is_empty());
+        }
+    }
+    let reader = replay("agy", &candidate_rows("agy"));
+    assert!(reader.format_verified && reader.version.is_none());
+    assert_eq!(reader.events.len(), 4);
+}
+
+#[test]
+fn changed_public_formats_are_not_silently_accepted() {
+    let mut claude = candidate_rows("claude");
+    claude[1]["message"]["role"] = json!("other");
+    let mut agy = candidate_rows("agy");
+    agy[1]["source"] = Value::Null;
+    let mut codex = codex();
+    codex.push(message("one", "a", "commentary", "private"));
+    codex[3]["payload"]["item"]["content"] = json!({"text":"private"});
+    for (cli, rows, reason) in [
+        ("claude", claude, "invalid_assistant_format"),
+        ("agy", agy, "invalid_planner_format"),
+        ("codex", codex, "missing_content"),
+    ] {
+        let reader = replay(cli, &rows);
+        assert_eq!(reader.paused, Some(reason));
+        assert!(reader.events.is_empty());
+    }
 }

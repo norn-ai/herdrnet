@@ -21,13 +21,11 @@ impl Reader {
             {
                 return Err("unverified_thread");
             }
-            if p["cli_version"] != VERSION {
-                return Err("unsupported_version");
-            }
-            self.version = Some(VERSION.into());
+            self.format_verified = true;
+            self.version = reported_version(&p["cli_version"]);
             return Ok(());
         }
-        if self.version.is_none() {
+        if !self.format_verified {
             return Err("missing_metadata");
         }
         if row["type"] != "event_msg" {

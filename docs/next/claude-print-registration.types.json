@@ -1,0 +1,21 @@
+{
+  "pid": "integer",
+  "sessionId": "string",
+  "cwd": "string",
+  "startedAt": "integer",
+  "procStart": "string",
+  "version": "string",
+  "peerProtocol": "integer",
+  "peerFeatures": "array",
+  "kind": "string",
+  "entrypoint": "string",
+  "pidDomain": "string",
+  "asksForConvertedSkills": "null",
+  "messagingSocketPath": "string",
+  "name": "string",
+  "nameSource": "string",
+  "nameSince": "integer",
+  "status": "string",
+  "updatedAt": "integer",
+  "statusUpdatedAt": "integer"
+}

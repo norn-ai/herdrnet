@@ -437,3 +437,37 @@ All three changes failed `rollout_inventory_reuse_never_reuses_writer_evidence`.
 | R66 | Discard the inventory between ticks of the same round |
 | R67 | Carry forward the Codex writer descriptor index |
 | R68 | Carry forward the Claude registration index |
+
+### Conflict recovery and retirement
+
+All 23 changes below compiled and caused assertion failures in isolated copies of the production reader, Linux ownership checks and scan logic. The unmodified copy passed. For each of B01–B06 all three tests failed independently. Each compares the entire reader with a clone saved before the disputed read, including Claude tool evidence, Codex held state, cursor and sequence.
+
+- `claude_rolls_back_text_and_tool_evidence_after_a_late_claim`
+- `live_recovery_preserves_pending_final_and_end`
+- `live_recovery_preserves_events_held_by_accept`
+
+| ID | Single change | Failing test |
+| --- | --- | --- |
+| B01 | Skip post-read validation | All three above |
+| B02 | Retain the parsed candidate | All three above |
+| B03 | Reset the reader instead of restoring it | All three above |
+| B04 | Omit the contested flag after rollback | All three above |
+| B05 | Advance the verified length despite rollback | All three above |
+| B06 | Suppress the validation error | All three above |
+| B07 (X4b) | Drain to EOF when contested without a verified length, with file and reader present | `contested_first_batch_with_file_and_reader_cannot_drain` |
+| B08 | Clear queued events during recovery | `live_recovery_preserves_events_held_by_accept` |
+| B09 | Drop the pending final | `live_recovery_preserves_pending_final_and_end` |
+| B10 | Drop the pending end | `live_recovery_preserves_pending_final_and_end` |
+| B11 | Skip the unread verified prefix | `recovery_reads_the_unconsumed_verified_prefix_before_the_gap` |
+| B12 | Consume the disputed tail | `live_recovery_preserves_pending_final_and_end` |
+| B13 | Parse a complete line crossing the trust boundary | `split_row_at_the_verified_boundary_cannot_hide_a_complete_final` |
+| B14 | Wait indefinitely on a partial line at the boundary | `split_row_at_the_verified_boundary_cannot_hide_a_complete_final` |
+| B15 | Omit the agy post-read check | `agy_exit_rechecks_presence_after_reading_a_new_tail` |
+| B16 | Treat an unlocked writable descriptor as contention | `agy_exit_rechecks_presence_after_reading_a_new_tail` |
+| B17 | Look for the presence lock on the transcript inode | `agy_exit_rechecks_presence_after_reading_a_new_tail` |
+| B18 | Treat agy as uncontested after exit | `agy_exit_rechecks_presence_after_reading_a_new_tail` |
+| B19 | Skip the first retirement check with unchanged length | `reparented_pre_exec_writer_keeps_the_verified_exit_sequence` |
+| B20 | Merge disjoint conflict intervals despite available capacity | `repeated_conflicts_keep_disjoint_verified_turns_and_skip_split_records` |
+| B21 | Forget a previously excluded partial record on the next conflict | `repeated_conflicts_keep_disjoint_verified_turns_and_skip_split_records` |
+| B22 | Remove the per-reader conflict interval bound | `repeated_conflicts_keep_disjoint_verified_turns_and_skip_split_records` |
+| B23 | Discard an excess interval instead of extending quarantine | `repeated_conflicts_keep_disjoint_verified_turns_and_skip_split_records` |

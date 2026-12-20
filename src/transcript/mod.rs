@@ -105,7 +105,7 @@ impl Reader {
         self.paused.or({
             if self.format_verified {
                 None
-            } else if self.offset == 0 {
+            } else if self.offset == 0 || self.idle_claude_history() {
                 Some("awaiting_records")
             } else {
                 Some("awaiting_metadata")
@@ -371,7 +371,7 @@ impl Reader {
                 return Err(reason);
             }
             if self.offset == end {
-                if !self.format_verified {
+                if !self.format_verified && !self.idle_claude_history() {
                     return Err("missing_metadata");
                 }
                 // Without completion evidence this public item can only be progress.

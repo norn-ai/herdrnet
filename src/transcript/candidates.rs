@@ -6,9 +6,18 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 const MAX_PENDING_BLOCKS: usize = 128;
 
+#[derive(Clone, Default, PartialEq)]
+enum ClaudeHistory {
+    #[default]
+    Unknown,
+    OldInput,
+    CurrentOrUndated,
+}
+
 #[derive(Clone, Default)]
 #[cfg_attr(test, derive(PartialEq))]
 pub(super) struct Evidence {
+    history: ClaudeHistory,
     blocks: HashSet<(String, u64)>,
     pub(super) before_tool: Vec<Value>,
 }
@@ -19,6 +28,10 @@ fn timestamp(value: &Value) -> Option<u64> {
 }
 
 impl Reader {
+    pub(super) fn idle_claude_history(&self) -> bool {
+        self.evidence.history == ClaudeHistory::OldInput
+    }
+
     fn input(&mut self, id: String, at: Option<u64>, queued: bool) -> Check {
         if at.ok_or("missing_start")? / 1000 < self.since {
             return Ok(());
@@ -66,9 +79,17 @@ impl Reader {
             self.evidence.before_tool.clear();
             return Ok(());
         }
+        let at = timestamp(&row["timestamp"]);
+        let historical = at.is_some_and(|t| t / 1000 < self.since);
+        // Older CLI records may have no promptSource. They can establish
+        // idleness, never an input, a verified format or a publishable turn.
+        if !historical {
+            self.evidence.history = ClaudeHistory::CurrentOrUndated;
+        }
+        let old_input = historical && row["type"] == "user" && row.get("promptSource").is_none();
         let input = row["type"] == "user"
             && matches!(row["promptSource"].as_str(), Some("typed" | "queued"));
-        if !input && (self.turn.is_none() || row["type"] != "assistant") {
+        if !input && !old_input && (self.turn.is_none() || row["type"] != "assistant") {
             return Ok(());
         }
         if [
@@ -83,12 +104,15 @@ impl Reader {
             self.evidence.before_tool.clear();
             return Ok(());
         }
-        let at = timestamp(&row["timestamp"]);
-        if at.is_some_and(|t| t / 1000 < self.since) {
+        if historical {
             // A resumed TUI may stay idle indefinitely. Historical main-chain
             // inputs establish the format, never a live turn or a reply.
-            if input && row["entrypoint"] == "cli" && required(&row["uuid"]).is_ok() {
-                self.format_verified = true;
+            if row["entrypoint"] == "cli" && required(&row["uuid"]).is_ok() {
+                if input {
+                    self.format_verified = true;
+                } else if old_input && self.evidence.history == ClaudeHistory::Unknown {
+                    self.evidence.history = ClaudeHistory::OldInput;
+                }
             }
             return Ok(());
         }

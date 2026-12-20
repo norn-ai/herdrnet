@@ -1365,3 +1365,79 @@ fn repeated_conflicts_keep_disjoint_verified_turns_and_skip_split_records() {
     assert_eq!(r.gaps.len(), MAX_EVENTS);
     assert_eq!(r.gaps.back().unwrap().1, clean + 199);
 }
+
+#[test]
+fn markerless_claude_history_is_idle_but_cannot_open_a_turn() {
+    let mut rows = candidate_rows("claude");
+    rows[0].as_object_mut().unwrap().remove("promptSource");
+    let data = lines(&rows);
+    let mut r = Reader::new("claude", "main", 1767225601);
+    for _ in 0..2 {
+        r.poll(Cursor::new(&data), false, false);
+        assert_eq!(r.readiness(), Some("awaiting_records"));
+        assert!(r.events.is_empty() && r.turn.is_none() && !r.format_verified);
+    }
+    let path = std::env::temp_dir().join(format!(
+        "old-{}-{}",
+        std::process::id(),
+        crate::terminal::TerminalId::alloc()
+    ));
+    std::fs::write(&path, &data).unwrap();
+    let mut file = std::fs::File::open(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let mut exit = r.clone();
+    exit.drain_exit(&mut file, data.len() as u64).unwrap();
+    assert_eq!(exit.events.len(), 1);
+    assert_eq!(exit.events[0]["drain_complete"], true);
+    let mut current = rows[0].clone();
+    current["timestamp"] = json!("2026-01-01T00:00:02Z");
+    rows.push(current.clone());
+    let mut answer = rows[1].clone();
+    answer["timestamp"] = json!("2026-01-01T00:00:03Z");
+    answer["message"]["stop_reason"] = json!("end_turn");
+    rows.push(answer.clone());
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert_eq!(r.readiness(), Some("awaiting_metadata"));
+    assert!(r.events.is_empty() && r.turn.is_none());
+    current["promptSource"] = json!("typed");
+    current["uuid"] = json!("new");
+    rows.extend([current, answer]);
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert_eq!(r.readiness(), None);
+    assert_eq!(r.events.len(), 1);
+    assert_eq!(r.events[0]["turn_id"], "new");
+}
+
+#[test]
+fn markerless_idle_requires_valid_history_and_no_current_evidence() {
+    let mut old = candidate_rows("claude").remove(0);
+    old.as_object_mut().unwrap().remove("promptSource");
+    for (key, value) in [
+        ("entrypoint", json!("sdk-cli")),
+        ("uuid", json!("")),
+        ("isSidechain", json!(true)),
+        ("isMeta", json!(true)),
+        ("interruptedMessageId", json!("other")),
+        ("promptSource", json!("hook")),
+        ("timestamp", json!("invalid")),
+        ("sessionId", json!("other")),
+        ("message", json!({"role":"assistant"})),
+        ("type", json!("assistant")),
+    ] {
+        let mut bad = old.clone();
+        bad[key] = value;
+        let mut reader = Reader::new("claude", "main", 1767225601);
+        reader.poll(Cursor::new(lines(&[bad])), false, false);
+        assert_ne!(reader.readiness(), Some("awaiting_records"), "{key}");
+        assert!(!reader.format_verified && reader.turn.is_none(), "{key}");
+    }
+    for time in [json!(null), json!("2026-01-01T00:00:01Z")] {
+        let mut current = candidate_rows("claude").remove(1);
+        current["timestamp"] = time;
+        for rows in [[current.clone(), old.clone()], [old.clone(), current]] {
+            let mut reader = Reader::new("claude", "main", 1767225601);
+            reader.poll(Cursor::new(lines(&rows)), false, false);
+            assert_eq!(reader.readiness(), Some("awaiting_metadata"));
+        }
+    }
+}

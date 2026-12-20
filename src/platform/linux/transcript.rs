@@ -102,8 +102,8 @@ fn writable(info: &str) -> bool {
         .is_some_and(|flags| matches!(flags & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR))
 }
 
-// Restrict agy to the interactive launch options we verified. In particular,
-// print, hub and remote-agent processes cannot authorize a local transcript.
+// The presence lock identifies the conversation. Exclude only modes
+// where local transcript records do not represent one interactive TUI.
 fn interactive_agy(args: &[u8]) -> bool {
     let Some(raw) = args.strip_suffix(&[0]) else {
         return false;
@@ -112,13 +112,20 @@ fn interactive_agy(args: &[u8]) -> bool {
     if args.next().is_none_or(|s| s.is_empty()) {
         return false;
     }
-    while let Some(flag) = args.next() {
-        if !matches!(flag, b"--model" | b"--settings" | b"--conversation")
-            || !args
-                .next()
-                .is_some_and(|v| !v.is_empty() && !v.starts_with(b"-"))
-        {
+    for (index, arg) in args.enumerate() {
+        if arg == b"--" {
+            break;
+        }
+        if index == 0 && matches!(arg, b"acp" | b"agentview") {
             return false;
+        }
+        let mut parts = arg.splitn(2, |b| *b == b'=');
+        match parts.next().unwrap_or_default() {
+            b"-p" | b"--print" | b"--prompt" => return false,
+            b"--hub" | b"--remote-agent" if !matches!(parts.next(), Some(b"false" | b"0")) => {
+                return false;
+            }
+            _ => {}
         }
     }
     true
@@ -531,21 +538,29 @@ mod tests {
 
     #[test]
     fn agy_mode_must_be_a_verified_interactive_launch() {
-        assert!(interactive_agy(b"agy\0"));
-        assert!(interactive_agy(
-            b"agy\0--model\0sample\0--settings\0{}\0--conversation\0main\0"
-        ));
+        for argv in [
+            b"agy\0".as_slice(),
+            b"agy\0--model\0sample\0--settings\0{}\0--conversation\0main\0",
+            b"agy\0--dangerously-skip-permissions\0--conversation=main\0",
+            b"agy\0--unknown\0acp\0--other=value\0--settings={}\0--model=abc\0",
+            b"agy\0-i\0agentview\0--remote-control\0--print-timeout=3\0",
+            b"agy\0--hub=false\0--remote-agent=0\0--\0--print\0",
+        ] {
+            assert!(interactive_agy(argv), "{argv:?}");
+        }
         for argv in [
             b"agy\0-p\0sample\0".as_slice(),
-            b"agy\0--model\0\0",
+            b"agy\0--unknown\0--prompt=sample\0",
+            b"agy\0--print\0sample\0",
+            b"agy\0--model=abc\0--print=sample\0",
             b"agy",
             b"agy\0--hub\0",
-            b"agy\0--settings\0",
-            b"agy\0--settings\0--print\0",
+            b"agy\0--remote-agent=true\0",
             b"agy\0acp\0",
+            b"agy\0agentview\0",
             b"\0",
         ] {
-            assert!(!interactive_agy(argv));
+            assert!(!interactive_agy(argv), "{argv:?}");
         }
     }
 

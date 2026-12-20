@@ -667,7 +667,7 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 Claude 和 agy 的 `complete_paused=status_evidence_and_transcript_drain_pending` 表示现有状态信号尚未接入轮末文件补读流程。进展发布独立可用。状态信号可以触发结算检查。读取器须先核对会话和轮次，读到对应文件范围的末尾，按顺序补发全部已产生的公开回复，再结算。记录不完整或读取失败时须等待。回复和进展正文一律取自文件。`turn.ended` 的 `evidence` 记录本轮实际采用的信号，`reason` 记录结算结果。Codex 已上报 `task_complete` 或 `turn_aborted` 作为证据。
 
-Linux 要求 pane 的 Agent 种类与 hook 一致。Codex 将 hook 的会话 ID 与线程元数据核对。Claude 核对交互会话登记中的前台 PID、进程启动时钟和会话 ID，并核对记录中的会话 ID。agy 要求前台进程持有会话锁文件的可写描述符和排他锁。其记录行没有会话 ID，需核对记录路径中的 ID。支持的启动选项见 `launch_options`。
+Linux 要求 pane 的 Agent 种类与 hook 一致。Codex 将 hook 的会话 ID 与线程元数据核对。Claude 核对交互会话登记中的前台 PID、进程启动时钟和会话 ID，并核对记录中的会话 ID。agy 要求前台进程持有会话锁文件的可写描述符和排他锁。其记录行没有会话 ID，需核对记录路径中的 ID。`excluded_launch_modes` 列出无法对应单个本地交互会话的 agy 模式。其他参数均可使用，支持 `--flag value` 和 `--flag=value` 两种写法。
 
 `integrations` 按 CLI 列出归属依据 `owner_evidence`，并在 `failures` 中列出受影响的终端、原因和恢复方式。`active[].cli_version` 可为空，仅用于诊断。兼容的 CLI 升级无需重启服务。
 

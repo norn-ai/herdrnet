@@ -102,7 +102,8 @@ fn agy_path_checks_real_process_descriptor_and_lock() {
         }
         let mut command = Command::new("cat");
         if mode == "unsupported" {
-            command.arg("-u");
+            command = Command::new("sh");
+            command.args(["-c", "read line || exit 0", "--print"]);
         }
         command.stdin(Stdio::piped()).stdout(file);
         if !matches!(mode, "unlocked" | "inherited") {

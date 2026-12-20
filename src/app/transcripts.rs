@@ -531,7 +531,7 @@ impl Feeds {
                 "agy":{
                     "format":"PLANNER_RESPONSE.content", "failures":failures("agy"), "ownership":linux,
                     "mode":"interactive","owner_evidence":"writable_presence_lock",
-                    "launch_options":["--model","--settings","--conversation"],
+                    "excluded_launch_modes":["-p","--print","--prompt","--hub","--remote-agent","acp","agentview"],
                     "public_messages":linux, "complete_paused":"status_evidence_and_transcript_drain_pending",
                     "identity":["session","step_index"], "progress":linux, "final":false,
                     "complete":false, "cancel":false, "tools":false, "tool_start":false,

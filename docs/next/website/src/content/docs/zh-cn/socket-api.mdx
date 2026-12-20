@@ -661,7 +661,9 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 每次读取都要检查 `gaps`。其中每个区间的 `first_seq` 和 `last_seq` 表示请求游标（默认 0）之后缺失的序号，包含两端。读取方落后、单条事件过大或强制退出都可能造成缺口。流的 `first_seq` 是最早保留的事件序号，`last_seq` 包含已跳过的事件。即使 `drain_complete` 为真，也要检查缺口。
 
-事件序号缺失或无效时，只有该代流暂停，`agent.events.info` 会报告 `invalid_event_sequence`。已缓存的前缀仍可读取。重新绑定并按原生身份核对后再继续。序号无效的事件无法确定缺失范围。
+事件序号缺失或无效时，只有该代流暂停。暂停期间，`agent.events.info` 会报告 `invalid_event_sequence`，`backpressured` 始终为 `false`。已缓存的前缀仍可读取。序号无效的事件无法确定缺失范围。
+
+如果进程仍在运行，先读完缓存中的事件，再用保存的 `terminal_id` 调用 `agent.events.unregister`。撤销登记会清空缓存。随后用同一个 `target` 调用 `agent.events.register` 建立新绑定。读取新一代时不要携带旧游标，按原生身份核对事件后再继续。
 
 空的 `gaps` 只说明已知序号没有缺口。读取线程在交回事件之前失败时，`exited` 可能报告 `drain_complete=false` 和 `drain_error="reader_failed"`，此时无法确定未交付的序号。绑定变化可能直接丢弃旧代次，不生成缺口报告。需要单独处理 `agent_events_reset`。
 

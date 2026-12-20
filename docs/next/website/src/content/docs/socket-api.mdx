@@ -1011,7 +1011,9 @@ For a live stream, send the last sequence you have processed as `after_seq` even
 
 Check `gaps` on every read. Each range gives inclusive `first_seq` and `last_seq` missing after the requested cursor (default 0). A slower reader, a single oversized event or forced exit can produce gaps. The stream’s `first_seq` is the oldest retained event. Its `last_seq` includes skipped events. Check gaps even when `drain_complete` is true.
 
-A missing or invalid event sequence pauses only that generation with `invalid_event_sequence` in `agent.events.info`. Keep the cached prefix. Establish a new binding and reconcile native identities before resuming. An invalid event cannot be assigned a reliable gap range.
+A missing or invalid event sequence pauses only that generation. During the pause, `agent.events.info` reports `invalid_event_sequence` and `backpressured` stays `false`. The cached prefix remains readable. An invalid event cannot be assigned a reliable gap range.
+
+If the process is still running, finish reading the cached events before calling `agent.events.unregister` with the saved `terminal_id`. Unregistering discards the cache. Then call `agent.events.register` with the same `target` to create a new binding. Read the new generation without the old cursor and reconcile events by native identity before resuming.
 
 An empty `gaps` covers only known sequence numbers. If a worker fails before returning events, `exited` can report `drain_complete=false` and `drain_error="reader_failed"` with no known gap. A binding change can discard the entire old generation without a gap report. Handle `agent_events_reset` separately.
 

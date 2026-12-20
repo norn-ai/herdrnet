@@ -964,3 +964,31 @@ The storage test aborts both insertion and deletion with a stale revision, check
 | SG12 | Disable retry on explicit startup replay | `test_hook_entry_defers_retry_to_resume` |
 | SG13 | Charge successful snapshots with concurrent arrivals against the retry limit | `test_successful_snapshots_do_not_exhaust_retry_budget` |
 | SG14 | Allow four transient failures on startup | `test_hook_entry_defers_retry_to_resume` |
+
+### Writer lock escalation and handoff diagnostics
+
+Each probe changed one production site in an isolated copy of `42b254eb` plus this patch. The complete Cargo targets used the same production wiring as the controls. For LW1, LW2 and LW17 run `cargo test --locked --test live_handoff -- <witness> --test-threads=1`. For the rest use `cargo test --locked --bin herdr -- <witness> --test-threads=1`. Each group passed before mutation and after restoration. All 19 changes failed at the intended assertion. Build failures and harness timeouts do not count.
+
+The degraded transfer checks the received error separately from the local lock error. The release and fence fixtures retain their reply channels with an independent two-second cutoff. An unbounded wait therefore fails an assertion within the test. SQLite's close callback checks the lock through a second descriptor. The escalation test holds a real lock and drives ordinary polls through failure and recovery without a triggering RPC.
+
+| ID | Production change | Failing test |
+| --- | --- | --- |
+| LW1 | Omit journal_error from the outgoing manifest | `live_handoff_preserves_journal_error_without_a_known_id` |
+| LW2 | Discard journal_error at successor bootstrap | `live_handoff_preserves_journal_error_without_a_known_id` |
+| LW3 | Join the writer after requesting release | `release_does_not_join_a_stalled_writer` |
+| LW4 | Drop the writer lock before closing SQLite | `connection_close_still_owns_the_writer_lock` |
+| LW5 | Wait indefinitely for a fence reply | `handoff_survives_contention_corruption_worker_exit_and_timeout` |
+| LW6 | Block on the status mutex in the capability query | `journal_info_never_waits_for_the_status_publisher` |
+| LW7 | Wait indefinitely for release confirmation | `release_does_not_join_a_stalled_writer` |
+| LW8 | Keep SQLite’s default busy timeout during read-only inspection | `inspect_does_not_wait_for_a_stalled_exclusive_transaction` |
+| LW9 | Do not classify SQLITE_BUSY during inspection as writer contention | `inspect_does_not_wait_for_a_stalled_exclusive_transaction` |
+| LW10 | Exclude exactly 10 seconds from the escalation boundary | `writer_wait_resets_on_a_different_failure_and_preserves_the_grace_period` |
+| LW11 | Carry contention across a different open error | `writer_wait_resets_on_a_different_failure_and_preserves_the_grace_period` |
+| LW12 | Omit escalation details | `writer_wait_resets_on_a_different_failure_and_preserves_the_grace_period` |
+| LW13 | Use the cold-open diagnosis on takeover | `stalled_predecessor_escalates_then_recovers_without_stealing_the_lock` |
+| LW14 | Omit action_required | `stalled_predecessor_escalates_then_recovers_without_stealing_the_lock` |
+| LW15 | Restart the wait clock on every open attempt | `stalled_predecessor_escalates_then_recovers_without_stealing_the_lock` |
+| LW16 | Remove the unavailable disposition for writer_lock_stalled | `ingestion_errors_distinguish_repair_registration_review_and_retry` |
+| LW17 | Discard handoff_error in the capability response | `live_handoff_preserves_journal_error_without_a_known_id` |
+| LW18 | Omit the reason for escalation | `writer_wait_resets_on_a_different_failure_and_preserves_the_grace_period` |
+| LW19 | Remove the once-per-episode warning latch | `writer_wait_resets_on_a_different_failure_and_preserves_the_grace_period` |

@@ -863,7 +863,7 @@ All 33 Rust and 17 Python mutations were detected. The clean Rust selection ran 
 
 ## Transfer, cold recovery and reader retirement
 
-Apply each change alone to production files on top of the changes following `95806007`. Use the full repository, the normal binaries and the existing Linux fixtures. The first seven probes use `cargo test --locked --test live_handoff -- live_handoff_reopens_owned --test-threads=1`. The other probes use `cargo test --locked --bin herdr -- <witness> --test-threads=1`. The live test launches private servers with temporary home, state and runtime directories. It transfers a real PTY and a nonempty database. Verify clean runs before and after mutation. A syntax error, compilation failure or unrelated timeout does not count.
+Apply each change alone to production files on top of the changes following `95806007`. Use the full repository, the normal binaries and the existing Linux fixtures. The first seven probes use `env -u HERDR_SESSION cargo test --locked --test live_handoff -- live_handoff_reopens_owned --test-threads=1`. The other probes use `cargo test --locked --bin herdr -- <witness> --test-threads=1`. The live test launches private servers with temporary home, state and runtime directories. It transfers a real PTY and a nonempty database. Verify clean runs before and after mutation. A syntax error, compilation failure or unrelated timeout does not count.
 
 The export and restore mutations each produce `instance_conflict` when reopening. Skipping importer verification loses verified transfer status. The original JT4 witness relied on `release_unconfirmed`, which could also occur on a slow clean run. The release evidence section below supersedes that criterion. The boot probe compares the binding against the host kernel's boot ID. The rollback fixture exits a child with dirty pages and checks the actual hot journal header before reopening. In JT8 the worker returns `rollback_required` and in JT37 it returns `journal_invalid` instead of recovering. JT38 injects an SQLite abort during reclamation, which must roll back the removal. The first pass of JT18, JT22, JT28 and JT30 failed early on writer contention. Discard those runs. The cold-start fixture now waits for ownership before the first tick because the main loop intentionally detaches after a slow release. Repeating each change then failed on the transfer status or the exact gap offset. JT31 and JT34 reach a different SQLite error instead of rejecting a moved database at the pinned-file check. All 38 changes were detected, including seven on the two-server path.
 
@@ -967,7 +967,7 @@ The storage test aborts both insertion and deletion with a stale revision, check
 
 ### Writer lock escalation and handoff diagnostics
 
-Each probe changed one production site in an isolated copy of `42b254eb` plus this patch. The complete Cargo targets used the same production wiring as the controls. For LW1, LW2 and LW17 run `cargo test --locked --test live_handoff -- <witness> --test-threads=1`. For the rest use `cargo test --locked --bin herdr -- <witness> --test-threads=1`. Each group passed before mutation and after restoration. All 19 changes failed at the intended assertion. Build failures and harness timeouts do not count.
+Each probe changed one production site in an isolated copy of `42b254eb` plus this patch. The complete Cargo targets used the same production wiring as the controls. For LW1, LW2 and LW17 run `env -u HERDR_SESSION cargo test --locked --test live_handoff -- <witness> --test-threads=1`. For the rest use `cargo test --locked --bin herdr -- <witness> --test-threads=1`. Each group passed before mutation and after restoration. All 19 changes failed at the intended assertion. Build failures and harness timeouts do not count.
 
 The degraded transfer checks the received error separately from the local lock error. The release and fence fixtures retain their reply channels with an independent two-second cutoff. An unbounded wait therefore fails an assertion within the test. SQLite's close callback checks the lock through a second descriptor. The escalation test holds a real lock and drives ordinary polls through failure and recovery without a triggering RPC.
 
@@ -1003,11 +1003,11 @@ Run `cargo test --locked --bin herdr future_schema`. Each change below was appli
 | SC2 | Move journal configuration before the check | SQLite rewrote the WAL database despite the eventual refusal. The byte comparison failed. |
 | SC3 | Return `retry_storage` for an unsupported version | The explicit `journal_invalid` assertion failed. |
 
-The test uses a committed reply with reader acknowledgment 0 under both DELETE and WAL, checks ordinary and identity-pinned opens and reads the preserved event through a read-only connection. Run `cargo test --locked --test live_handoff -- journal --test-threads=1` for the separate process boundary. `live_handoff_rejects_future_journal_without_losing_the_pane` checks both servers' errors, the transferred diagnostic, the original pane ID and unchanged database bytes. The acceptance guide records the historical binary round trips separately.
+The test uses a committed reply with reader acknowledgment 0 under both DELETE and WAL, checks ordinary and identity-pinned opens and reads the preserved event through a read-only connection. Run `env -u HERDR_SESSION cargo test --locked --test live_handoff -- journal --test-threads=1` for the separate process boundary. `live_handoff_rejects_future_journal_without_losing_the_pane` previously observed the outgoing error and the successor's manifest-seeded status. That alone could not prove a second probe. The current fixture also issues a journal read against each server, checks the transferred diagnostic independently and compares the pane ID, bytes, mtime and directory listing. The exclusive-lock companion distinguishes raw version rejection from an attempted SQLite identity read. The worker test `replacement_reopens_the_checked_log_and_replays_an_unacknowledged_event` distinguishes preliminary inspection from the locked identity check using an unrelated pinned ID while the original writer still holds the file lock. `pending_release_requires_exclusive_reopen_and_matching_identity` guards missing release evidence at the worker boundary. The acceptance guide records the historical binary round trips separately.
 
 ### Release evidence, readiness and reader retirement
 
-Each variant below changed one production behavior in the full tree based on `06039302` plus this patch. The unmodified controls ran before and after every group. Use `cargo test --locked --test live_handoff -- <witness> --test-threads=1` for HR1–HR6 and HR24 and `cargo test --locked --bin herdr -- <witness> --test-threads=1` for the remaining rows. Each failure was checked at its assertion. Four entries repeat existing probes after the change to handoff diagnostics.
+Each variant below changed one production behavior in the full tree based on `06039302` plus this patch. The unmodified controls ran before and after every group. Use `env -u HERDR_SESSION cargo test --locked --test live_handoff -- <witness> --test-threads=1` for HR1–HR6 and HR24 and `cargo test --locked --bin herdr -- <witness> --test-threads=1` for the remaining rows. Each failure was checked at its assertion. Four entries repeat existing probes after the change to handoff diagnostics.
 
 JT4 now checks the source notice separately from the transfer result. The fixture waits for natural exit before dropping the server handle. The companion test `live_handoff_recovers_pending_journal_release_after_old_process_exits` holds a reserved SQLite lock until that exit. It must see `pending`, then `recovered`, and must deliver both replies. HR17 supplies a valid peer with false confirmation. Removing the guard advances the floor from 0 to 256. Discard the earlier weaker run that failed on a missing peer. HR24 sees an unknown notice instead of a queued or confirmed request. The cold-open test inspects flags before any worker job. The migration test compares the entire foreign schema 1 file and independently opens it for a valid migration afterward.
 
@@ -1087,3 +1087,63 @@ The initial outbox digest mutation survived because the corrupted sample also fa
 | PB11 | Stop after quarantining one permanent error | `test_permanent_errors_are_isolated_with_reason_and_do_not_block_followers` |
 | PB12 | Skip file type, owner and access checks | `test_corrupt_local_file_never_blocks_followers_or_concurrent_arrivals` |
 | PB13 | Skip validation of parsed pending metadata | `test_private_spool_and_metadata_are_checked_on_reopen` |
+
+### Legacy import, journal publication and sender recovery
+
+This pass applied 49 individual perturbations to production code based on `83161790` plus the corresponding fixes. Each isolated source tree used the full unmodified Cargo target or Python test module with one mutation at a time and passing controls before and after each group. The counts include repeat probes of existing defenses. The Rust tests failed on assertions and the Python tests failed or raised errors. Compilation failures and generic timeouts do not count.
+
+Unset `HERDR_SESSION`. For the historical executable tests, set `HERDR_TEST_FIRST_ROUND` to a trusted debug build of `1cf98a86`. Use `env -u HERDR_SESSION cargo test --locked --test live_handoff -- <name> --test-threads=1` for live tests, `cargo test --locked --bin herdr -- <name> --test-threads=1` for the other Rust tests and `python3 -B -m unittest scripts.test_agent_event_sender` for the sender.
+
+The exclusive-lock test originally read the database after taking the POSIX lock. Closing that extra descriptor unlocked the file. Take the snapshot first. Without the version gate or writer preflight, the real server now returns `writer_busy` where the test requires `journal_invalid`. The WAL case independently checks bytes, mtime and directory entries. PF tests monitor even transient sidecars. The receipt fixture now supplies a valid saved result with only the correlation ID wrong. The stall test counts actual tracing events. The first-round test checks original-instance reuse, an intervening reply and a second transfer back to the same build.
+
+| ID | Change | Failing witness |
+| --- | --- | --- |
+| RC1 | Ignore child PID in imported epoch lookup | `imported_epoch_requires_one_exact_live_binding` |
+| RC2 | Ignore child birth in imported epoch lookup | `imported_epoch_requires_one_exact_live_binding` |
+| RC3 | Ignore boot ID in imported epoch lookup | `imported_epoch_requires_one_exact_live_binding` |
+| RC4 | Ignore foreground PID in imported epoch lookup | `imported_epoch_requires_one_exact_live_binding` |
+| RC5 | Ignore foreground birth in imported epoch lookup | `imported_epoch_requires_one_exact_live_binding` |
+| RC6 | Ignore CLI in imported epoch lookup | `imported_epoch_requires_one_exact_live_binding` |
+| RC7 | Ignore native session in imported epoch lookup | `imported_epoch_requires_one_exact_live_binding` |
+| RC8 | Choose an epoch despite conflicting candidates | `imported_epoch_requires_one_exact_live_binding` |
+| RC9 | Include a faulted binding | `imported_epoch_requires_one_exact_live_binding` |
+| RC10 | Include a closed binding | `imported_epoch_requires_one_exact_live_binding` |
+| RC11 | Leave a failed import paused instead of closing it with a gap | `imported_epoch_requires_one_exact_live_binding` |
+| RC12 | Recover a known zero as though it were omitted | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| RC13 | Discard the recovered epoch | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| RC14 | Leave a changed inode paused without a pinned descriptor on import | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| RC15 | Hide the byte boundary of permanent source faults on replay | `permanent_source_fault_exposes_gap_on_every_replay` |
+| RC16 | Keep the SQLite busy timeout during cold open | `cold_sqlite_contention_is_bounded_and_classified` |
+| RC17 | Skip the reservation probe for a SQLite-only writer | `cold_sqlite_contention_is_bounded_and_classified` |
+| RC18 | Treat SQLite lock contention as a storage error | `cold_sqlite_contention_is_bounded_and_classified` |
+| RC19 | Log every stalled retry (LW19b) | `one_actual_alarm_per_lock_episode` |
+| RC20 | Hide the expected journal ID during a stall | `stalled_predecessor_escalates_then_recovers_without_stealing_the_lock` |
+| RC21 | Allow replacement in directory publication | `initialization_cannot_replace_an_existing_empty_directory` |
+| RC22 | Publish the directory before opening SQLite | `interrupted_first_schema_never_publishes_an_empty_journal` |
+| RC23 | Retain unknown provenance across a conversation clear | `agent_conversation_clears_replies_and_requests` |
+| RC24 | Ignore the missing epoch during pane import | `live_handoff_first_round_returns_to_original_journal` |
+| RC25 | Omit raw schema version validation | `live_handoff_checks_future_journal_before_sqlite_even_if_exclusively_locked` |
+| RC26 | Remove writer preflight before SQLite | `live_handoff_checks_future_journal_before_sqlite_even_if_exclusively_locked` |
+| RC27 | Skip release and report a failed notice (JT4) | `live_handoff_reopens_owned_journal_before_resuming_the_same_turn` |
+| RC28 | Report verified when release evidence is missing | `pending_release_requires_exclusive_reopen_and_matching_identity` |
+| RC29 | Remove preflight from read-only inspection | `wal_and_wal_sidecars_are_rejected_without_transient_files` |
+| RC30 | Skip epoch resolution in the worker | `live_handoff_first_round_returns_to_original_journal` |
+| RC31 | Omit staging directory sync | `initialization_sync_failure_never_authorizes_an_unsynced_retry` |
+| RC32 | Omit parent directory sync | `initialization_sync_failure_never_authorizes_an_unsynced_retry` |
+| RC33 | Disregard failed parent directory sync | `initialization_sync_failure_never_authorizes_an_unsynced_retry` |
+| RC34 | Skip preliminary identity inspection at the worker call site | `replacement_reopens_the_checked_log_and_replays_an_unacknowledged_event` |
+| RC35 | Forward the provisional local epoch on the next handoff | `live_handoff_first_round_returns_to_original_journal` |
+| RC36 | Initialize an absent journal despite a pinned ID | `pinned_does_not_create_after_loss_of_the_directory` |
+| RS1 | Use the hook timeout on resume | `test_resume_allows_slow_complete_receipt` |
+| RS2 | Use the drain timeout on synchronous hooks | `test_slow_partial_receipt_cannot_extend_deadline_or_consume_fact` |
+| RS3 | Propagate receipt parse or correlation errors | `test_bad_wire_receipt_is_retained_without_blocking_the_next_fact` |
+| RS4 | Accept a non-object top-level response | `test_bad_wire_receipt_is_retained_without_blocking_the_next_fact` |
+| RS5 | Assume error is an object | `test_bad_wire_receipt_is_retained_without_blocking_the_next_fact` |
+| RS6 | Assume result is an object | `test_bad_wire_receipt_is_retained_without_blocking_the_next_fact` |
+| RS7 | Accept unvalidated quarantine reasons | `test_bad_wire_receipt_is_retained_without_blocking_the_next_fact` |
+| RS8 | Act on an error alongside a result | `test_ambiguous_and_out_of_range_receipts_cannot_consume_pending` |
+| RS9 | Accept a sequence beyond u64 | `test_ambiguous_and_out_of_range_receipts_cannot_consume_pending` |
+| RS10 | Skip checking the action type | `test_ambiguous_and_out_of_range_receipts_cannot_consume_pending` |
+| RS11 | Release the sender lock with a concurrent arrival stranded | `test_wrong_receipt_does_not_strand_a_concurrent_hook` |
+| RS12 | Let damaged pending data escape the CLI error handler | `test_damaged_hook_reports_review_without_traceback` |
+| RS13 | Ignore the response correlation ID | `test_receipt_cannot_cross_calls_and_spool_is_synced_first` |

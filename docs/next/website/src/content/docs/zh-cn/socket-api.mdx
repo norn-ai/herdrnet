@@ -639,7 +639,9 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 在 Linux 本地服务上查询 `agent.events.info`，核对第 2 代的 `durable_accept`、`continuous_replay`、`ack`、`handoff`。恢复前检查 `journal.error` 和 `journal.streams` 中对应的实例。上述能力仅覆盖显式登记的持久日志。下方实时缓存仍在内存中。端到端集成完成前 `ready` 保持 false。
 
-队列满时返回 `journal_busy`。线程退出时报告 `journal_failed`，由接手服务重新启动日志线程。数据库损坏、版本不受支持、使用 WAL 模式或存在 WAL 配套文件时报告 `journal_invalid`。回退后请保留完整目录，恢复兼容的写入器后再重读未确认事件。日志不可用时仍可交接 pane。接手方验证日志并取得写锁后，重新核对能力和日志身份再续读。示例 hook 退出码 0 只保证事实已可靠入队。另一个发送进程仍可能以 75 退出并留下待确认文件。只有核验通过的保存回执能证明送达。单一发送者每次 socket 请求共用 250 毫秒时限。暂时失败时由下一次 hook 或启动时的 `--resume` 重试，后者累计三次暂时失败后退出。用 `python3 scripts/agent_event_sender.py --outbox DIRECTORY --status` 查看待确认和隔离文件数量。隔离文件不自动重试或清理，数量没有上限。逐条核实后把已处理文件移至私有归档目录。
+队列满时返回 `journal_busy`。线程退出时报告 `journal_failed`，由接手服务重新启动日志线程。数据库损坏、版本不受支持、使用 WAL 模式或存在 WAL 配套文件时报告 `journal_invalid`。回退后请保留完整目录，恢复兼容的写入器后再重读未确认事件。日志不可用时仍可交接 pane。接手方验证日志并取得写锁后，重新核对能力和日志身份再续读。示例 hook 退出码 0 只保证事实已可靠入队。另一个发送进程仍可能以 75 退出并留下待确认文件。只有核验通过的保存回执能证明送达。同步 hook 每次请求限时 250 毫秒，负责清空队列的发送者和 `--resume` 每次请求限时 5 秒。回执异常时保留原文件并以 75 退出，本地文件损坏时以 65 提示核查。其他正常文件可以继续发送。暂时失败时由下一次 hook 或启动时的 `--resume` 重试，后者累计三次暂时失败后退出。用 `python3 scripts/agent_event_sender.py --outbox DIRECTORY --status` 查看待确认和隔离文件数量。隔离文件不自动重试或清理，数量没有上限。逐条核实后把已处理文件移至私有归档目录。
+
+回退第一轮前先保存日志库 ID、流 ID 和读者确认位置。切回时请直接使用能重新核验缺失对话代次的版本。此前的版本可能一直停在 `binding_changed`，重开原实例会得到 `instance_conflict`，重新接管会跳过已有字节。新版在热交接时核验进程和原生会话，从数据库取得唯一匹配的代次，并继续检查文件归属。使用原实例从上次确认位置续读。无法确认连续性时，旧流以补读不完整结束，消费页的 `gap_from_byte` 给出缺口起点。核对缺口后再登记新实例。降级期间不保证采集完整。写锁竞争期间的 `journal_id` 可能仅为预期值，写入前请检查当前能力。
 
 写入权交接成功后报告 `journal.transfer=verified`。出现 `release_unconfirmed` 或 `handoff_interrupted` 时需要核查连续性。退出时没有原文件描述符，退出事件会标记 `drain_complete=false`，退出事件和重放页均返回缺口起点 `gap_from_byte`，上界未知。已提交事件仍可重读。启动时 `journal.loading` 表示还有待恢复的活动流。
 

@@ -73,7 +73,7 @@ fn sync_dir(path: &Path) -> Result<()> {
 }
 fn configure_journal(conn: &Connection) -> Result<()> {
     // In DELETE mode the commit point is the rollback journal unlink.
-    // EXTRA synchronizes its directory before COMMIT returns, including
+    // EXTRA requests a directory sync before COMMIT returns, including
     // on a replacement writer's newly opened connection.
     conn.execute_batch(
         "PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON;",
@@ -429,14 +429,12 @@ impl Store {
             Self::refresh_blockers(&tx, log)?;
         }
         tx.commit()?;
-        // A retry can see a row whose previous COMMIT failed after unlink.
-        // A duplicate-only transaction may not write any pages, so SQLite
-        // would have no new journal to delete and no directory sync to do.
-        if checkpoint.is_none() && high == previous_high {
-            self.directory
-                .sync_all()
-                .map_err(|_| Failure("retry_storage"))?;
-        }
+        // SQLite may silently skip EXTRA's directory sync if it cannot
+        // open the directory after unlink. A duplicate retry may not write
+        // a journal at all. Use our pinned descriptor before either receipt.
+        self.directory
+            .sync_all()
+            .map_err(|_| Failure("retry_storage"))?;
         Ok(positions)
     }
     pub fn save(&mut self, log: &str, rev: u64, state: &Value, facts: &[Fact]) -> Result<Vec<u64>> {

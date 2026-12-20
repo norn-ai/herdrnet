@@ -627,3 +627,26 @@ fn on_demand_binding_cannot_use_another_stream_or_receipt() {
     assert_eq!(db.binding(&second).unwrap()["child"], 6);
     assert_eq!(db.binding("unknown"), Err(Failure("unknown_log")));
 }
+
+#[test]
+fn fresh_receipts_require_the_pinned_directory_after_commit() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let log = bind(&mut db);
+    let facts = events();
+    // SQLite can report success even when its temporary directory open
+    // failed. Make the independent, already-open descriptor fail fsync.
+    let pinned = std::mem::replace(&mut db.directory, File::open("/dev/null").unwrap());
+    assert_eq!(db.append(&log, &facts[0]), Err(Failure("retry_storage")));
+    assert_eq!(db.read(&log, "first", None).unwrap()["last_seq"], 1);
+    let checkpoint = json!({"position": 42});
+    assert_eq!(
+        db.save(&log, 0, &checkpoint, &facts[1..3]),
+        Err(Failure("retry_storage"))
+    );
+    assert_eq!(db.checkpoint(&log).unwrap(), (1, checkpoint));
+    db.directory = pinned;
+    assert_eq!(db.append(&log, &facts[0]).unwrap(), 1);
+    assert_eq!(db.append(&log, &facts[2]).unwrap(), 3);
+    assert_eq!(db.read(&log, "first", None).unwrap()["last_seq"], 3);
+}

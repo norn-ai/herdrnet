@@ -907,3 +907,17 @@ The export and restore mutations each produce `instance_conflict` when reopening
 | JT36 | Use the first available binding for every lazy lookup | `on_demand_binding_cannot_use_another_stream_or_receipt` |
 | JT37 | Disable recognition of SQLITE_READONLY_ROLLBACK | `successor_recovers_hot_rollback_before_identity_check` |
 | JT38 | Commit reader removal before updating the retained floor | `retirement_and_reclamation_rollback_together` |
+
+## Pinned directory synchronization after event commit
+
+Use `cargo test --locked --bin herdr -- fresh_receipts_require_the_pinned_directory_after_commit saved_position_survives_loss_of_unsynced_journal_deletion --test-threads=1`. The fresh-receipt test failed on the original writer at `1a371669`. With an invalid sync target, the transaction must be visible locally and the caller must get `retry_storage`. Restoring the descriptor and retrying returns the original positions. Checking visibility separates a misplaced pre-commit barrier from the required post-commit barrier. The existing DC3 test still covers duplicate-only retries. See the acceptance notes for the separate syscall injection that reproduces SQLite's silent skip.
+
+Each of the following changes to `Store::commit` was tested alone on the full binary target. All five failed in `fresh_receipts_require_the_pinned_directory_after_commit`.
+
+| ID | Change | Observed failure |
+| --- | --- | --- |
+| DS1 | Restore the previous duplicate-only condition | Fresh append returned 1 |
+| DS2 | Sync only transactions with a checkpoint | Fresh append returned 1 |
+| DS3 | Sync only transactions without a checkpoint | Batch returned positions 2 and 3 |
+| DS4 | Discard the sync error | Fresh append returned 1 |
+| DS5 | Move the barrier before SQLite commit | Visible head remained 0 instead of 1 |

@@ -1690,18 +1690,20 @@ fn start_fake_pi(api_socket: &Path, base: &Path, pane_id: &str, name: &str) {
     fs::write(
         &fake_pi,
         format!(
-            "#!/bin/sh\nexport HERDR_AGENT=pi\necho started > {}\n/bin/sleep 30\n:\n",
+            "#!/bin/sh\necho ready\necho started > {}\n/bin/sleep 30\n:\n",
             started_marker.display()
         ),
     )
     .unwrap();
     fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755)).unwrap();
+    // Make the hint visible on the foreground process before it spawns sleep.
+    let command = format!("HERDR_AGENT=pi {}", fake_pi.display());
     assert_ok(request(
         api_socket,
         serde_json::json!({
             "id": "test:pane:start-agent",
             "method": "pane.send_input",
-            "params": {"pane_id": pane_id, "text": fake_pi, "keys": ["Enter"]}
+            "params": {"pane_id": pane_id, "text": command, "keys": ["Enter"]}
         }),
     ));
     support::wait_for_file(&started_marker, Duration::from_secs(5));
@@ -1709,7 +1711,7 @@ fn start_fake_pi(api_socket: &Path, base: &Path, pane_id: &str, name: &str) {
         api_socket,
         pane_id,
         "agent process was not detected",
-        |response| response.get("result").is_some(),
+        |response| response["result"]["agent"]["agent"] == "pi",
     );
 }
 

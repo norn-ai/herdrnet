@@ -38,6 +38,12 @@ impl Reader {
             return Ok(());
         }
         self.evidence.stop_seen = false;
+        // An interrupted stream can leave a valid JSON line with a UUID,
+        // block index and partial text. It cannot supply phase evidence.
+        if row["isAbortedMidStream"] == true {
+            self.evidence.end_candidate = false;
+            return Ok(());
+        }
         let Some([block]) = msg["content"].as_array().map(Vec::as_slice) else {
             return Err("missing_block");
         };

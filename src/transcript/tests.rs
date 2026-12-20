@@ -410,3 +410,95 @@ fn rechecked_block_without_a_waiter_is_stuck_once_and_never_answerable() {
     r.confirm_blocked(true);
     assert_eq!(of(&r, "stuck").len(), 2);
 }
+
+// Interactive Claude Code 2.1.352 suppressed the standalone placeholder even
+// before a tool call. A one-character change rendered at the same block index.
+// Stop summaries had identical continuation and output flags in both cases.
+#[test]
+fn claude_stop_and_tool_order_do_not_prove_display() {
+    for body in ["(no content)", "(go content)"] {
+        let mut rows = candidate_rows("claude");
+        rows.truncate(3);
+        rows[1]["message"]["content"][0]["text"] = json!(body);
+        let mut reader = replay("claude", &rows);
+        assert_eq!(reader.evidence.progress, 1);
+        assert!(reader.events.is_empty());
+
+        rows.push(json!({
+            "type":"assistant", "sessionId":"main", "uuid":"final",
+            "isSidechain":false, "apiBlockIndex":0,
+            "message":{"id":"last","role":"assistant","model":"sample","stop_reason":"end_turn",
+                       "content":[{"type":"text","text":body}]}
+        }));
+        rows.push(json!({
+            "type":"system","sessionId":"main","isSidechain":false,"subtype":"stop_hook_summary",
+            "hasOutput":false,"preventedContinuation":false
+        }));
+        reader.poll(Cursor::new(lines(&rows)), false, false);
+        assert_eq!(reader.candidates, 2);
+        assert!(reader.evidence.stop_seen);
+        assert_eq!(reader.paused, Some("visibility_unverified"));
+        assert!(reader.events.is_empty());
+    }
+}
+
+#[test]
+fn claude_interrupted_stream_is_not_a_complete_block() {
+    let mut rows = candidate_rows("claude");
+    rows.truncate(2);
+    rows[1]["isAbortedMidStream"] = json!(true);
+    rows[1]["message"]["stop_reason"] = Value::Null;
+    let reader = replay("claude", &rows);
+    assert_eq!(reader.candidates, 0);
+    assert!(reader.events.is_empty());
+}
+
+// agy 1.6.1 rendered the plain line and omitted the entire reference
+// definition, including with a tool call. Both survive in transcript.jsonl.
+#[test]
+fn agy_done_does_not_prove_display_with_or_without_background_work() {
+    for body in [
+        "[ref]: https://example.invalid/sample",
+        "ref: https://example.invalid/sample",
+    ] {
+        let mut rows = candidate_rows("agy");
+        rows.truncate(2);
+        rows[1]["content"] = json!(body);
+        let mut reader = replay("agy", &rows);
+        assert_eq!(reader.evidence.progress, 1);
+        assert!(reader.events.is_empty());
+        rows.extend([
+            json!({"step_index":2,"type":"GENERIC","source":"MODEL","status":"RUNNING","content":"private"}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":body}),
+        ]);
+        reader.poll(Cursor::new(lines(&rows)), false, true);
+        assert_eq!(reader.evidence.progress, 2);
+        rows.extend([
+            json!({"step_index":4,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","content":"private"}),
+            json!({"step_index":5,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":body}),
+            json!({"step_index":6,"type":"PLANNER_RESPONSE","source":"MODEL","status":"CANCELED","content":"partial"}),
+        ]);
+        reader.poll(Cursor::new(lines(&rows)), false, false);
+        assert_eq!(reader.candidates, 3);
+        assert_eq!(reader.paused, Some("visibility_unverified"));
+        assert!(reader.events.is_empty());
+    }
+}
+
+#[test]
+fn claude_background_text_hook_and_compaction_are_not_main_replies() {
+    let mut rows = candidate_rows("claude");
+    rows.truncate(2);
+    rows[1]["isSidechain"] = json!(true);
+    rows.extend([
+        json!({"type":"attachment","sessionId":"main","isSidechain":false,
+               "attachment":{"type":"hook_success","hookEvent":"UserPromptSubmit","content":"private"}}),
+        json!({"type":"system","sessionId":"main","isSidechain":false,"subtype":"compact_boundary"}),
+        json!({"type":"user","sessionId":"main","isSidechain":false,"isCompactSummary":true,
+               "message":{"role":"user","content":"private"}}),
+    ]);
+    let reader = replay("claude", &rows);
+    assert_eq!(reader.candidates, 0);
+    assert_eq!(reader.paused, Some("visibility_unverified"));
+    assert!(reader.events.is_empty());
+}

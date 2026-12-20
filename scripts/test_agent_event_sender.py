@@ -104,7 +104,6 @@ class Sender(unittest.TestCase):
                 queue.flush()
 
     def test_receipt_cannot_cross_calls_and_spool_is_synced_first(self):
-        import io
         event = dict(log_id="a", turn_id="b", id="c", session_id="s", action="tool_start")
         with tempfile.TemporaryDirectory() as d:
             with patch.object(sender.os, "fsync", wraps=os.fsync) as sync:
@@ -113,7 +112,7 @@ class Sender(unittest.TestCase):
                 self.assertGreaterEqual(sync.call_count, 3)
             with patch.object(sender.socket, "socket") as connection:
                 client = connection.return_value.__enter__.return_value
-                client.makefile.return_value = io.BytesIO(b'{"id":"journal"}\n')
+                client.recv.return_value = b'{"id":"journal"}\n'
                 with self.assertRaises(ValueError):
                     queue.flush()
                 self.assertTrue(list(queue.root.glob("*.json")))
@@ -165,7 +164,7 @@ class Sender(unittest.TestCase):
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     self.assertEqual(box.deliver(), 0)
                     send.assert_not_called()
-                self.assertEqual(box.deliver(), 75)
+                self.assertEqual(box.deliver(resume=True), 75)
                 self.assertEqual(send.call_count, 3)
             with patch.object(sender,"request",return_value={"error":{"message":"unavailable","code":"journal_invalid"}}) as rpc:
                 self.assertFalse(box.flush())
@@ -238,3 +237,92 @@ class Sender(unittest.TestCase):
             with patch.object(sender, "request", return_value={"error":{"message":"review","code":"source_conflict"}}), patch.object(box, "sync", wraps=box.sync) as sync:
                 self.assertTrue(box.flush())
                 sync.assert_called_with(box.root)
+
+    def test_silent_socket_leaves_hook_pending_without_sleep(self):
+        import socket
+        import time
+        with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_UNIX) as server:
+            address = str(Path(d) / "server")
+            server.bind(address)
+            server.listen()
+            box = sender.Outbox(d, address)
+            box.put(dict(log_id="a", turn_id="b", id="c", session_id="s", action="completed"))
+            start = time.monotonic()
+            with patch.object(sender.time, "sleep") as sleep:
+                self.assertEqual(box.deliver(), 75)
+                sleep.assert_not_called()
+            self.assertLess(time.monotonic() - start, 1.5)
+            self.assertEqual(len(list(Path(d).glob("*.json"))), 1)
+
+    def test_quarantine_status_does_not_consume_files(self):
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as d:
+            box = sender.Outbox(d, "/synthetic")
+            event = dict(log_id="a", turn_id="b", id="c", session_id="s", action="completed")
+            box.put(event)
+            with patch.object(sender, "request", return_value={"error":{"message":"review","code":"source_conflict"}}):
+                self.assertTrue(box.flush())
+            box.put(dict(event, id="next"))
+            box.put(dict(event, id="last"))
+            (Path(d) / ".stage-deadbeef").write_bytes(b"untouched")
+            before = {p.name:p.read_bytes() for p in Path(d).iterdir()}
+            result = subprocess.check_output([sys.executable, sender.__file__, "--outbox", d, "--status"])
+            self.assertEqual(json.loads(result), {"pending":2, "quarantined":1})
+            self.assertEqual(before, {p.name:p.read_bytes() for p in Path(d).iterdir()})
+
+    def test_slow_partial_receipt_cannot_extend_deadline_or_consume_fact(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = sender.Outbox(d, "/synthetic")
+            event = dict(log_id="a", turn_id="b", id="c", session_id="s", action="completed")
+            box.put(event)
+            key = sender.hashlib.sha256(json.dumps(dict(event, version=1), sort_keys=True).encode()).hexdigest()
+            response = json.dumps({"id":key, "result":{"stream":dict(status="saved", log_id="a", action="completed", seq=1)}}).encode()
+            with patch.object(sender.socket, "socket") as connection:
+                sock = connection.return_value.__enter__.return_value
+                sock.recv.side_effect = [response, b"\n"]
+                with patch.object(sender.time, "monotonic", side_effect=[0,0,0.0625,0.125,0.25]):
+                    self.assertFalse(box.flush())
+                self.assertEqual([call.args[0] for call in sock.settimeout.call_args_list], [0.25,0.1875,0.125])
+                self.assertEqual(sock.recv.call_count, 1)
+                sock.recv.side_effect = [response, b""]
+                self.assertFalse(box.flush())
+                self.assertEqual(len(list(box.root.glob("*.json"))),1)
+                sock.recv.side_effect = [response[:10],response[10:]+b"\n"]
+                self.assertTrue(box.flush())
+                self.assertFalse(list(box.root.glob("*.json")))
+
+    def test_hook_entry_defers_retry_to_resume(self):
+        import io
+        import runpy
+        import sys
+        with tempfile.TemporaryDirectory() as d:
+            event = dict(log_id="a", turn_id="b", id="c", session_id="s", action="completed")
+            args = [sender.__file__, "--outbox", d, "--socket", str(Path(d) / "absent")]
+            for flags, delays in [([], []), (["--resume"], [1, 2])]:
+                with patch.object(sys, "argv", args + flags), patch.object(sys, "stdin", io.StringIO(json.dumps(event))), \
+                        patch.object(sender.time, "sleep") as sleep, patch.object(os, "umask"), self.assertRaises(SystemExit) as result:
+                    runpy.run_path(sender.__file__, run_name="__main__")
+                self.assertEqual(result.exception.code, 75)
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], delays)
+                pending, = Path(d).glob("*.json")
+                self.assertEqual(json.loads(pending.read_text()), event)
+
+    def test_successful_snapshots_do_not_exhaust_retry_budget(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = sender.Outbox(d, "/synthetic")
+            event = dict(log_id="a", turn_id="b", id="0", session_id="s", action="completed")
+            box.put(event)
+            seen = []
+
+            def send(_, params):
+                seen.append(params["id"])
+                if len(seen) < 6:
+                    box.put(dict(event, id=str(len(seen))))
+                receipt = dict(status="saved", log_id="a", action="completed", seq=len(seen))
+                return {"result": {"stream": receipt}}
+
+            with patch.object(sender, "request", side_effect=send):
+                self.assertEqual(box.deliver(), 0)
+            self.assertEqual(seen, list("012345"))
+            self.assertFalse(list(box.root.glob("*.json")))

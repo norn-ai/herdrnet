@@ -18,11 +18,27 @@ def request(address, params):
     key = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
     packet = {"id": key, "method": "agent.ingest", "params": params}
     with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(3)
+        # A partial response must not restart the socket budget.
+        deadline = time.monotonic() + 0.25
+
+        def remaining():
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise TimeoutError
+            client.settimeout(budget)
+
+        remaining()
         client.connect(address)
+        remaining()
         client.sendall(json.dumps(packet).encode() + b"\n")
-        with client.makefile("rb") as stream:
-            response = json.loads(stream.readline(8192))
+        line = bytearray()
+        while b"\n" not in line:
+            remaining()
+            chunk = client.recv(8192 - len(line))
+            if not chunk:
+                return {}
+            line.extend(chunk)
+        response = json.loads(line.partition(b"\n")[0])
     if response.get("id") != key:
         raise ValueError("wrong receipt")
     return response
@@ -46,13 +62,17 @@ def validate(event):
 
 
 class Outbox:
+    @staticmethod
+    def check_root(root):
+        info = root.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("unsafe outbox")
+
     def __init__(self, root, address):
         self.root = Path(root)
         self.address = address
         self.root.mkdir(mode=0o700, exist_ok=True)
-        info = self.root.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise ValueError("unsafe outbox")
+        self.check_root(self.root)
         self.sync(self.root.parent)
         # A publisher holds the same lock from temporary creation through
         # linking and directory sync. Only abandoned stages can remain here.
@@ -93,7 +113,7 @@ class Outbox:
                 os.unlink(tmp.name)
             self.sync(self.root)
 
-    def deliver(self):
+    def deliver(self, *, resume=False):
         import fcntl
 
         with (self.root / ".lock").open("a") as lock:
@@ -101,7 +121,8 @@ class Outbox:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return 0  # The current sender owns the queue.
-            for attempt in range(3):
+            failures = 0
+            while True:
                 if self.flush():
                     with self.publishing():
                         # Release while publication is excluded so a new
@@ -109,9 +130,12 @@ class Outbox:
                         if not any(self.root.glob("*.json")):
                             fcntl.flock(lock, fcntl.LOCK_UN)
                             return 0
-                elif attempt < 2:
-                    time.sleep(2 ** attempt)
-            return 75  # Pending files remain for the next trigger or --resume.
+                    # A concurrently enqueued fact is new work, not a retry.
+                    continue
+                failures += 1
+                if not resume or failures >= 3:
+                    return 75
+                time.sleep(2 ** (failures - 1))
 
     def flush(self):
         # A newly linked file is eligible only after its publisher finishes
@@ -161,12 +185,22 @@ class Outbox:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--socket", required=True)
+    parser.add_argument("--socket")
     parser.add_argument("--outbox", required=True)
-    parser.add_argument("--resume", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--resume", action="store_true")
+    mode.add_argument("--status", action="store_true")
     args = parser.parse_args()
+    if args.status:
+        root = Path(args.outbox)
+        Outbox.check_root(root)
+        print(json.dumps({"pending": sum(1 for _ in root.glob("*.json")),
+                          "quarantined": sum(1 for _ in root.glob("*.quarantine"))}))
+        sys.exit(0)
+    if not args.socket:
+        parser.error("--socket is required for delivery")
     os.umask(0o077)
     outbox = Outbox(args.outbox, args.socket)
     if not args.resume:
         outbox.put(json.load(sys.stdin))
-    sys.exit(outbox.deliver())
+    sys.exit(outbox.deliver(resume=args.resume))

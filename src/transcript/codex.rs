@@ -6,6 +6,8 @@ fn limit_reply(reply: &mut Value) {
         let truncated = text.len() > MAX_AGENT_REPLY_BYTES;
         text.truncate(text.floor_char_boundary(MAX_AGENT_REPLY_BYTES));
         reply["truncated"] = json!(truncated);
+        reply["source_truncated"] = json!(false);
+        reply["display_truncated"] = json!(truncated);
     }
 }
 

@@ -35,13 +35,14 @@ impl Reader {
         Ok(())
     }
 
-    fn progress(&self, id: &str, text: &str, at: Option<u64>) -> Value {
+    fn progress(&self, id: &str, text: &str, at: Option<u64>, source_truncated: bool) -> Value {
         let end = text.floor_char_boundary(MAX_AGENT_REPLY_BYTES);
         json!({
             "type":"reply","phase":"progress","source":self.cli,"id":id,
             "turn_id":self.turn,"inputs":self.inputs,"offset":self.offset,
             "observed_at_ms":now_unix_ms(),"source_at_ms":at,
-            "text":&text[..end],"truncated":end < text.len()
+            "text":&text[..end],"truncated":source_truncated || end < text.len(),
+            "source_truncated":source_truncated,"display_truncated":end < text.len()
         })
     }
 
@@ -137,7 +138,7 @@ impl Reader {
         if text.trim().is_empty() || text == "(no content)" {
             return Ok(());
         }
-        let mut event = self.progress(uuid, text, at);
+        let mut event = self.progress(uuid, text, at, false);
         event["uuid"] = json!(uuid);
         event["message_id"] = json!(model);
         event["apiBlockIndex"] = json!(index);
@@ -190,8 +191,15 @@ impl Reader {
             _ => return Err("invalid_text"),
         };
         let step = row["step_index"].as_u64().ok_or("missing_step")?;
+        let source_truncated = match row.get("truncated_fields") {
+            None => false,
+            Some(Value::Array(fields)) if fields.iter().all(Value::is_string) => {
+                fields.iter().any(|field| field == "content")
+            }
+            _ => return Err("invalid_truncated_fields"),
+        };
         if self.evidence.blocks.insert((self.session.clone(), step)) {
-            let mut event = self.progress(&step.to_string(), text, at);
+            let mut event = self.progress(&step.to_string(), text, at, source_truncated);
             event["step_index"] = json!(step);
             self.publish(event);
         }

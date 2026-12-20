@@ -973,3 +973,64 @@ fn exit_requires_an_intact_tail_and_never_invents_completion() {
         }
     }
 }
+
+#[test]
+fn agy_distinguishes_source_and_display_truncation() {
+    for fields in [
+        None,
+        Some(json!(["thinking", "tool_calls"])),
+        Some(json!(["thinking", "content"])),
+    ] {
+        for size in [4096, 65537] {
+            let mut rows = candidate_rows("agy");
+            rows.truncate(2);
+            rows[1]["content"] = json!("a".repeat(size));
+            if let Some(names) = &fields {
+                rows[1]["truncated_fields"] = names.clone();
+            }
+            let r = replay("agy", &rows);
+            let source = fields == Some(json!(["thinking", "content"]));
+            assert_eq!(r.events.len(), 1);
+            let e = &r.events[0];
+            assert_eq!(e["text"].as_str().unwrap().len(), size.min(65536));
+            assert_eq!(e["source_truncated"], source);
+            assert_eq!(e["display_truncated"], size > 65536);
+            assert_eq!(e["truncated"], source || size > 65536);
+        }
+    }
+    let mut rows = candidate_rows("agy");
+    for invalid in [json!("content"), json!(["content", false])] {
+        rows[1]["truncated_fields"] = invalid;
+        let r = replay("agy", &rows);
+        assert_eq!(r.paused, Some("invalid_truncated_fields"));
+        assert!(r.events.is_empty());
+    }
+}
+
+#[test]
+fn pending_progress_obeys_display_limit_on_every_release_path() {
+    for trigger in ["cancel", "join", "exit"] {
+        let mut rows = codex();
+        rows.push(message("one", "a", "final_answer", &"界".repeat(22000)));
+        match trigger {
+            "cancel" => rows.push(event(json!({"type":"turn_aborted","turn_id":"one"}))),
+            "join" => rows.push(item("one", json!({"type":"UserMessage","id":"second"}))),
+            _ => {}
+        }
+        let mut r = replay("codex", &rows);
+        if trigger == "exit" {
+            let path = std::env::temp_dir().join(crate::terminal::TerminalId::alloc().as_str());
+            std::fs::write(&path, lines(&rows)).unwrap();
+            r.drain_exit(&mut std::fs::File::open(&path).unwrap())
+                .unwrap();
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(r.events[1]["type"], "exited");
+        }
+        let e = &r.events[0];
+        assert_eq!(e["phase"], "progress");
+        assert_eq!(e["text"].as_str().unwrap().len(), 65535);
+        assert_eq!(e["truncated"], true);
+        assert_eq!(e["display_truncated"], true);
+        assert_eq!(e["source_truncated"], false);
+    }
+}

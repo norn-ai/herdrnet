@@ -25,7 +25,10 @@ pub(crate) fn recovery(reason: &str) -> &'static str {
         | "ownership_unverified"
         | "source_changed"
         | "read_failed" => "retry",
-        "missing_block"
+        "invalid_input_format"
+        | "invalid_planner_format"
+        | "invalid_truncated_fields"
+        | "missing_block"
         | "missing_block_index"
         | "missing_step"
         | "missing_identity"

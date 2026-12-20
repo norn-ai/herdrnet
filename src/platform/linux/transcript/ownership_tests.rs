@@ -111,8 +111,11 @@ fn agy_path_checks_real_process_descriptor_and_lock() {
         }
         let mut command = Command::new("cat");
         if mode == "unsupported" {
+            // Keep the subcommand in the first positional slot. A trailing
+            // --print after a shell program would be a literal argument.
+            fs::write(home.path("acp"), b"read line || exit 0\n").unwrap();
             command = Command::new("sh");
-            command.args(["-c", "read line || exit 0", "--print"]);
+            command.current_dir(&home.0).arg("acp");
         }
         command.stdin(Stdio::piped()).stdout(file);
         if !matches!(mode, "unlocked" | "inherited") {

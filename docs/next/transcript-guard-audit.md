@@ -409,3 +409,21 @@ All nine changes failed `resumed_claude_verifies_history_without_starting_or_rep
 | R07 | Drop the metadata exclusion |
 | R08 | Start a turn from history |
 | R09 | Treat an invalid timestamp as historical |
+
+### agy launch arguments
+
+All 56 changes failed `agy_go_flags_distinguish_modes_values_and_subcommands`. Each value in a range was removed independently, in the listed order.
+
+| IDs | Single changes |
+| --- | --- |
+| R10–R28 | Remove acp, agent, agents, agentview, changelog, conversations, help, install, login, logout, mcp, mic-serve, models, plugin, plugins, remote-control, server, update, usage |
+| R29–R33 | Remove p, print, prompt, hub, remote-agent |
+| R34–R39 | Remove 0, f, F, false, False, FALSE as disabled values |
+| R40–R57 | Drop separate-value handling for add-dir, agent, conversation, effort, hub-port, i, input-format, json-schema, log-file, mode, model, output-format, print-timeout, project, prompt-interactive, r, resume, settings |
+| R58–R59 | Drop one-dash or two-dash handling |
+| R60 | Disable equals splitting |
+| R61 | Ignore a command after the argument terminator |
+| R62 | Ignore the first positional command |
+| R63 | Stop consuming separate values |
+| R64 | Consume another word after an inline value |
+| R65 | Invert the boolean mode guard |

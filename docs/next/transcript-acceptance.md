@@ -57,7 +57,9 @@ The two-second cadence controls scheduled checks. Changed snapshots pay for a se
 
 ### agy launch modes
 
-The session ID and exclusive presence lock establish ownership independently of optional arguments. Accept unknown options, permission settings and both argument forms. Exclude `-p`, `--print` and `--prompt` for noninteractive output, `--hub` for a web UI, `--remote-agent` for remote execution, `acp` for the protocol server and `agentview` for a view spanning conversations. The latter two are subcommands. See `excluded_launch_modes` in the capability response.
+The presence lock and session ID prove ownership. Match the local Go flag grammar before deciding whether the terminal represents this conversation. Both one and two dashes work. Reject p, print and prompt for single-shot output, hub for the web UI and remote-agent for execution elsewhere. Only 0, f, F, false, False and FALSE disable the two boolean modes. Other arguments remain allowed. The first positional word, including the word after `--`, selects a subcommand. Exclude all 19 commands reported by local help, including acp (protocol server), agentview (multiple conversations), remote-control (connection management) and the non-chat management commands. See `excluded_launch_modes` for the full list.
+
+Check flag arity against `agy --help` on upgrades. On this host, passing a flag followed by `-print-timeout=bad -print-timeout=second` identified flags consuming a separate value by the second duration error or a conversion error on the consumed argument. Inline values consume no extra word. An unknown option alone cannot deny ownership. An unknown option also cannot hide a following subcommand.
 
 ### Historical baseline
 

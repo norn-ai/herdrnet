@@ -116,23 +116,63 @@ fn interactive_agy(args: &[u8]) -> bool {
     if args.next().is_none_or(|s| s.is_empty()) {
         return false;
     }
-    for (index, arg) in args.enumerate() {
+    // Go flag stops at the first positional argument. Only known value
+    // flags consume the following word, even when it looks like a command.
+    let positional = loop {
+        let Some(arg) = args.next() else { return true };
         if arg == b"--" {
-            break;
+            break args.next();
         }
-        if index == 0 && matches!(arg, b"acp" | b"agentview") {
-            return false;
-        }
-        let mut parts = arg.splitn(2, |b| *b == b'=');
-        match parts.next().unwrap_or_default() {
-            b"-p" | b"--print" | b"--prompt" => return false,
-            b"--hub" | b"--remote-agent" if !matches!(parts.next(), Some(b"false" | b"0")) => {
-                return false;
+        let Some(flag) = arg
+            .strip_prefix(b"--")
+            .or_else(|| arg.strip_prefix(b"-"))
+            .filter(|s| !s.is_empty())
+        else {
+            break Some(arg);
+        };
+        let mut parts = flag.splitn(2, |b| *b == b'=');
+        let name = parts.next().unwrap_or_default();
+        let value = parts.next();
+        match name {
+            b"p" | b"print" | b"prompt" => return false,
+            b"hub" | b"remote-agent"
+                if !matches!(
+                    value,
+                    Some(b"0" | b"f" | b"F" | b"false" | b"False" | b"FALSE")
+                ) =>
+            {
+                return false
+            }
+            b"add-dir"
+            | b"agent"
+            | b"conversation"
+            | b"effort"
+            | b"hub-port"
+            | b"i"
+            | b"input-format"
+            | b"json-schema"
+            | b"log-file"
+            | b"mode"
+            | b"model"
+            | b"output-format"
+            | b"print-timeout"
+            | b"project"
+            | b"prompt-interactive"
+            | b"r"
+            | b"resume"
+            | b"settings"
+                if value.is_none() =>
+            {
+                args.next();
             }
             _ => {}
         }
-    }
-    true
+    };
+    !positional.is_some_and(|arg| {
+        crate::platform::AGY_SUBCOMMANDS
+            .iter()
+            .any(|s| s.as_bytes() == arg)
+    })
 }
 
 fn owns_lock(info: &str, pid: u32) -> bool {
@@ -571,12 +611,92 @@ mod tests {
     }
 
     #[test]
+    fn agy_go_flags_distinguish_modes_values_and_subcommands() {
+        let interactive =
+            |args: &str| interactive_agy(format!("agy\0{}\0", args.replace(' ', "\0")).as_bytes());
+        for prefix in ["-", "--"] {
+            for name in ["p", "print", "prompt", "hub", "remote-agent"] {
+                for suffix in ["", "=true", "=1", "=T"] {
+                    let arg = format!("{prefix}{name}{suffix}");
+                    assert!(!interactive(&arg), "{arg}");
+                }
+            }
+            for name in ["hub", "remote-agent"] {
+                for value in ["0", "f", "F", "false", "False", "FALSE"] {
+                    let arg = format!("{prefix}{name}={value}");
+                    assert!(interactive(&arg), "{arg}");
+                }
+            }
+            for name in [
+                "add-dir",
+                "agent",
+                "conversation",
+                "effort",
+                "hub-port",
+                "i",
+                "input-format",
+                "json-schema",
+                "log-file",
+                "mode",
+                "model",
+                "output-format",
+                "print-timeout",
+                "project",
+                "prompt-interactive",
+                "r",
+                "resume",
+                "settings",
+            ] {
+                assert!(interactive(&format!("{prefix}{name} acp")), "{name}");
+                assert!(!interactive(&format!("{prefix}{name} value acp")), "{name}");
+                assert!(
+                    !interactive(&format!("{prefix}{name}=value agentview")),
+                    "{name}"
+                );
+            }
+        }
+        for sub in [
+            "acp",
+            "agent",
+            "agents",
+            "agentview",
+            "changelog",
+            "conversations",
+            "help",
+            "install",
+            "login",
+            "logout",
+            "mcp",
+            "mic-serve",
+            "models",
+            "plugin",
+            "plugins",
+            "remote-control",
+            "server",
+            "update",
+            "usage",
+        ] {
+            assert!(
+                !interactive(&format!("--dangerously-skip-permissions {sub}")),
+                "{sub}"
+            );
+            assert!(!interactive(&format!("-- {sub}")), "{sub}");
+        }
+        assert!(interactive("--model x ordinary acp"));
+        assert!(interactive(
+            "--unknown=value --prompt-interactive agentview"
+        ));
+        assert!(!interactive("--unknown acp"));
+        assert!(!interactive("--model x --hub=True"));
+    }
+
+    #[test]
     fn agy_mode_must_be_a_verified_interactive_launch() {
         for argv in [
             b"agy\0".as_slice(),
             b"agy\0--model\0sample\0--settings\0{}\0--conversation\0main\0",
             b"agy\0--dangerously-skip-permissions\0--conversation=main\0",
-            b"agy\0--unknown\0acp\0--other=value\0--settings={}\0--model=abc\0",
+            b"agy\0--unknown\0sample\0--other=value\0--settings={}\0--model=abc\0",
             b"agy\0-i\0agentview\0--remote-control\0--print-timeout=3\0",
             b"agy\0--hub=false\0--remote-agent=0\0--\0--print\0",
         ] {

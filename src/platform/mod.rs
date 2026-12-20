@@ -887,6 +887,47 @@ pub(crate) fn owned_transcript(
     Err("ownership_unverified")
 }
 
+// These commands do not represent a single local interactive conversation.
+const AGY_SUBCOMMANDS: &[&str] = &[
+    "acp",
+    "agent",
+    "agents",
+    "agentview",
+    "changelog",
+    "conversations",
+    "help",
+    "install",
+    "login",
+    "logout",
+    "mcp",
+    "mic-serve",
+    "models",
+    "plugin",
+    "plugins",
+    "remote-control",
+    "server",
+    "update",
+    "usage",
+];
+
+pub(crate) fn agy_excluded_launch_modes() -> Vec<&'static str> {
+    [
+        "-p",
+        "--p",
+        "-print",
+        "--print",
+        "-prompt",
+        "--prompt",
+        "-hub",
+        "--hub",
+        "-remote-agent",
+        "--remote-agent",
+    ]
+    .into_iter()
+    .chain(AGY_SUBCOMMANDS.iter().copied())
+    .collect::<Vec<_>>()
+}
+
 pub(crate) const TRANSCRIPT_OWNERSHIP: bool = cfg!(target_os = "linux");
 
 #[cfg(not(target_os = "linux"))]

@@ -84,6 +84,16 @@ impl Scan {
             self.error = Some("ownership_unverified");
             return;
         };
+        self.read_verified(b, owner, file, waiting, background);
+    }
+    fn read_verified(
+        &mut self,
+        b: &Binding,
+        owner: TranscriptOwner,
+        file: std::fs::File,
+        waiting: bool,
+        background: bool,
+    ) {
         if let Some(previous) = self.owner {
             if (previous.pid, previous.born) != (owner.pid, owner.born) {
                 // Retire the original generation before polling its replacement.
@@ -575,6 +585,7 @@ mod tests {
                 session: "main".into(),
             },
         );
+        let first = feed.generation.clone();
         for born in [123, 456] {
             let mut reader = Reader::new("claude", "main", 0);
             reader.events.push_back(json!({"seq":1,"phase":"progress"}));
@@ -595,6 +606,7 @@ mod tests {
         }
         assert_eq!(feed.events.len(), 1);
         assert_eq!(feed.events[0]["instance"], "42-456");
+        assert_ne!(feed.generation, first);
     }
 
     fn bound_app() -> (App, TerminalId, String) {
@@ -823,5 +835,91 @@ mod tests {
             assert_eq!(feed.events.back().unwrap()["seq"], 50);
             assert!(feed.bytes <= CACHE_BYTES);
         }
+    }
+
+    #[tokio::test]
+    async fn transcript_binding_requires_official_id_matching_supported_pane() {
+        let (mut app, id, _) = bound_app();
+        let t = app.state.terminals.get_mut(&id).unwrap();
+        let original = t.persisted_agent_session.clone().unwrap();
+        assert!(Binding::current(t, 7).is_some());
+        let mut path = original.clone();
+        path.session_ref.kind = AgentSessionRefKind::Path;
+        t.persisted_agent_session = Some(path);
+        assert!(Binding::current(t, 7).is_none());
+        let mut unofficial = original.clone();
+        unofficial.source = "custom".into();
+        t.persisted_agent_session = Some(unofficial);
+        assert!(Binding::current(t, 7).is_none());
+        t.set_detected_state(Some(Agent::Pi), AgentState::Working);
+        t.persisted_agent_session = Some(original.clone());
+        assert!(Binding::current(t, 7).is_none());
+        let mut unsupported = original;
+        unsupported.source = "herdr:pi".into();
+        unsupported.agent = "pi".into();
+        t.persisted_agent_session = Some(unsupported);
+        assert_eq!(t.effective_agent_label(), Some("pi"));
+        assert!(Binding::current(t, 7).is_none());
+    }
+
+    #[test]
+    fn transcript_scan_rechecks_process_and_file_before_consuming_any_bytes() {
+        let binding = Binding {
+            child: 0,
+            epoch: 0,
+            cli: "codex".into(),
+            session: "main".into(),
+        };
+        let prior = TranscriptOwner {
+            pid: 12,
+            born: 34,
+            since: 0,
+            device: 56,
+            inode: 78,
+        };
+        let mut unavailable = Scan::default();
+        unavailable.run(&binding, false, false);
+        assert_eq!(unavailable.error, Some("ownership_unverified"));
+        assert!(unavailable.reader.is_none());
+        for (owner, replaced) in [
+            (TranscriptOwner { pid: 13, ..prior }, true),
+            (TranscriptOwner { born: 35, ..prior }, true),
+            (
+                TranscriptOwner {
+                    device: 57,
+                    ..prior
+                },
+                false,
+            ),
+            (TranscriptOwner { inode: 79, ..prior }, false),
+        ] {
+            let mut scan = Scan {
+                owner: Some(prior),
+                ..Default::default()
+            };
+            let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+            scan.read_verified(&binding, owner, file, false, false);
+            assert_eq!(scan.replaced, replaced);
+            assert_eq!(scan.error, (!replaced).then_some("source_changed"));
+            assert!(scan.reader.is_none() && scan.file.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn transcript_revocation_discards_retiring_streams_and_previous_generations() {
+        let (mut app, id, _) = bound_app();
+        let binding = Binding::current(&app.state.terminals[&id], 40000).unwrap();
+        let closed = Feed::new(id.clone(), binding.clone());
+        let generation = closed.generation.clone();
+        app.transcripts.exited.push_back(closed);
+        assert!(app.transcripts.closed_stream("wrong", None).is_none());
+        assert!(app.transcripts.closed_stream(&generation, None).is_some());
+        let mut retiring = Feed::new(id.clone(), binding);
+        let (tx, rx) = mpsc::channel();
+        retiring.pending = Some(rx);
+        app.transcripts.retiring.push(retiring);
+        app.transcripts.unregister(id.as_str());
+        assert!(tx.send(Scan::default()).is_err());
+        assert!(app.transcripts.closed_stream(&generation, None).is_none());
     }
 }

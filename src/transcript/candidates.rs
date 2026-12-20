@@ -65,7 +65,6 @@ impl Reader {
             return Ok(());
         }
         let input = row["type"] == "user"
-            && msg["role"] == "user"
             && matches!(row["promptSource"].as_str(), Some("typed" | "queued"));
         if !input && (self.turn.is_none() || row["type"] != "assistant") {
             return Ok(());

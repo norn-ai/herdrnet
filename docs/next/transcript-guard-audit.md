@@ -1,0 +1,242 @@
+# Transcript privacy and ownership mutation audit
+
+The Linux audit covered 195 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
+
+Run the baseline with inherited HERDR_* variables unset.
+
+```sh
+cargo test --locked --bin herdr -- transcript agent_replies_clear_when_the_session_changes
+```
+
+For each row, remove the indicated predicate or bypass only its rejection path in an isolated copy. Run the named test with `cargo test --locked --bin herdr TEST_NAME` and restore the predicate before the next run. For a projection, substitute the indicated field or include the raw record. Require an assertion failure. Compilation errors and timeouts do not count.
+
+The audit compiled the Linux and parser variants separately using the production modules and their focused tests. The application variants used copies of the affected functions in a separate test binary, selecting one changed body per process. The final suite ran against the normal checkout. An initial malformed JSON substitution produced the same invalid-record error via the object check. M17 instead skipped the invalid line to exercise the actual failure boundary.
+
+The ownership fixtures use a real foreground PTY, real descriptors and Linux locks. A supplied expected UID avoids requiring a privileged ownership change. Controlled observations simulate PID reuse and foreground replacement between checks. The tests do not establish exclusive ownership by concurrent Claude writers.
+
+A skipped internal block must leave the reader usable. The tests check pause reasons as well as event contents. C24–C26 distinguish an intentional skip from a parser error. C41 additionally tests accidental publication. C06 and C07 use a well-formed interruption between pending text and matching tool evidence.
+
+## Application binding, publication and cached history
+
+| Case | Check removed or change made | Failing test |
+| --- | --- | --- |
+| A01 | Native ID reference required | `transcript_binding_requires_official_id_matching_supported_pane` |
+| A02 | Official integration source | `transcript_binding_requires_official_id_matching_supported_pane` |
+| A03 | Pane label matches integration | `transcript_binding_requires_official_id_matching_supported_pane` |
+| A04 | Supported CLI kind | `transcript_binding_requires_official_id_matching_supported_pane` |
+| A05 | Process ID changes invalidate the scan | `transcript_scan_rechecks_process_and_file_before_consuming_any_bytes` |
+| A06 | Changed process start ticks invalidate the scan | `transcript_scan_rechecks_process_and_file_before_consuming_any_bytes` |
+| A07 | Stable file identity within one process | `transcript_scan_rechecks_process_and_file_before_consuming_any_bytes` |
+| A08 | Recheck binding on API read | `read_checks_the_current_binding_before_the_next_scan` |
+| A09 | Only registered terminals enter polling | `registration_rebuild_and_revocation_fence_old_cursors_and_workers` |
+| A10 | Recheck binding before accepting pending work | `registration_rebuild_and_revocation_fence_old_cursors_and_workers` |
+| A11 | Revoke registration | `transcript_info_reflects_registration_without_starting_or_resetting_a_reader` |
+| A12 | Revoke live stream | `registration_rebuild_and_revocation_fence_old_cursors_and_workers` |
+| A13 | Revoke retiring stream | `transcript_revocation_discards_retiring_streams_and_previous_generations` |
+| A14 | Revoke cached closed stream | `transcript_revocation_discards_retiring_streams_and_previous_generations` |
+| A15 | Match exact closed generation | `transcript_revocation_discards_retiring_streams_and_previous_generations` |
+| A16 | Discard cached events on replacement | `cli_restart_clears_old_events_even_with_same_terminal_and_session` |
+| A17 | Rotate generation on replacement | `cli_restart_clears_old_events_even_with_same_terminal_and_session` |
+| A18 | First reply integration source | `transcript_reply_requires_both_source_and_native_id` |
+| A19 | First reply session ID | `transcript_reply_requires_both_source_and_native_id` |
+| A20 | Hook evidence session | `transcript_hook_evidence_excludes_synthetic_starts_and_unrelated_ids` |
+| A21 | Hook evidence call ID | `transcript_hook_evidence_excludes_synthetic_starts_and_unrelated_ids` |
+| A22 | Require generation with a sequence | `registration_rebuild_and_revocation_fence_old_cursors_and_workers` |
+| A23 | Reject a mismatched generation | `registration_rebuild_and_revocation_fence_old_cursors_and_workers` |
+| A24 | Check current child process on retirement | `exit_drains_pinned_file_after_in_flight_scan_before_reporting_exit` |
+| A25 | Require owner information for a retained first reply | `transcript_reply_requires_both_source_and_native_id` |
+
+## Linux process and file ownership
+
+| Case | Check removed or change made | Failing test |
+| --- | --- | --- |
+| L01 | Nonempty session ID | `verified_file_requires_stable_process_and_session` |
+| L02 | Restrict session path characters | `verified_file_requires_stable_process_and_session` |
+| L03 | Recheck start ticks after open | `verified_file_requires_stable_process_and_session` |
+| L04 | Recheck foreground PID after open | `verified_file_requires_stable_process_and_session` |
+| L05 | Remove the entire second observation | `verified_file_requires_stable_process_and_session` |
+| L06 | Claude registry PID | `claude_registry_rejects_reused_pids_wrong_sessions_and_replaced_files` |
+| L07 | Claude registry start ticks | `claude_registry_rejects_reused_pids_wrong_sessions_and_replaced_files` |
+| L08 | Claude registry session ID | `claude_registry_rejects_reused_pids_wrong_sessions_and_replaced_files` |
+| L09 | Claude CLI entry point | `claude_registry_rejects_reused_pids_wrong_sessions_and_replaced_files` |
+| L10 | Claude interactive session kind | `claude_registry_rejects_reused_pids_wrong_sessions_and_replaced_files` |
+| L11 | Claude absolute working directory | `claude_registry_rejects_reused_pids_wrong_sessions_and_replaced_files` |
+| L12 | Canonical path including parents | `regular_file_rejects_each_alias_and_wrong_uid` |
+| L13 | No final symlink on open | `regular_file_rejects_each_alias_and_wrong_uid` |
+| L14 | Regular file, tested with a FIFO | `regular_file_rejects_each_alias_and_wrong_uid` |
+| L15 | Single hard link | `regular_file_rejects_each_alias_and_wrong_uid` |
+| L16 | Expected user ID | `regular_file_rejects_each_alias_and_wrong_uid` |
+| L17 | Check agy interactive launch at the call site | `agy_path_checks_real_process_descriptor_and_lock` |
+| L18 | Match the exact agy session lock path | `agy_path_checks_real_process_descriptor_and_lock` |
+| L19 | Writable lock descriptor | `agy_path_checks_real_process_descriptor_and_lock` |
+| L20 | Lock owner PID | `agy_path_checks_real_process_descriptor_and_lock` |
+| L21 | Lock record prefix | `lock_requires_writable_exclusive_whole_file_and_exact_owner` |
+| L22 | FLOCK mechanism | `lock_requires_writable_exclusive_whole_file_and_exact_owner` |
+| L23 | Advisory lock | `lock_requires_writable_exclusive_whole_file_and_exact_owner` |
+| L24 | Exclusive write lock | `agy_path_checks_real_process_descriptor_and_lock` |
+| L25 | Start at byte zero | `lock_requires_writable_exclusive_whole_file_and_exact_owner` |
+| L26 | Range covers EOF | `lock_requires_writable_exclusive_whole_file_and_exact_owner` |
+| L27 | Remove the complete lock predicate at the call site | `agy_path_checks_real_process_descriptor_and_lock` |
+| L28 | Allowed agy options | `agy_mode_must_be_a_verified_interactive_launch` |
+| L29 | Nonempty option value | `agy_mode_must_be_a_verified_interactive_launch` |
+| L30 | Reject a flag as an option value | `agy_mode_must_be_a_verified_interactive_launch` |
+| L31 | Nonempty argv[0] | `agy_path_checks_real_process_descriptor_and_lock` |
+| L32 | Codex session directory and filename | `owned_transcript_reads_foreground_writer` |
+| L33 | Codex writable descriptor | `writable_file_only_and_never_follow_a_replaced_path` |
+| L34 | Codex regular target | `descriptor_must_still_match_a_canonical_regular_file` |
+| L35 | Codex canonical target | `descriptor_must_still_match_a_canonical_regular_file` |
+| L36 | Device number | `codex_file_identity_and_path_are_independent` |
+| L37 | Inode number | `codex_file_identity_and_path_are_independent` |
+| L38 | Remove the complete descriptor identity comparison | `descriptor_must_still_match_a_canonical_regular_file` |
+| L39 | Codex rollout prefix | `codex_file_identity_and_path_are_independent` |
+| L40 | Codex exact native ID and suffix | `codex_file_identity_and_path_are_independent` |
+| L41 | NUL-terminated agy argv | `agy_mode_must_be_a_verified_interactive_launch` |
+| L42 | Required agy option argument | `agy_mode_must_be_a_verified_interactive_launch` |
+| L43 | Substitute the current process for foreground lookup | `owned_transcript_reads_foreground_writer` |
+
+## Claude and shared explicit input handling
+
+| Case | Check removed or change made | Failing test |
+| --- | --- | --- |
+| C01 | Accept only user and assistant records | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C02 | Exclude sidechains without pausing | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C03 | Require explicit main-chain identity | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C04 | Native session ID | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C05 | User message role | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C06 | Ignore user interruption marker | `claude_interrupt_cancels_pending_text_only_with_interrupt_evidence` |
+| C07 | Remove pending-text invalidation on interruption | `claude_interrupt_cancels_pending_text_only_with_interrupt_evidence` |
+| C08 | Typed or queued prompt source | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C09 | Require a current turn for assistant text | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C10 | Require assistant records for non-input text | `claude_interrupt_cancels_pending_text_only_with_interrupt_evidence` |
+| C11 | Exclude metadata | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C12 | Exclude compact summaries | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C13 | Exclude midstream aborts | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C14 | Exclude API errors | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C15 | Clear pending text on an excluded message | `claude_interrupt_cancels_pending_text_only_with_interrupt_evidence` |
+| C16 | Reject pre-process records | `process_cutoff_rejects_old_input_and_old_reply_separately` |
+| C17 | Require CLI entry point | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C18 | Exclude synthetic model | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C19 | Require model authorship | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C20 | Require message envelope | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C21 | Require assistant role | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C22 | Require nonempty model | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C23 | Exactly one content block | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C24 | Delete the explicit thinking skip arm | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C25 | Delete only the thinking variant | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C26 | Delete only the redacted thinking variant | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C27 | Allow unknown block types to fall through | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C28 | Require block index | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C29 | Require message ID | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C30 | Require assistant UUID | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C31 | Deduplicate UUID and block index | `progress_excludes_old_turns_and_replays_but_retains_equal_bodies` |
+| C32 | Exclude tool blocks from the text path | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C33 | Require tool stop evidence | `claude_interrupt_cancels_pending_text_only_with_interrupt_evidence` |
+| C34 | Match pending message ID | `claude_interrupt_cancels_pending_text_only_with_interrupt_evidence` |
+| C35 | Require a later tool block index | `claude_interrupt_cancels_pending_text_only_with_interrupt_evidence` |
+| C36 | Suppress blank text | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C37 | Suppress exact CLI placeholder | `claude_only_suppresses_the_exact_placeholder` |
+| C38 | Allow an unclassified stop to publish | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C39 | Publish pending text before its matching tool | `claude_interrupt_cancels_pending_text_only_with_interrupt_evidence` |
+| C40 | Clear pending text at a new input | `claude_interrupt_cancels_pending_text_only_with_interrupt_evidence` |
+| C41 | Let thinking blocks continue as text | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C42 | Require a string text field | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C43 | Reject old explicit inputs | `invalid_record_and_missing_identity_never_cross_a_boundary` |
+| C44 | Require user UUID | `claude_input_identity_and_isolation_clear_unpublished_blocks` |
+| C45 | Deduplicate explicit inputs | `claude_input_identity_and_isolation_clear_unpublished_blocks` |
+| C46 | Require user record kind for input | `claude_exclusions_are_independent_of_stop_and_shape` |
+| C47 | Require an input timestamp | `invalid_record_and_missing_identity_never_cross_a_boundary` |
+| C48 | Attach raw Claude record to progress | `diagnostics_and_public_events_never_copy_untrusted_sibling_fields` |
+
+## agy conversation and public steps
+
+| Case | Check removed or change made | Failing test |
+| --- | --- | --- |
+| G01 | Require user input step kind | `agy_requires_explicit_input_and_completed_model_text` |
+| G02 | Require explicit input source | `agy_requires_explicit_input_and_completed_model_text` |
+| G03 | Require completed input | `agy_requires_explicit_input_and_completed_model_text` |
+| G04 | Verify the initial conversation step | `agy_requires_explicit_input_and_completed_model_text` |
+| G05 | Reject malformed subsequent inputs | `agy_requires_explicit_input_and_completed_model_text` |
+| G06 | Require input step index | `agy_requires_explicit_input_and_completed_model_text` |
+| G07 | Require planner status field | `agy_requires_explicit_input_and_completed_model_text` |
+| G08 | Require planner source field | `agy_requires_explicit_input_and_completed_model_text` |
+| G09 | Require current turn | `agy_requires_explicit_input_and_completed_model_text` |
+| G10 | Exclude pre-process planner steps | `process_cutoff_rejects_old_input_and_old_reply_separately` |
+| G11 | Require planner response kind | `agy_requires_explicit_input_and_completed_model_text` |
+| G12 | Require completed response | `agy_requires_explicit_input_and_completed_model_text` |
+| G13 | Require model source | `agy_requires_explicit_input_and_completed_model_text` |
+| G14 | Exclude blank content | `agy_requires_explicit_input_and_completed_model_text` |
+| G15 | Require response step index | `agy_requires_explicit_input_and_completed_model_text` |
+| G16 | Deduplicate steps within the native session | `progress_excludes_old_turns_and_replays_but_retains_equal_bodies` |
+| G17 | Report malformed text instead of ignoring it | `agy_requires_explicit_input_and_completed_model_text` |
+| G18 | Substitute thinking for public content | `agy_requires_explicit_input_and_completed_model_text` |
+| G19 | Attach raw planner record to progress | `agy_requires_explicit_input_and_completed_model_text` |
+
+## Codex user thread and public messages
+
+| Case | Check removed or change made | Failing test |
+| --- | --- | --- |
+| X01 | Metadata ID | `codex_requires_main_thread_completed_public_items` |
+| X02 | Metadata session ID | `codex_requires_main_thread_completed_public_items` |
+| X03 | CLI source | `codex_requires_main_thread_completed_public_items` |
+| X04 | User thread source | `codex_requires_main_thread_completed_public_items` |
+| X05 | TUI originator | `codex_requires_main_thread_completed_public_items` |
+| X06 | Require verified metadata before records | `codex_requires_main_thread_completed_public_items` |
+| X07 | Require event envelope | `codex_requires_main_thread_completed_public_items` |
+| X08 | Reject pre-process turns | `codex_requires_main_thread_completed_public_items` |
+| X09 | Require completed item or terminal event | `codex_requires_main_thread_completed_public_items` |
+| X10 | Check completed item thread ID | `codex_requires_main_thread_completed_public_items` |
+| X11 | Ignore events from an isolated turn | `codex_never_attributes_replays_or_continuations_to_a_different_turn` |
+| X12 | Match the active turn | `codex_requires_main_thread_completed_public_items` |
+| X13 | Skip unstarted history | `codex_requires_main_thread_completed_public_items` |
+| X14 | Require an input before terminal evidence | `codex_requires_main_thread_completed_public_items` |
+| X15 | Restrict accepted item kinds | `codex_requires_main_thread_completed_public_items` |
+| X16 | Exclude late messages from prior turns | `codex_requires_main_thread_completed_public_items` |
+| X17 | Deduplicate completed item IDs | `codex_never_attributes_replays_or_continuations_to_a_different_turn` |
+| X18 | Keep user input out of reply text | `codex_never_attributes_replays_or_continuations_to_a_different_turn` |
+| X19 | Require input before output | `codex_requires_main_thread_completed_public_items` |
+| X20 | Keep command items out of reply text | `codex_requires_main_thread_completed_public_items` |
+| X21 | Reject continuation after pending final or end | `codex_never_attributes_replays_or_continuations_to_a_different_turn` |
+| X22 | Require Text for every content part | `codex_requires_main_thread_completed_public_items` |
+| X23 | Suppress blank messages | `codex_requires_main_thread_completed_public_items` |
+| X24 | Match supplied completion summary | `codex_requires_main_thread_completed_public_items` |
+| X25 | Reject unknown phase or delivery | `codex_never_attributes_replays_or_continuations_to_a_different_turn` |
+| X26 | Require item ID | `codex_requires_main_thread_completed_public_items` |
+| X27 | Prevent reopening finished turns | `codex_never_attributes_replays_or_continuations_to_a_different_turn` |
+| X28 | Do not restart on a duplicate turn start | `codex_never_attributes_replays_or_continuations_to_a_different_turn` |
+| X29 | Isolate an unsettled predecessor | `codex_never_attributes_replays_or_continuations_to_a_different_turn` |
+| X30 | Withhold candidate final until evidence | `codex_never_attributes_replays_or_continuations_to_a_different_turn` |
+| X31 | Require string text | `codex_requires_main_thread_completed_public_items` |
+| X32 | Require content array | `changed_public_formats_are_not_silently_accepted` |
+| X33 | Reject input after completion | `codex_never_attributes_replays_or_continuations_to_a_different_turn` |
+| X34 | Ignore late terminal evidence | `codex_never_attributes_replays_or_continuations_to_a_different_turn` |
+| X35 | Ignore a second terminal event | `codex_never_attributes_replays_or_continuations_to_a_different_turn` |
+| X36 | Require turn ID on start | `codex_never_attributes_replays_or_continuations_to_a_different_turn` |
+| X37 | Require turn ID on completed records | `codex_never_attributes_replays_or_continuations_to_a_different_turn` |
+| X38 | Require start timestamp | `invalid_record_and_missing_identity_never_cross_a_boundary` |
+| X39 | Require event type | `invalid_record_and_missing_identity_never_cross_a_boundary` |
+| X40 | Require item type | `invalid_record_and_missing_identity_never_cross_a_boundary` |
+| X41 | Copy raw command into tool event | `codex_requires_main_thread_completed_public_items` |
+| X42 | Copy raw message into reply event | `diagnostics_and_public_events_never_copy_untrusted_sibling_fields` |
+
+## Shared reader boundaries and diagnostics
+
+| Case | Check removed or change made | Failing test |
+| --- | --- | --- |
+| M01 | Require typed Claude input after isolation | `local_block_errors_wait_for_fresh_main_input` |
+| M02 | Detect file truncation | `mismatch_truncation_and_missing_location_pause_without_inventing_a_final` |
+| M03 | Require complete JSONL line | `check_full_text_before_truncating_unicode_and_wait_for_newline` |
+| M04 | Require JSON object | `records_and_exit_snapshot_have_explicit_boundaries` |
+| M05 | Require nonempty record type | `records_and_exit_snapshot_have_explicit_boundaries` |
+| M06 | Clear pending final on isolation | `bad_turn_never_publishes_its_final_and_recovers_at_the_next_start` |
+| M07 | Clear pending Claude blocks on isolation | `claude_input_identity_and_isolation_clear_unpublished_blocks` |
+| M08 | Clear active non-Codex turn on isolation | `local_block_errors_wait_for_fresh_main_input` |
+| M09 | Bound exit scan to captured file length | `records_and_exit_snapshot_have_explicit_boundaries` |
+| M10 | Require complete exit drain | `exit_requires_an_intact_tail_and_never_invents_completion` |
+| M11 | Prevent reads after exit | `rejected_source_stays_closed_after_rewrite_and_after_exit` |
+| M12 | Keep a rejected source closed until rebinding | `rejected_source_stays_closed_after_rewrite_and_after_exit` |
+| M13 | Exclude empty diagnostic version | `diagnostics_and_public_events_never_copy_untrusted_sibling_fields` |
+| M14 | Bound diagnostic version length | `diagnostics_and_public_events_never_copy_untrusted_sibling_fields` |
+| M15 | Exclude arbitrary strings from version metadata | `diagnostics_and_public_events_never_copy_untrusted_sibling_fields` |
+| M16 | Reject oversized records | `invalid_record_and_missing_identity_never_cross_a_boundary` |
+| M17 | Skip malformed JSON instead of stopping | `rejected_source_stays_closed_after_rewrite_and_after_exit` |
+| M18 | Require nonempty identity strings | `codex_requires_main_thread_completed_public_items` |

@@ -87,6 +87,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transcript_reply_requires_both_source_and_native_id() {
+        let mut replies = AgentReplies::default();
+        for (index, owner) in [
+            None,
+            Some(("other", "main")),
+            Some(("official", "nested")),
+            Some(("official", "main")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            replies.push(
+                index as u64,
+                "sample".into(),
+                false,
+                owner.map(|(s, i)| (s.into(), i.into())),
+            );
+        }
+        replies.recognize("official", "main");
+        assert_eq!(replies.after(None).map(|r| r.seq).collect::<Vec<_>>(), [3]);
+    }
+
+    #[test]
     fn keeps_the_latest_replies_in_seq_order() {
         let mut replies = AgentReplies::default();
         assert_eq!(replies.latest_seq(), None);

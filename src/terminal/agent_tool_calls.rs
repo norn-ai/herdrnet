@@ -217,6 +217,7 @@ mod tests {
                 if cli == "claude" { "failed" } else { "unknown" }
             );
             assert!(calls.evidence("other", cli)["end_observed_at_ms"].is_null());
+            assert!(calls.evidence("main", "unrelated")["end_observed_at_ms"].is_null());
             let mut late = start(cli);
             late.agent_session_id = Some("main".into());
             assert_eq!(calls.record(late, &mut seq), None);

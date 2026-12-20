@@ -8,6 +8,8 @@ use std::io::{BufRead, Read, Seek, SeekFrom};
 mod candidates;
 mod codex;
 #[cfg(test)]
+mod privacy_tests;
+#[cfg(test)]
 mod tests;
 
 const MAX_LINE: u64 = 16 * 1024 * 1024;

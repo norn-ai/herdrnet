@@ -69,14 +69,17 @@ fn open_regular(path: &Path) -> Option<(File, fs::Metadata)> {
     if path.canonicalize().ok()? != path {
         return None;
     }
+    open_checked(path, fs::metadata("/proc/self").ok()?.uid())
+}
+
+fn open_checked(path: &Path, uid: u32) -> Option<(File, fs::Metadata)> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != fs::metadata("/proc/self").ok()?.uid()
-    {
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != uid {
         return None;
     }
     Some((file, meta))
@@ -111,6 +114,14 @@ fn interactive_agy(args: &[u8]) -> bool {
     true
 }
 
+fn owns_lock(info: &str, pid: u32) -> bool {
+    writable(info) && info.lines().any(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        matches!(fields.as_slice(), ["lock:", _, "FLOCK", "ADVISORY", "WRITE", owner, _, "0", "EOF"]
+                if owner.parse::<u32>() == Ok(pid))
+    })
+}
+
 fn agy_path(home: &Path, pid: u32, id: &str) -> Option<PathBuf> {
     let root = home.join(".gemini/antigravity-cli");
     let dir = PathBuf::from(format!("/proc/{pid}"));
@@ -123,33 +134,43 @@ fn agy_path(home: &Path, pid: u32, id: &str) -> Option<PathBuf> {
             continue;
         }
         let info = fs::read_to_string(dir.join("fdinfo").join(entry.file_name())).ok()?;
-        if writable(&info) && info.lines().any(|line| {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            matches!(fields.as_slice(), ["lock:", _, "FLOCK", "ADVISORY", "WRITE", owner, _, "0", "EOF"]
-                if owner.parse::<u32>() == Ok(pid))
-        }) {
-            return Some(root.join(format!("brain/{id}/.system_generated/logs/transcript.jsonl")));
+        if owns_lock(&info, pid) {
+            return Some(root.join(format!(
+                "brain/{id}/.system_generated/logs/transcript.jsonl"
+            )));
         }
     }
     None
 }
 
 pub(crate) fn owned_transcript(child: u32, cli: &str, id: &str) -> Option<(TranscriptOwner, File)> {
-    let pid = foreground_process_group_id(child)?;
-    let born = birth(pid)?;
     let home = std::env::home_dir()?.canonicalize().ok()?;
+    verify_owner(&home, cli, id, || {
+        let pid = foreground_process_group_id(child)?;
+        Some((pid, birth(pid)?))
+    })
+}
+
+fn verify_owner(
+    home: &Path,
+    cli: &str,
+    id: &str,
+    mut observe: impl FnMut() -> Option<(u32, u64)>,
+) -> Option<(TranscriptOwner, File)> {
+    let (pid, born) = observe()?;
     if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
         return None;
     }
     // The pane and official hook determine the CLI and native session.
     // Only Codex keeps the transcript itself open across writes.
     let (file, actual) = match cli {
-        "codex" => writable_transcript(pid, &home, cli, id)?,
-        "claude" => open_regular(&claude_path(&home, pid, born, id)?)?,
-        "agy" => open_regular(&agy_path(&home, pid, id)?)?,
+        "codex" => writable_transcript(pid, home, cli, id)?,
+        "claude" => open_regular(&claude_path(home, pid, born, id)?)?,
+        "agy" => open_regular(&agy_path(home, pid, id)?)?,
         _ => return None,
     };
-    if birth(pid)? != born || foreground_process_group_id(child)? != pid {
+    let (current_pid, current_born) = observe()?;
+    if current_born != born || current_pid != pid {
         return None;
     }
     let boot = fs::read_to_string("/proc/stat")
@@ -172,6 +193,10 @@ pub(crate) fn owned_transcript(child: u32, cli: &str, id: &str) -> Option<(Trans
     ))
 }
 
+fn same_file(actual: (u64, u64), target: (u64, u64)) -> bool {
+    actual.0 == target.0 && actual.1 == target.1
+}
+
 fn writable_transcript(pid: u32, home: &Path, cli: &str, id: &str) -> Option<(File, fs::Metadata)> {
     let dir = PathBuf::from(format!("/proc/{pid}"));
     for entry in fs::read_dir(dir.join("fd")).ok()?.take(1024).flatten() {
@@ -185,19 +210,26 @@ fn writable_transcript(pid: u32, home: &Path, cli: &str, id: &str) -> Option<(Fi
         if !writable(&info) {
             continue;
         }
-        let target = fs::metadata(&path).ok()?;
-        if !target.is_file() || path.canonicalize().ok()? != path {
-            return None;
-        }
-        let file = File::open(entry.path()).ok()?;
-        let actual = file.metadata().ok()?;
-        if actual.dev() != target.dev() || actual.ino() != target.ino() {
-            return None;
-        }
-        return Some((file, actual));
+        return open_descriptor(&path, &entry.path());
     }
     None
 }
+
+fn open_descriptor(path: &Path, descriptor: &Path) -> Option<(File, fs::Metadata)> {
+    let target = fs::metadata(path).ok()?;
+    if !target.is_file() || path.canonicalize().ok()? != path {
+        return None;
+    }
+    let file = File::open(descriptor).ok()?;
+    let actual = file.metadata().ok()?;
+    if !same_file((actual.dev(), actual.ino()), (target.dev(), target.ino())) {
+        return None;
+    }
+    Some((file, actual))
+}
+
+#[cfg(test)]
+mod ownership_tests;
 
 #[cfg(test)]
 mod tests {
@@ -233,6 +265,8 @@ mod tests {
         ));
         for argv in [
             b"agy\0-p\0sample\0".as_slice(),
+            b"agy\0--model\0\0",
+            b"agy",
             b"agy\0--hub\0",
             b"agy\0--settings\0",
             b"agy\0--settings\0--print\0",
@@ -252,7 +286,7 @@ mod tests {
         ));
         let path = home.join(".claude/sessions/42.json");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut record = serde_json::json!({
+        let record = serde_json::json!({
             "pid":42,"procStart":"17","sessionId":"main","kind":"interactive",
             "entrypoint":"cli","version":"99.0.0","cwd":"/example/sample"
         });
@@ -263,9 +297,18 @@ mod tests {
         );
         assert!(claude_path(&home, 42, 18, "main").is_none());
         assert!(claude_path(&home, 42, 17, "other").is_none());
-        record["kind"] = serde_json::json!("other");
+        for (field, value) in [
+            ("pid", serde_json::json!(43)),
+            ("entrypoint", serde_json::json!("sdk-cli")),
+            ("kind", serde_json::json!("other")),
+            ("cwd", serde_json::json!("relative")),
+        ] {
+            let mut bad = record.clone();
+            bad[field] = value;
+            fs::write(&path, bad.to_string()).unwrap();
+            assert!(claude_path(&home, 42, 17, "main").is_none(), "{field}");
+        }
         fs::write(&path, record.to_string()).unwrap();
-        assert!(claude_path(&home, 42, 17, "main").is_none());
         fs::rename(&path, path.with_extension("old")).unwrap();
         std::os::unix::fs::symlink(path.with_extension("old"), &path).unwrap();
         assert!(open_regular(&path).is_none());

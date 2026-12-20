@@ -2,21 +2,21 @@ use super::*;
 use serde_json::json;
 use std::io::Cursor;
 
-fn event(payload: Value) -> Value {
+pub(super) fn event(payload: Value) -> Value {
     json!({"timestamp":"2026-01-01T00:00:00Z","type":"event_msg","payload":payload})
 }
-fn item(turn: &str, body: Value) -> Value {
+pub(super) fn item(turn: &str, body: Value) -> Value {
     event(
         json!({"type":"item_completed","thread_id":"main","turn_id":turn,"completed_at_ms":1100,"item":body}),
     )
 }
-fn message(turn: &str, id: &str, phase: &str, text: &str) -> Value {
+pub(super) fn message(turn: &str, id: &str, phase: &str, text: &str) -> Value {
     item(
         turn,
         json!({"type":"AgentMessage","id":id,"phase":phase,"content":[{"type":"Text","text":text}]}),
     )
 }
-fn start(turn: &str) -> Vec<Value> {
+pub(super) fn start(turn: &str) -> Vec<Value> {
     vec![
         event(json!({"type":"task_started","turn_id":turn,"started_at":1})),
         item(
@@ -25,20 +25,20 @@ fn start(turn: &str) -> Vec<Value> {
         ),
     ]
 }
-fn codex() -> Vec<Value> {
+pub(super) fn codex() -> Vec<Value> {
     let mut rows = vec![
         json!({"type":"session_meta","payload":{"id":"main","session_id":"main","source":"cli","thread_source":"user","originator":"codex-tui","cli_version":"0.177.4"}}),
     ];
     rows.extend(start("one"));
     rows
 }
-fn complete(turn: &str, text: &str) -> Value {
+pub(super) fn complete(turn: &str, text: &str) -> Value {
     event(json!({"type":"task_complete","turn_id":turn,"last_agent_message":text}))
 }
-fn lines(rows: &[Value]) -> String {
+pub(super) fn lines(rows: &[Value]) -> String {
     rows.iter().map(|r| format!("{r}\n")).collect()
 }
-fn replay(cli: &str, rows: &[Value]) -> Reader {
+pub(super) fn replay(cli: &str, rows: &[Value]) -> Reader {
     let mut r = Reader::new(cli, "main", 0);
     for _ in 0..2 {
         r.poll(Cursor::new(lines(rows)), false, false)
@@ -174,7 +174,7 @@ fn partial_line_wrong_thread_and_child_do_not_publish() {
     }
 }
 
-fn candidate_rows(cli: &str) -> Vec<Value> {
+pub(super) fn candidate_rows(cli: &str) -> Vec<Value> {
     let mut rows = vec![if cli == "claude" {
         json!({"type":"user","sessionId":"main","uuid":"input","isSidechain":false,"promptSource":"typed","message":{"role":"user","content":"sample"}})
     } else {
@@ -635,7 +635,7 @@ fn claude_waits_for_matching_tool_and_rejects_unclassified_blocks() {
     let mut interrupted = rows.clone();
     interrupted.insert(
         2,
-        json!({"type":"user","isSidechain":false,"sessionId":"main","interruptedMessageId":"m1"}),
+        json!({"type":"user","isSidechain":false,"sessionId":"main","message":{"role":"user"},"interruptedMessageId":"m1"}),
     );
     assert!(replay("claude", &interrupted).events.is_empty());
     rows[2]["message"]["id"] = json!("another");

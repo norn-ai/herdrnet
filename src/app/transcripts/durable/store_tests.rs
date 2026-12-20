@@ -391,7 +391,17 @@ fn saved_position_survives_loss_of_unsynced_journal_deletion() {
         assert!(image.starts_with(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]));
         drop(db);
         if !synced {
-            fs::write(tmp.0.join("events.db-journal"), image).unwrap();
+            // Match SQLite's private sidecar permissions so a lost unlink
+            // exercises actual recovery rather than a permissions refusal.
+            use std::io::Write;
+            File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(tmp.0.join("events.db-journal"))
+                .unwrap()
+                .write_all(&image)
+                .unwrap();
         }
         db = tmp.open();
         let page = db.read(&log, "first", Some(expected - 1)).unwrap();
@@ -416,18 +426,17 @@ fn saved_position_survives_loss_of_unsynced_journal_deletion() {
 }
 
 #[test]
-fn reopening_reestablishes_delete_mode_before_accepting_events() {
+fn configuration_restores_delete_on_a_private_connection() {
     let tmp = Temp::new();
     let db = tmp.open();
-    let mode = |db: &Store, sql: &str| {
+    let mode = |sql| {
         db.conn
             .query_row(sql, [], |r| r.get::<_, String>(0))
             .unwrap()
     };
-    assert_eq!(mode(&db, "PRAGMA journal_mode=WAL"), "wal");
-    drop(db);
-    let db = tmp.open();
-    assert_eq!(mode(&db, "PRAGMA journal_mode"), "delete");
+    assert_eq!(mode("PRAGMA journal_mode=MEMORY"), "memory");
+    configure_journal(&db.conn).unwrap();
+    assert_eq!(mode("PRAGMA journal_mode"), "delete");
 }
 
 #[test]
@@ -784,6 +793,8 @@ fn future_schema_is_rejected_before_journal_configuration() {
         drop(db);
         let path = tmp.0.join("events.db");
         let original = std::fs::read(&path).unwrap();
+        let watch = Watch::new(&tmp.0);
+        assert_eq!(Store::inspect(&tmp.0), Err(Failure("journal_invalid")));
         for expected in [None, Some(id.as_str())] {
             assert!(matches!(
                 Store::open_expected(&tmp.0, expected),
@@ -793,6 +804,12 @@ fn future_schema_is_rejected_before_journal_configuration() {
                 std::fs::read(&path).unwrap() == original,
                 "changed {mode} database"
             );
+        }
+        watch.assert_unchanged();
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
+        // A read-only SQLite assertion would itself create WAL sidecars.
+        if mode == "wal" {
+            continue;
         }
         // Stand in for a compatible reader. Do not edit the version to reopen.
         let reader =
@@ -837,4 +854,258 @@ fn retirement_audit_is_atomic_and_bounded() {
     assert!(db.retire_reader(&log, "last", 0, (7, 34)).is_err());
     assert!(db.read(&log, "last", None).is_ok());
     assert_eq!(db.retirements().unwrap(), records);
+}
+
+// An after-only directory listing misses WAL files removed at close.
+struct Watch(File);
+impl Watch {
+    fn new(root: &Path) -> Self {
+        use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
+        let name = std::ffi::CString::new(root.as_os_str().as_bytes()).unwrap();
+        // SAFETY: inotify_init1 returns a fresh descriptor on success.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0);
+        // SAFETY: ownership of that descriptor moves to File exactly once.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let mask =
+            libc::IN_CREATE | libc::IN_DELETE | libc::IN_MODIFY | libc::IN_ATTRIB | libc::IN_MOVE;
+        // SAFETY: fd is open and name is a live nul-terminated path.
+        assert!(unsafe { libc::inotify_add_watch(fd, name.as_ptr(), mask) } >= 0);
+        Self(file)
+    }
+    fn assert_unchanged(mut self) {
+        use std::io::Read;
+        let mut buf = [0; 4096];
+        match self.0.read(&mut buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
+            other => panic!(
+                "unexpected database directory activity {other:?} {:?}",
+                String::from_utf8_lossy(&buf[..128])
+            ),
+        }
+    }
+}
+
+#[test]
+fn wal_and_wal_sidecars_are_rejected_without_transient_files() {
+    for version in [3, 4] {
+        for side in ["wal-mode", "-wal", "-shm"] {
+            let tmp = Temp::new();
+            let db = tmp.open();
+            let id = db.id().unwrap();
+            db.conn
+                .pragma_update(None, "user_version", version)
+                .unwrap();
+            if side == "wal-mode" {
+                let mode: String = db
+                    .conn
+                    .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(mode, "wal");
+            }
+            drop(db);
+            if side != "wal-mode" {
+                fs::write(tmp.0.join(format!("events.db{side}")), b"foreign").unwrap();
+            }
+            let before = fs::read(tmp.0.join("events.db")).unwrap();
+            let watch = Watch::new(&tmp.0);
+            let inspected = Store::inspect(&tmp.0);
+            let cold = Store::open(&tmp.0);
+            let transfer = Store::open_expected(&tmp.0, Some(&id));
+            watch.assert_unchanged();
+            assert_eq!(inspected, Err(Failure("journal_invalid")));
+            assert!(matches!(cold, Err(Failure("journal_invalid"))));
+            assert!(matches!(transfer, Err(Failure("journal_invalid"))));
+            assert!(fs::read(tmp.0.join("events.db")).unwrap() == before);
+        }
+    }
+}
+
+#[test]
+fn cold_open_never_migrates_an_unrelated_version_one_database() {
+    let tmp = Temp::new();
+    let db = tmp.open();
+    db.conn.execute_batch("DROP TABLE claude_ids; DROP TABLE transfer; DROP INDEX blocked; DROP INDEX open_logs; ALTER TABLE readers DROP COLUMN blocked_since; DROP TABLE receipts; PRAGMA user_version=1;").unwrap();
+    drop(db);
+    let watch = Watch::new(&tmp.0);
+    let opened = Store::open(&tmp.0);
+    watch.assert_unchanged();
+    assert!(matches!(opened, Err(Failure("journal_invalid"))));
+}
+
+#[test]
+fn preflight_checks_each_header_field_before_sqlite() {
+    use std::os::unix::fs::FileExt;
+    let tmp = Temp::new();
+    drop(tmp.open());
+    let path = tmp.0.join("events.db");
+    let f = File::options().read(true).write(true).open(&path).unwrap();
+    let mut header = [0; 100];
+    f.read_exact_at(&mut header, 0).unwrap();
+    assert_eq!(preflight(&f, &path), Ok(()));
+    for (at, value) in [(0, 0), (18, 2), (19, 2), (60, 1), (63, 4), (63, 0)] {
+        f.write_all_at(&[value], at).unwrap();
+        assert_eq!(
+            preflight(&f, &path),
+            Err(Failure("journal_invalid")),
+            "offset {at}"
+        );
+        f.write_all_at(&header, 0).unwrap();
+    }
+    let other = tmp.0.join("other");
+    fs::copy(&path, &other).unwrap();
+    assert_eq!(preflight(&f, &other), Err(Failure("journal_changed")));
+    f.set_len(99).unwrap();
+    assert_eq!(preflight(&f, &path), Err(Failure("journal_invalid")));
+}
+
+#[test]
+fn wal_only_upgrade_never_checkpoints_a_foreign_database() {
+    let tmp = Temp::new();
+    let id = tmp.open().id().unwrap();
+    let path = tmp.0.join("events.db");
+    let writer = Connection::open(&path).unwrap();
+    let mode: String = writer
+        .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    writer.execute_batch("PRAGMA user_version=4;").unwrap();
+    let snapshot = || {
+        ["events.db", "events.db-wal", "events.db-shm"]
+            .map(|name| fs::read(tmp.0.join(name)).unwrap())
+    };
+    assert_eq!(
+        writer
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        4
+    );
+    let before = snapshot();
+    assert_eq!(&before[0][60..64], &3u32.to_be_bytes());
+    let watch = Watch::new(&tmp.0);
+    assert_eq!(Store::inspect(&tmp.0), Err(Failure("journal_invalid")));
+    for expected in [Some(id.as_str()), None] {
+        assert!(matches!(
+            Store::open_expected(&tmp.0, expected),
+            Err(Failure("journal_invalid"))
+        ));
+    }
+    watch.assert_unchanged();
+    assert!(snapshot() == before);
+}
+
+#[test]
+fn recovered_image_is_validated_even_when_the_header_passed() {
+    let tmp = Temp::new();
+    let db = tmp.open();
+    let id = db.id().unwrap();
+    db.conn.pragma_update(None, "user_version", 4).unwrap();
+    assert_eq!(
+        validate_existing(&db.conn, Some(&id)),
+        Err(Failure("journal_invalid"))
+    );
+}
+
+#[test]
+fn rollback_probe_rejects_a_substituted_main_or_journal() {
+    let tmp = Temp::new();
+    drop(tmp.open());
+    let path = tmp.0.join("events.db");
+    let journal = tmp.0.join("events.db-journal");
+    std::os::unix::fs::symlink(&path, &journal).unwrap();
+    let watch = Watch::new(&tmp.0);
+    assert!(matches!(
+        Store::open(&tmp.0),
+        Err(Failure("unsafe_journal"))
+    ));
+    watch.assert_unchanged();
+    fs::remove_file(&journal).unwrap();
+    let f = File::open(&path).unwrap();
+    fs::rename(&path, tmp.0.join("original")).unwrap();
+    fs::copy(tmp.0.join("original"), &path).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&journal)
+        .unwrap();
+    assert_eq!(
+        check_rollback(&f, &path, None),
+        Err(Failure("journal_changed"))
+    );
+}
+
+#[test]
+fn rejected_header_never_opens_sqlite_and_recovery_rechecks_sidecar_identity() {
+    use rusqlite::{auto_extension, ffi};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    };
+    const CHILD: &str = "HERDR_TEST_PREFLIGHT_OBSERVER";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    static OPENS: AtomicUsize = AtomicUsize::new(0);
+    static SWAP: OnceLock<std::path::PathBuf> = OnceLock::new();
+    unsafe extern "C" fn opened(
+        _: *mut ffi::sqlite3,
+        _: *mut *mut std::ffi::c_char,
+        _: *const ffi::sqlite3_api_routines,
+    ) -> i32 {
+        OPENS.fetch_add(1, Ordering::SeqCst);
+        if let Some(path) = SWAP.get() {
+            if fs::rename(path.with_file_name("replacement"), path).is_err() {
+                return ffi::SQLITE_IOERR;
+            }
+        }
+        ffi::SQLITE_OK
+    }
+    let tmp = Temp::new();
+    let id = tmp.open().id().unwrap();
+    let path = tmp.0.join("events.db");
+    let raw = File::options().read(true).write(true).open(&path).unwrap();
+    // SAFETY: this child owns its process-wide observer. It never calls SQLite,
+    // retains connection pointers or unwinds through the C boundary.
+    unsafe { auto_extension::register_auto_extension(opened) }.unwrap();
+    raw.write_all_at(&4u32.to_be_bytes(), 60).unwrap();
+    assert_eq!(Store::inspect(&tmp.0), Err(Failure("journal_invalid")));
+    assert!(matches!(
+        Store::open_expected(&tmp.0, Some(&id)),
+        Err(Failure("journal_invalid"))
+    ));
+    assert!(matches!(
+        Store::open(&tmp.0),
+        Err(Failure("journal_invalid"))
+    ));
+    assert_eq!(OPENS.load(Ordering::SeqCst), 0);
+    raw.write_all_at(&3u32.to_be_bytes(), 60).unwrap();
+    let journal = tmp.0.join("events.db-journal");
+    for name in ["events.db-journal", "replacement"] {
+        File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(tmp.0.join(name))
+            .unwrap();
+    }
+    SWAP.set(journal).unwrap();
+    // Opening the private recovery copy replaces the original sidecar.
+    // The live database must never be opened with the replacement.
+    assert!(matches!(
+        Store::open_expected(&tmp.0, Some(&id)),
+        Err(Failure("journal_changed"))
+    ));
+    assert_eq!(OPENS.load(Ordering::SeqCst), 1);
 }

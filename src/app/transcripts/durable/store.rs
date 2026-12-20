@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 type Result<T> = std::result::Result<T, Failure>;
@@ -88,6 +88,114 @@ fn configure_journal(conn: &Connection) -> Result<()> {
     }
     Ok(())
 }
+// Even a read-only SQLite connection can create WAL sidecars. Check the
+// pinned descriptor before either inspection or writable open.
+fn preflight(file: &File, path: &Path) -> Result<()> {
+    let mut header = [0; 100];
+    file.read_exact_at(&mut header, 0)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::UnexpectedEof => Failure("journal_invalid"),
+            _ => Failure("retry_storage"),
+        })?;
+    let version = u32::from_be_bytes([header[60], header[61], header[62], header[63]]);
+    if &header[..16] != b"SQLite format 3\0"
+        || header[18] != 1
+        || header[19] != 1
+        || !matches!(version, 1..=3)
+    {
+        return Err(Failure("journal_invalid"));
+    }
+    for name in ["events.db-wal", "events.db-shm"] {
+        if present(&path.with_file_name(name))? {
+            return Err(Failure("journal_invalid"));
+        }
+    }
+    same_file(file, path)
+}
+
+fn same_file(file: &File, path: &Path) -> Result<()> {
+    let actual = fs::symlink_metadata(path).map_err(|_| Failure("journal_missing"))?;
+    let pinned = file.metadata().map_err(|_| Failure("journal_missing"))?;
+    if (actual.dev(), actual.ino()) != (pinned.dev(), pinned.ino()) {
+        return Err(Failure("journal_changed"));
+    }
+    Ok(())
+}
+
+fn present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(Failure("retry_storage")),
+    }
+}
+
+fn read_file(path: &Path) -> Result<File> {
+    valid(path, false)?;
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| Failure("retry_storage"))
+}
+
+fn validate_existing(conn: &Connection, expected: Option<&str>) -> Result<u32> {
+    let id = Store::identity(conn)?;
+    if expected.is_some_and(|expected| id != expected) {
+        return Err(Failure("journal_changed"));
+    }
+    let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if !matches!(version, 1..=3) {
+        return Err(Failure("journal_invalid"));
+    }
+    // user_version alone does not establish that this is a herdr journal.
+    let tables: u32 = conn.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table'
+        AND name IN ('identity','pending','ranges','streams','readers','events','receipts')",
+        [],
+        |r| r.get(0),
+    )?;
+    if tables != 7 {
+        return Err(Failure("journal_invalid"));
+    }
+    Ok(version)
+}
+
+// The identity page can itself be uncommitted. Recover a private copy
+// first so that rejecting a foreign identity never consumes its journal.
+fn check_rollback(file: &File, path: &Path, expected: Option<&str>) -> Result<()> {
+    let journal = path.with_file_name("events.db-journal");
+    if !present(&journal)? {
+        return Ok(());
+    }
+    let rollback = read_file(&journal)?;
+    let scratch = tempfile::Builder::new()
+        .prefix("herdr-recovery-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .map_err(|_| Failure("retry_storage"))?;
+    let copy = scratch.path().join("events.db");
+    for (mut source, target) in [
+        (file, copy.clone()),
+        (&rollback, scratch.path().join("events.db-journal")),
+    ] {
+        let mut out = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(target)
+            .map_err(|_| Failure("retry_storage"))?;
+        std::io::copy(&mut source, &mut out).map_err(|_| Failure("retry_storage"))?;
+    }
+    let probe = Connection::open_with_flags(
+        copy,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    validate_existing(&probe, expected)?;
+    same_file(&rollback, &journal)?;
+    same_file(file, path)
+}
+
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_expected(root, None)
@@ -126,27 +234,20 @@ impl Store {
             std::fs::TryLockError::Error(_) => Failure("retry_storage"),
         })?;
         let lock = WriterLock(lock);
+        if !create {
+            preflight(&lock.0, &path)?;
+            check_rollback(&lock.0, &path, expected)?;
+        }
         let conn = Connection::open_with_flags(
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        // A read-write identity query rolls back a hot journal under our
-        // exclusive writer lock. Do not migrate a foreign database.
-        if let Some(id) = expected {
-            if Self::identity(&conn)? != id {
-                return Err(Failure("journal_changed"));
-            }
-        }
-        // journal_mode=DELETE can persist a mode change even if we later
-        // decline to migrate. Only configure databases we understand.
+        // SQLite may now recover a verified rollback journal. Recheck
+        // the actual connection before configuration and migration.
         let version = if create {
-            1 // Initial schema below.
+            1
         } else {
-            let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            if !matches!(version, 1..=3) {
-                return Err(Failure("journal_invalid"));
-            }
-            version
+            validate_existing(&conn, expected)?
         };
         configure_journal(&conn)?;
         if create {
@@ -188,15 +289,7 @@ impl Store {
         Ok(db)
     }
     pub fn check_file(&self) -> Result<()> {
-        let actual = fs::symlink_metadata(&self.path).map_err(|_| Failure("journal_missing"))?;
-        let pinned = self
-            .lock
-            .0
-            .metadata()
-            .map_err(|_| Failure("journal_missing"))?;
-        if (actual.dev(), actual.ino()) != (pinned.dev(), pinned.ino()) {
-            return Err(Failure("journal_changed"));
-        }
+        same_file(&self.lock.0, &self.path)?;
         valid(&self.path, false)
     }
     fn identity(conn: &Connection) -> Result<String> {
@@ -210,7 +303,8 @@ impl Store {
         let path = fs::canonicalize(root)
             .map_err(|_| Failure("retry_storage"))?
             .join("events.db");
-        valid(&path, false)?;
+        let header_file = read_file(&path)?;
+        preflight(&header_file, &path)?;
         let conn = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,

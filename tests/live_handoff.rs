@@ -3027,7 +3027,7 @@ fn check_degraded_handoff(error: &str) {
         lock.try_lock().unwrap();
     } else {
         let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch("PRAGMA user_version=4; CREATE TABLE future(body TEXT); INSERT INTO future VALUES('pending');").unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA user_version=4; CREATE TABLE future(body TEXT); INSERT INTO future VALUES('pending');").unwrap();
     }
     let original = fs::read(&path).unwrap();
     let server = spawn_server_with_env(
@@ -3074,7 +3074,8 @@ fn check_degraded_handoff(error: &str) {
     }
     let state = info();
     let panes = request(&api, json!({"id":"list","method":"pane.list","params":{}}));
-    let unchanged = fs::read(&path).unwrap() == original;
+    let unchanged =
+        fs::read(&path).unwrap() == original && fs::read_dir(&root).unwrap().count() == 1;
     request(
         &api,
         json!({"id":"stop","method":"server.stop","params":{}}),

@@ -1916,6 +1916,15 @@ mod recovery_tests {
         assert!(fs::read(root.join("events.db-journal"))
             .unwrap()
             .starts_with(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]));
+        // A foreign opener must not consume or alter even a hot journal.
+        let original = fs::read(root.join("events.db")).unwrap();
+        let rollback = fs::read(root.join("events.db-journal")).unwrap();
+        assert!(matches!(
+            Store::open_expected(&root, Some("wrong")),
+            Err(Failure("journal_changed"))
+        ));
+        assert!(fs::read(root.join("events.db")).unwrap() == original);
+        assert!(fs::read(root.join("events.db-journal")).unwrap() == rollback);
         let mut replacement = Journal {
             expected: Some(id.clone()),
             ..Default::default()

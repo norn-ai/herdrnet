@@ -145,7 +145,8 @@ impl Store {
             sync_dir(root)?;
             sync_dir(root.parent().ok_or(Failure("unsafe_journal"))?)?;
         }
-        match conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? {
+        let version = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?;
+        match version {
             1 => {
                 conn.execute_batch("BEGIN IMMEDIATE;
                     ALTER TABLE readers ADD COLUMN blocked_since INTEGER;
@@ -155,8 +156,13 @@ impl Store {
                 conn.execute("UPDATE readers SET blocked_since=? WHERE EXISTS(SELECT 1 FROM streams s WHERE s.log=readers.log AND s.high/256>readers.ack/256 AND readers.ack/256=s.floor/256)",[now_unix_ms()])?;
                 conn.execute_batch("PRAGMA user_version=2; COMMIT;")?;
             }
-            2 => {}
+            2 | 3 => {}
             _ => return Err(Failure("journal_invalid")),
+        }
+        if version < 3 {
+            conn.execute_batch("BEGIN IMMEDIATE;
+                CREATE TABLE claude_ids(log TEXT REFERENCES streams, rev INTEGER, ids TEXT NOT NULL, PRIMARY KEY(log,rev)) WITHOUT ROWID;
+                PRAGMA user_version=3; COMMIT;")?;
         }
         let directory = File::open(root).map_err(|_| Failure("retry_storage"))?;
         let db = Self {
@@ -344,11 +350,44 @@ impl Store {
         )?;
         Ok((rev, parse(body)?))
     }
+    pub fn restore_reader(&self, log: &str, mut value: Value) -> Result<Option<super::Reader>> {
+        let invalid = || Failure("journal_invalid");
+        if value["cli"] == "claude" && value["seen"].is_number() {
+            let inputs = value["seen"].as_u64().ok_or_else(invalid)?;
+            let blocks = value["evidence"]["blocks"].as_u64().ok_or_else(invalid)?;
+            let mut seen = std::collections::HashSet::new();
+            let mut pairs = std::collections::HashSet::new();
+            let mut q = self
+                .conn
+                .prepare("SELECT ids FROM claude_ids WHERE log=?")?;
+            let mut rows = q.query([log])?;
+            while let Some(row) = rows.next()? {
+                let ids: Vec<(String, Option<u64>)> =
+                    serde_json::from_str(&row.get::<_, String>(0)?).map_err(|_| invalid())?;
+                for (id, index) in ids {
+                    let fresh = match index {
+                        Some(i) => pairs.insert((id, i)),
+                        None => seen.insert(id),
+                    };
+                    if !fresh {
+                        return Err(invalid());
+                    }
+                }
+            }
+            if seen.len() as u64 != inputs || pairs.len() as u64 != blocks {
+                return Err(invalid());
+            }
+            value["seen"] = json!(seen);
+            value["evidence"]["blocks"] = json!(pairs);
+        }
+        serde_json::from_value(value).map_err(|_| invalid())
+    }
     fn commit(
         &mut self,
         log: &str,
         checkpoint: Option<(u64, &Value)>,
         facts: &[Fact],
+        ids: &[(String, Option<u64>)],
     ) -> Result<Vec<u64>> {
         self.check_file()?;
         let tx = self.conn.transaction()?;
@@ -410,6 +449,14 @@ impl Store {
             positions.push(high);
         }
         if let Some((rev, state)) = checkpoint {
+            if state["closed"] == true {
+                tx.execute("DELETE FROM claude_ids WHERE log=?", [log])?;
+            } else if !ids.is_empty() {
+                tx.execute(
+                    "INSERT INTO claude_ids VALUES(?,?,?)",
+                    params![log, rev, json!(ids).to_string()],
+                )?;
+            }
             if let Some(decisions) = state.get("records") {
                 tx.execute(
                     "INSERT INTO ranges VALUES(?,?,?)",
@@ -438,10 +485,20 @@ impl Store {
         Ok(positions)
     }
     pub fn save(&mut self, log: &str, rev: u64, state: &Value, facts: &[Fact]) -> Result<Vec<u64>> {
-        self.commit(log, Some((rev, state)), facts)
+        self.commit(log, Some((rev, state)), facts, &[])
+    }
+    pub fn save_with_ids(
+        &mut self,
+        log: &str,
+        rev: u64,
+        state: &Value,
+        facts: &[Fact],
+        ids: &[(String, Option<u64>)],
+    ) -> Result<Vec<u64>> {
+        self.commit(log, Some((rev, state)), facts, ids)
     }
     pub fn append(&mut self, log: &str, f: &Fact) -> Result<u64> {
-        self.commit(log, None, std::slice::from_ref(f))?
+        self.commit(log, None, std::slice::from_ref(f), &[])?
             .pop()
             .ok_or(Failure("journal_invalid"))
     }

@@ -650,3 +650,67 @@ fn fresh_receipts_require_the_pinned_directory_after_commit() {
     assert_eq!(db.append(&log, &facts[2]).unwrap(), 3);
     assert_eq!(db.read(&log, "first", None).unwrap()["last_seq"], 3);
 }
+
+#[test]
+fn claude_ids_are_atomic_scoped_validated_and_removed_only_at_close() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let log = bind(&mut db);
+    let other = db.register("other", "first", &json!({})).unwrap()["log_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut reader = super::super::Reader::new("claude", "main", 0);
+    let sample = crate::transcript::tests::candidate_rows("claude");
+    reader.decisions = Some(Vec::new());
+    reader.poll(
+        std::io::Cursor::new(crate::transcript::tests::lines(&[
+            sample[0].clone(),
+            sample[5].clone(),
+        ])),
+        false,
+        false,
+    );
+    let (snapshot, ids) = reader.claude_checkpoint(false);
+    assert_eq!(ids.len(), 2);
+    let count = |db: &Store, log: &str| {
+        db.conn
+            .query_row("SELECT count(*) FROM claude_ids WHERE log=?", [log], |r| {
+                r.get::<_, u64>(0)
+            })
+            .unwrap()
+    };
+    let state = json!({"reader":snapshot});
+    db.save_with_ids(&other, 0, &state, &[], &ids).unwrap();
+    assert!(db.save_with_ids(&log, 1, &state, &[], &ids).is_err());
+    assert_eq!(count(&db, &log), 0);
+    db.save_with_ids(&log, 0, &state, &[], &ids).unwrap();
+    db.restore_reader(&log, snapshot.clone()).unwrap();
+    for key in ["/seen", "/evidence/blocks"] {
+        let mut damaged = snapshot.clone();
+        *damaged.pointer_mut(key).unwrap() = json!(0);
+        assert!(matches!(
+            db.restore_reader(&log, damaged),
+            Err(Failure("journal_invalid"))
+        ));
+    }
+    db.conn
+        .execute(
+            "UPDATE claude_ids SET ids=? WHERE log=?",
+            params![json!([ids[0], ids[0], ids[1]]).to_string(), log],
+        )
+        .unwrap();
+    assert!(matches!(
+        db.restore_reader(&log, snapshot.clone()),
+        Err(Failure("journal_invalid"))
+    ));
+    assert!(db.save(&log, 5, &json!({"closed":true}), &[]).is_err());
+    assert_eq!(count(&db, &log), 1);
+    db.save(&log, 1, &json!({"closed":true}), &[]).unwrap();
+    assert_eq!(count(&db, &log), 0);
+    assert_eq!(count(&db, &other), 1);
+    assert!(matches!(
+        db.restore_reader(&log, snapshot),
+        Err(Failure("journal_invalid"))
+    ));
+}

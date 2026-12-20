@@ -63,8 +63,7 @@ impl Lane {
         if rev != 0 {
             scan.owner = serde_json::from_value(saved["owner"].clone())
                 .map_err(|_| Failure("journal_invalid"))?;
-            scan.reader = serde_json::from_value(saved["reader"].clone())
-                .map_err(|_| Failure("journal_invalid"))?;
+            scan.reader = db.restore_reader(log, saved["reader"].clone())?;
             scan.verified_end = saved["verified_end"].as_u64();
             scan.contested = saved["contested"] == true;
         }
@@ -93,18 +92,26 @@ impl Lane {
             .ok_or(Failure("ownership_unverified"))?;
         let boundary = anchor(file, reader.offset)?;
         let events = facts(b, reader);
+        let rewind = pending.is_some() && !self.closed && b.cli == "claude";
+        let (snapshot, ids) = if rewind || self.closed {
+            (Value::Null, Vec::new())
+        } else if b.cli == "claude" {
+            reader.claude_checkpoint(!self.saved["reader"]["seen"].is_number())
+        } else {
+            (json!(reader), Vec::new())
+        };
         let mut state = json!({"owner":self.scan.owner,"verified_end":self.scan.verified_end,
             "rotation":self.rotation,"retiring":self.retiring,"closed":self.closed,"contested":self.scan.contested,"records":records,
-            "pending":pending,"position":pending.unwrap_or(reader.offset),"reader":reader,
+            "pending":pending,"position":pending.unwrap_or(reader.offset),"reader":snapshot,
             "parsed":reader.offset,"anchor":boundary});
         // Unclassified candidates are never serialized. Reparse the unresolved
         // suffix from the preceding safe checkpoint on restart.
-        if pending.is_some() && !self.closed && b.cli == "claude" {
+        if rewind {
             for key in ["reader", "anchor", "position", "parsed"] {
                 state[key] = self.saved[key].clone();
             }
         }
-        db.save(log, self.rev, &state, &events)?;
+        db.save_with_ids(log, self.rev, &state, &events, &ids)?;
         self.saved = state;
         self.rev += 1;
         Ok(())
@@ -326,6 +333,7 @@ impl Lane {
             .ok_or(Failure("journal_invalid"))?
             .insert("closed".into(), json!(true));
         state["gap_from_byte"] = json!(gap);
+        state["reader"] = Value::Null;
         db.save(log, self.rev, &state, &facts)?;
         self.closed = true;
         Ok(())

@@ -20,6 +20,9 @@ pub(super) struct Evidence {
     history: ClaudeHistory,
     blocks: HashSet<(String, u64)>,
     #[serde(skip)]
+    #[cfg(target_os = "linux")]
+    new_ids: Vec<(String, Option<u64>)>,
+    #[serde(skip)]
     pub(super) before_tool: Vec<Value>,
 }
 
@@ -39,6 +42,10 @@ impl Reader {
         }
         if !self.seen.insert(id.clone()) {
             return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if self.cli == "claude" && self.decisions.is_some() {
+            self.evidence.new_ids.push((id.clone(), None));
         }
         if !queued || self.turn.is_none() {
             self.turn = Some(id.clone());
@@ -154,6 +161,10 @@ impl Reader {
         if !self.evidence.blocks.insert((uuid.into(), index)) {
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
+        if self.decisions.is_some() {
+            self.evidence.new_ids.push((uuid.into(), Some(index)));
+        }
         if block["type"] == "tool_use" {
             if msg["stop_reason"] == "tool_use" {
                 for event in std::mem::take(&mut self.evidence.before_tool) {
@@ -236,5 +247,36 @@ impl Reader {
             self.publish(event);
         }
         Ok(())
+    }
+}
+
+// The durable reader needs every past ID to reject late duplicates. Keep
+// them in memory, but serialize only additions since the last safe cursor.
+#[cfg(target_os = "linux")]
+impl Reader {
+    pub(crate) fn claude_checkpoint(
+        &mut self,
+        inline: bool,
+    ) -> (Value, Vec<(String, Option<u64>)>) {
+        let inputs = std::mem::take(&mut self.seen);
+        let blocks = std::mem::take(&mut self.evidence.blocks);
+        let mut value = json!(self);
+        value["seen"] = json!(inputs.len());
+        value["evidence"]["blocks"] = json!(blocks.len());
+        self.seen = inputs;
+        self.evidence.blocks = blocks;
+        let mut delta = std::mem::take(&mut self.evidence.new_ids);
+        if inline {
+            // The first safe checkpoint also imports any version-2 IDs.
+            delta.clear();
+            delta.extend(self.seen.iter().cloned().map(|id| (id, None)));
+            delta.extend(
+                self.evidence
+                    .blocks
+                    .iter()
+                    .map(|(id, i)| (id.clone(), Some(*i))),
+            );
+        }
+        (value, delta)
     }
 }

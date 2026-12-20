@@ -309,6 +309,19 @@ fn pending_claude_block_is_only_a_position_until_tool_proof() {
         db.read(&log, "reader", None).unwrap()["events"][0]["event"]["text"],
         "candidate-secret"
     );
+    // A rewind must leave the ID history at the same boundary as the
+    // reader. Even a subsequent reopen must see exactly one copy of each ID.
+    let mut l = Lane::load(&db, &log).unwrap();
+    let safe = l.saved["position"].clone();
+    fs::write(&path, lines(&rows[..4])).unwrap();
+    read(&mut l, &mut db);
+    let mut l = Lane::load(&db, &log).unwrap();
+    assert_eq!(l.saved["position"], safe);
+    assert!(l.saved["pending"].is_number());
+    fs::write(&path, lines(&rows[..5])).unwrap();
+    read(&mut l, &mut db);
+    let _ = Lane::load(&db, &log).unwrap();
+    assert_eq!(db.read(&log, "reader", None).unwrap()["last_seq"], 2);
     fs::remove_dir_all(root).unwrap();
 }
 #[test]
@@ -703,6 +716,117 @@ fn checkpoint_size_at_observed_codex_volumes() {
             .unwrap();
         println!("{label} high={high} before={before} after={} free={free} checkpoints={} first={} avg={} peak={} last={} total={}",fs::metadata(file).unwrap().len(),sizes.len(),sizes[0],sizes.iter().sum::<usize>()/sizes.len(),sizes.iter().max().unwrap(),sizes.last().unwrap(),sizes.iter().sum::<usize>());
         drop(conn);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn claude_history_survives_compact_checkpoints_and_repeated_old_rows() {
+    for pinned in [true, false] {
+        let (root, mut db, log) = fixture();
+        let path = root.join("source");
+        let sample = candidate_rows("claude");
+        let mut rows = Vec::new();
+        for i in 0..400 {
+            let mut input = sample[0].clone();
+            input["uuid"] = json!(format!("i{i:035}"));
+            let mut reply = sample[5].clone();
+            reply["uuid"] = json!(format!("r{i:035}"));
+            rows.extend([input, reply]);
+        }
+        fs::write(&path, lines(&rows)).unwrap();
+        let file = fs::File::open(&path).unwrap();
+        let owner = synthetic_owner(&file);
+        let b = binding("claude");
+        let mut lane = Lane::default();
+        let read = |lane: &mut Lane, db: &mut Store| {
+            let end = file.metadata().unwrap().len();
+            loop {
+                lane.page(
+                    db,
+                    &log,
+                    &b,
+                    (owner, file.try_clone().unwrap(), end),
+                    true,
+                    false,
+                    &Sweep::new(Instant::now()),
+                )
+                .unwrap();
+                let r = lane.scan.reader.as_ref().unwrap();
+                assert!(r.paused.is_none());
+                if r.offset == end {
+                    break;
+                }
+            }
+        };
+        read(&mut lane, &mut db);
+        assert_eq!(db.read(&log, "reader", None).unwrap()["last_seq"], 400);
+        assert!(db.checkpoint(&log).unwrap().1.to_string().len() < 8192);
+        let restored = Lane::load(&db, &log).unwrap();
+        assert_eq!(
+            json!(restored.scan.reader)["seen"]
+                .as_array()
+                .unwrap()
+                .len(),
+            400
+        );
+        assert_eq!(
+            json!(restored.scan.reader)["evidence"]["blocks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            400
+        );
+        // Reopening an inline version-2 checkpoint must seed the new table
+        // before a later compact checkpoint replaces the old copy.
+        let mut inline = lane.saved.clone();
+        inline["reader"] = json!(lane.scan.reader);
+        let old = rusqlite::Connection::open(root.join("events.db")).unwrap();
+        old.execute_batch("DROP TABLE claude_ids; PRAGMA user_version=2;")
+            .unwrap();
+        old.execute("UPDATE streams SET checkpoint=?", [inline.to_string()])
+            .unwrap();
+        drop(old);
+        drop(db);
+        let mut db = Store::open(&root).unwrap();
+        let mut lane = Lane::load(&db, &log).unwrap();
+        let mut next = sample[5].clone();
+        next["uuid"] = json!("fresh");
+        let extra = lines(&[rows[0].clone(), rows[1].clone(), next]);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(extra.as_bytes())
+            .unwrap();
+        read(&mut lane, &mut db);
+        let mut recovered = Lane::load(&db, &log).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(extra.as_bytes())
+            .unwrap();
+        read(&mut recovered, &mut db);
+        let mut page = db.read(&log, "reader", None).unwrap();
+        assert_eq!(page["last_seq"], 401);
+        while page["events"].as_array().unwrap().last().unwrap()["seq"] != 401 {
+            let cursor = page["events"].as_array().unwrap().last().unwrap()["seq"].as_u64();
+            page = db.read(&log, "reader", cursor).unwrap();
+        }
+        assert_eq!(
+            page["events"].as_array().unwrap().last().unwrap()["event"]["turn_id"],
+            rows[798]["uuid"]
+        );
+        let mut last = if pinned {
+            recovered
+        } else {
+            Lane::load(&db, &log).unwrap()
+        };
+        last.retire(&mut db, &log, &b, &Sweep::new(Instant::now()))
+            .unwrap();
+        assert!(last.closed);
+        assert!(db.checkpoint(&log).unwrap().1["reader"].is_null());
         fs::remove_dir_all(root).unwrap();
     }
 }

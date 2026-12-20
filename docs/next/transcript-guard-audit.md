@@ -759,3 +759,17 @@ Apply one change at a time to a disposable copy. Run `cargo nextest run --locked
 | S21 | Omit publication directory sync | `test_receipt_cannot_cross_calls_and_spool_is_synced_first` |
 | S22 | Trust pending bytes without revalidation | `test_private_spool_and_metadata_are_checked_on_reopen` |
 | S23 | Spool before field validation | `test_lost_response_legacy_ok_and_replay` |
+
+### Power-loss durability
+
+The clean store tests passed. Apply each change alone and run `cargo nextest run --locked --bin herdr -E 'test(transcripts::durable::store::tests)'`. All seven variants failed. See the acceptance notes for the separate syscall trace and EIO injection.
+
+| ID | Mutation | Witness |
+| --- | --- | --- |
+| DC1 | Restore synchronous FULL on the DELETE writer | `saved_position_survives_loss_of_unsynced_journal_deletion` recovered 0 after returning 1 |
+| DC2 | Query the current journal mode without setting DELETE | `reopening_reestablishes_delete_mode_before_accepting_events` |
+| DC3 | Omit the explicit directory barrier for duplicate-only retries | `saved_position_survives_loss_of_unsynced_journal_deletion` returned 3 despite a failed flush |
+| DC4 | Ignore the commit error after journal deletion | `saved_position_survives_loss_of_unsynced_journal_deletion` required a retry |
+| DC5 | Omit the synchronous setting | `saved_position_survives_loss_of_unsynced_journal_deletion` lost the event on recovery |
+| DC6 | Request WAL with the existing single-database transfer contract | `reopening_reestablishes_delete_mode_before_accepting_events` |
+| DC7 | Accept SQLite declining the requested mode | `refused_journal_mode_cannot_authorize_a_writer` |

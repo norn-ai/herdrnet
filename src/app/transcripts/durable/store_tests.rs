@@ -286,3 +286,153 @@ fn foreign_owner_is_rejected_even_with_private_modes() {
         Err(Failure("unsafe_journal"))
     );
 }
+
+// Only the isolated child installs this observer. Keep the actual hot journal
+// image so a missing directory barrier can be tested with real SQLite recovery.
+#[test]
+fn saved_position_survives_loss_of_unsynced_journal_deletion() {
+    use rusqlite::ffi;
+    use std::{ffi::CStr, os::unix::ffi::OsStrExt, sync::Mutex};
+
+    const CHILD: &str = "HERDR_TEST_JOURNAL_POWER_CUT";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FAIL_SYNC: AtomicBool = AtomicBool::new(false);
+    static IMAGE: Mutex<Option<(Vec<u8>, bool)>> = Mutex::new(None);
+    unsafe extern "C" fn observe(
+        _vfs: *mut ffi::sqlite3_vfs,
+        name: *const libc::c_char,
+        sync: libc::c_int,
+    ) -> libc::c_int {
+        // SAFETY: SQLite supplies a terminated path. The built-in Unix VFS
+        // stays registered for the lifetime of this dedicated test process.
+        unsafe {
+            let unix = ffi::sqlite3_vfs_find(c"unix".as_ptr());
+            let path = Path::new(std::ffi::OsStr::from_bytes(CStr::from_ptr(name).to_bytes()));
+            let image = fs::read(path);
+            let Some(delete) = (*unix).xDelete else {
+                return ffi::SQLITE_IOERR_DELETE;
+            };
+            if FAIL_SYNC.swap(false, Ordering::SeqCst) {
+                // Model a directory sync error after a successful unlink.
+                let rc = delete(unix, name, 0);
+                return if rc == ffi::SQLITE_OK {
+                    ffi::SQLITE_IOERR_DIR_FSYNC
+                } else {
+                    rc
+                };
+            }
+            let rc = delete(unix, name, sync);
+            if rc == ffi::SQLITE_OK {
+                if let (Ok(bytes), Ok(mut slot)) = (image, IMAGE.lock()) {
+                    *slot = Some((bytes, sync & 1 != 0));
+                }
+            }
+            rc
+        }
+    }
+
+    // SAFETY: copy the static Unix method table, changing only the name
+    // and delete callback. The registered copy lives until child exit.
+    unsafe {
+        let unix = ffi::sqlite3_vfs_find(c"unix".as_ptr());
+        assert!(!unix.is_null());
+        let vfs = Box::leak(Box::new(std::ptr::read(unix)));
+        vfs.zName = c"journal-power-cut".as_ptr();
+        vfs.xDelete = Some(observe);
+        assert_eq!(ffi::sqlite3_vfs_register(vfs, 1), ffi::SQLITE_OK);
+    }
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let log = bind(&mut db);
+    let fact = Fact::new(
+        json!(["hook", "one"]),
+        json!({"type":"integration","action":"completed"}),
+    );
+    for expected in 1..=2 {
+        let mode: String = db
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let level: i32 = db
+            .conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        eprintln!("journal_mode={mode} synchronous={level}");
+        assert_eq!(mode, "delete");
+        IMAGE.lock().unwrap().take();
+        let event = Fact::new(json!([fact.key, expected]), fact.event.clone());
+        let saved = db.append(&log, &event).unwrap();
+        eprintln!("saved={saved}");
+        assert_eq!(saved, expected);
+        let (image, synced) = IMAGE
+            .lock()
+            .unwrap()
+            .take()
+            .expect("no journal deletion before receipt");
+        assert!(image.starts_with(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]));
+        drop(db);
+        if !synced {
+            fs::write(tmp.0.join("events.db-journal"), image).unwrap();
+        }
+        db = tmp.open();
+        let page = db.read(&log, "first", Some(expected - 1)).unwrap();
+        assert_eq!(page["last_seq"], saved, "acknowledged event rolled back");
+        assert_eq!(page["events"][0]["source_id"], event.key);
+        assert_eq!(page["events"][0]["event"], event.event);
+        assert_eq!(db.append(&log, &event).unwrap(), saved);
+    }
+    FAIL_SYNC.store(true, Ordering::SeqCst);
+    assert_eq!(db.append(&log, &fact), Err(Failure("retry_storage")));
+    assert!(!FAIL_SYNC.load(Ordering::SeqCst));
+    drop(db);
+    let mut db = tmp.open();
+    // The row is already visible despite the failed directory flush.
+    // A duplicate INSERT may be a no-op, so its COMMIT provides no barrier.
+    let directory = std::mem::replace(&mut db.directory, File::open("/dev/null").unwrap());
+    assert_eq!(db.append(&log, &fact), Err(Failure("retry_storage")));
+    db.directory = directory;
+    assert_eq!(db.append(&log, &fact).unwrap(), 3);
+    eprintln!("retried=3");
+    assert_eq!(db.read(&log, "first", None).unwrap()["last_seq"], 3);
+}
+
+#[test]
+fn reopening_reestablishes_delete_mode_before_accepting_events() {
+    let tmp = Temp::new();
+    let db = tmp.open();
+    let mode = |db: &Store, sql: &str| {
+        db.conn
+            .query_row(sql, [], |r| r.get::<_, String>(0))
+            .unwrap()
+    };
+    assert_eq!(mode(&db, "PRAGMA journal_mode=WAL"), "wal");
+    drop(db);
+    let db = tmp.open();
+    assert_eq!(mode(&db, "PRAGMA journal_mode"), "delete");
+}
+
+#[test]
+fn refused_journal_mode_cannot_authorize_a_writer() {
+    // SQLite accepts the pragma on a memory database but returns "memory".
+    let conn = Connection::open_in_memory().unwrap();
+    assert_eq!(configure_journal(&conn), Err(Failure("journal_invalid")));
+}

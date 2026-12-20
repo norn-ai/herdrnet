@@ -27,6 +27,7 @@ fn parse(s: String) -> Result<Value> {
 pub(super) struct Store {
     conn: Connection,
     lock: File,
+    directory: File,
     path: std::path::PathBuf,
 }
 pub(super) struct Fact {
@@ -61,6 +62,19 @@ fn sync_dir(path: &Path) -> Result<()> {
         .and_then(|f| f.sync_all())
         .map_err(|_| Failure("retry_storage"))
 }
+fn configure_journal(conn: &Connection) -> Result<()> {
+    // In DELETE mode the commit point is the rollback journal unlink.
+    // EXTRA synchronizes its directory before COMMIT returns, including
+    // on a replacement writer's newly opened connection.
+    conn.execute_batch(
+        "PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;",
+    )?;
+    let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+    if mode != "delete" {
+        return Err(Failure("journal_invalid"));
+    }
+    Ok(())
+}
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         let create = match fs::DirBuilder::new().mode(0o700).create(root) {
@@ -92,9 +106,7 @@ impl Store {
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        conn.execute_batch(
-            "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;",
-        )?;
+        configure_journal(&conn)?;
         if create {
             conn.execute_batch("BEGIN IMMEDIATE;
         CREATE TABLE identity(id TEXT NOT NULL);
@@ -112,7 +124,13 @@ impl Store {
         if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? != 1 {
             return Err(Failure("journal_invalid"));
         }
-        let db = Self { conn, lock, path };
+        let directory = File::open(root).map_err(|_| Failure("retry_storage"))?;
+        let db = Self {
+            conn,
+            lock,
+            path,
+            directory,
+        };
         db.check_file()?;
         Ok(db)
     }
@@ -245,6 +263,7 @@ impl Store {
         if paused.is_some() {
             return Err(Failure("source_conflict"));
         }
+        let previous_high = high;
         let mut positions = Vec::new();
         for f in facts {
             let key = f.key.to_string();
@@ -309,6 +328,14 @@ impl Store {
         }
         tx.execute("UPDATE streams SET high=? WHERE log=?", params![high, log])?;
         tx.commit()?;
+        // A retry can see a row whose previous COMMIT failed after unlink.
+        // A duplicate-only transaction may not write any pages, so SQLite
+        // would have no new journal to delete and no directory sync to do.
+        if checkpoint.is_none() && high == previous_high {
+            self.directory
+                .sync_all()
+                .map_err(|_| Failure("retry_storage"))?;
+        }
         Ok(positions)
     }
     pub fn save(&mut self, log: &str, rev: u64, state: &Value, facts: &[Fact]) -> Result<Vec<u64>> {

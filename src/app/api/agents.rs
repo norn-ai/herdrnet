@@ -134,6 +134,21 @@ impl App {
         })
     }
 
+    pub(super) fn handle_agent_events(&mut self, id: String, params: AgentRepliesParams) -> String {
+        let resolved = match self.resolve_agent(&params.target) {
+            Ok(agent) => agent,
+            Err(err) => return encode_error_body(id, err),
+        };
+        match self.read_transcript(&resolved.terminal_id, params.after_seq) {
+            Some(stream) => encode_success(id, ResponseResult::AgentEvents { stream }),
+            None => encode_error(
+                id,
+                "agent_events_unavailable",
+                "no matching live transcript",
+            ),
+        }
+    }
+
     pub(super) fn handle_agent_replies(
         &mut self,
         id: String,
@@ -1216,6 +1231,30 @@ mod tests {
             .set_detected_state(Some(Agent::Claude), AgentState::Idle);
         let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
         (app, public_pane_id)
+    }
+
+    #[test]
+    fn transcript_info_reports_pauses_and_no_replay() {
+        use crate::api::schema::{EmptyParams, Method};
+        let (mut app, _) = claude_app();
+        let result = api_request(&mut app, Method::AgentEventsInfo(EmptyParams::default()));
+        let info = &result["result"]["info"];
+        assert_eq!(info["active"], serde_json::json!([]));
+        assert!(info["server_instance"].is_string());
+        for flag in [
+            "durable_accept",
+            "continuous_replay",
+            "ack",
+            "handoff",
+            "ready",
+        ] {
+            assert_eq!(info[flag], false);
+        }
+        for cli in ["claude", "agy"] {
+            assert_eq!(info["integrations"][cli]["paused"], "visibility_unverified");
+            assert_eq!(info["integrations"][cli]["public_messages"], false);
+        }
+        assert_eq!(info["integrations"]["codex"]["cancel"], "turn_aborted");
     }
 
     #[test]

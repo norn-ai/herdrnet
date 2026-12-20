@@ -31,6 +31,7 @@ mod tab_bar_status;
 mod terminal_targets;
 mod terminal_titles;
 mod theme_sync;
+mod transcripts;
 mod window_title;
 mod worktrees;
 
@@ -107,6 +108,7 @@ impl AppPolicy {
 }
 
 pub struct App {
+    transcripts: transcripts::Feeds,
     pub state: AppState,
     pub(crate) pane_graphics: pane_graphics::Runtime,
     pub(crate) pane_graphics_files: Arc<crate::pane_graphics_files::FileStore>,
@@ -602,6 +604,7 @@ impl App {
             pane_graphics_files: Arc::new(crate::pane_graphics_files::FileStore::default()),
             direct_graphics_available: false,
             pixel_mouse_available: false,
+            transcripts: Default::default(),
             terminal_runtimes: restored_terminal_runtimes,
             event_tx,
             event_rx,

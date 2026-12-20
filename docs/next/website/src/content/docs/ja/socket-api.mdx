@@ -103,7 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | ペイン | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_agent_reply`、`pane.report_agent_tool_call`、`pane.report_agent_request`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.set_remote_answers`、`pane.close`、`pane.wait_for_output` |
 | ポップアップ | `popup.close` |
 | レイアウト | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| エージェント | `agent.list`、`agent.list_network`、`agent.get`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
+| エージェント | `agent.list`、`agent.list_network`、`agent.get`、`agent.events.info`、`agent.events.read`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
 | イベント | `events.subscribe`、`events.wait` |
 | インテグレーション | `integration.install`、`integration.uninstall` |
 | プラグイン | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -638,6 +638,22 @@ workspace の get/list 応答は結果の `tokens` マップを公開し、ス�
 短寿命のメタデータには `ttl_ms` を使ってください。`1` から `86400000` ミリ秒の間でなければなりません。置き換え・クリア・ペインまたはワークスペースのクローズまで残るべきメタデータでは省略します。表示フィールドは従来どおりソース単位で失効し、呼び出しで更新した各トークンには個別の期限が設定されます。トークンメタデータはサーバー再起動後に復元されません。
 
 フックが順不同で更新を送る可能性がある場合は `seq` を使ってください。同じ `source` について、最後に受理されたシーケンス以下のシーケンス番号を持つ報告は、API には受理されますがペイン状態には無視されます。ペインまたはワークスペースが存続する間、シーケンス付きトークン報告を送れる異なるソースは最大 32 個です。クリアや失効でもそのソース枠は解放されません。
+
+### ライブ記録イベント
+
+```json
+{"id":"probe","method":"agent.events.info","params":{}}
+```
+
+```json
+{"id":"read","method":"agent.events.read","params":{"target":"w1:p1","after_seq":2}}
+```
+
+稼働中のサーバーで `result.info` を確認します。サーバーインスタンス、世代、各 CLI の形式と判定根拠、使用中のファイルの検証結果を返します。第 1 世代では永続ログ、再生、受領確認、引き継ぎ時の復元を提供せず、`ready` は false です。メソッドがない場合や `paused` が null でない場合は切り替えを保留します。
+
+`agent.events.read` は `agent.get` と同様にローカルの対象を解決します。`result.stream` は任意の `after_seq` より後のメモリ上のイベントを最大 128 件返します。端末、セッション、プロセス、最古の番号を確認してください。対象を確認できない場合は `agent_events_unavailable` を返します。未完了の終了は `info.exited` に記録し、終了コードやシグナルを推測しません。
+
+Linux では前景プロセスが既定の記録ファイルを書き込み用に開いている必要があります。Codex TUI 0.177.4 のユーザースレッドでのみ本文を公開します。完了した commentary と非同期通知は進捗です。最終回答とキャンセルには同じターンの完了または中止の記録が必要です。コマンド時刻は null の場合があります。入力 ID はファイルから取得します。Claude と agy は公開の証拠が不足しているため保留します。本文の質問からリモート要求は生成しません。既存の最終回答と呼び出しの API は変わりません。
 
 ## エージェントの会話履歴
 

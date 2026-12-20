@@ -131,6 +131,10 @@ pub enum Method {
     AgentRead(AgentReadParams),
     #[serde(rename = "agent.explain")]
     AgentExplain(AgentTarget),
+    #[serde(rename = "agent.events.info")]
+    AgentEventsInfo(EmptyParams),
+    #[serde(rename = "agent.events.read")]
+    AgentEventsRead(AgentRepliesParams),
     #[serde(rename = "agent.replies")]
     AgentReplies(AgentRepliesParams),
     #[serde(rename = "agent.history")]

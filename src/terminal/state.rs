@@ -179,6 +179,7 @@ pub struct TerminalState {
     /// The `last_agent_state_change_seq` of a state change that nobody is
     /// notified of; see [`TerminalState::last_agent_state_change_is_quiet`].
     quiet_agent_state_change_seq: Option<u64>,
+    pub(crate) conversation_epoch: u64,
     agent_replies: AgentReplies,
     agent_requests: AgentRequests,
     agent_tool_calls: AgentToolCalls,
@@ -226,6 +227,7 @@ impl TerminalState {
             last_agent_state_change_at: None,
             last_agent_completion_seq: None,
             quiet_agent_state_change_seq: None,
+            conversation_epoch: 0,
             agent_replies: AgentReplies::default(),
             agent_requests: AgentRequests::default(),
             agent_tool_calls: AgentToolCalls::default(),
@@ -305,7 +307,6 @@ impl TerminalState {
         self
     }
 
-    #[cfg(any(windows, test))]
     pub(crate) fn agent_process_exited_within(&self, now: Instant, max_age: Duration) -> bool {
         self.recent_agent_process_exit
             .is_some_and(|exit| now.saturating_duration_since(exit.observed_at) <= max_age)
@@ -2443,6 +2444,7 @@ impl TerminalState {
     /// Drops the replies, tool calls, and pending requests that belong to the
     /// agent's current conversation.
     pub fn clear_agent_conversation(&mut self) {
+        self.conversation_epoch += 1;
         self.agent_replies.clear();
         self.agent_tool_calls.clear();
         self.agent_requests.clear();
@@ -2503,7 +2505,7 @@ impl TerminalState {
         })
     }
 
-    fn pending_background_work_active(&self) -> bool {
+    pub(crate) fn pending_background_work_active(&self) -> bool {
         self.pending_background_work
             .as_ref()
             .is_some_and(|pending| {

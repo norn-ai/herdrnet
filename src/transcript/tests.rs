@@ -302,3 +302,111 @@ fn cancelled_step_or_quoted_interrupt_cannot_end_a_turn() {
         }
     }
 }
+
+#[test]
+fn resume_skips_old_turn_and_tracks_joined_input_positions() {
+    let mut rows = codex();
+    rows.extend([
+        message("one", "a", "final_answer", "private"),
+        complete("one", "private"),
+    ]);
+    let mut second = start("two");
+    second[0]["payload"]["started_at"] = json!(2);
+    rows.extend(second);
+    rows.extend([
+        message("two", "a", "commentary", "waiting"),
+        item("two", json!({"type":"UserMessage","id":"joined"})),
+        message("two", "b", "final_answer", "done"),
+        complete("two", "done"),
+    ]);
+    let mut r = Reader::new("codex", "main", 2);
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert_eq!(r.events.len(), 3);
+    assert_eq!(r.events[0]["inputs"], json!(["input-two"]));
+    assert_eq!(r.events[1]["inputs"], json!(["input-two", "joined"]));
+    assert_eq!(r.events[2]["inputs"], r.events[1]["inputs"]);
+    assert!(r.events[0]["offset"].as_u64() < r.events[1]["offset"].as_u64());
+    assert!(!json!(r.events).to_string().contains("private"));
+}
+
+#[test]
+fn a_late_command_after_cancel_never_reopens_the_turn() {
+    let mut rows = codex();
+    rows.extend([
+        message("one", "a", "final_answer", "private"),
+        event(json!({"type":"turn_aborted","turn_id":"one"})),
+    ]);
+    let mut r = replay("codex", &rows);
+    rows.extend(start("two"));
+    rows.push(item(
+        "one",
+        json!({"type":"CommandExecution","id":"cmd","status":"unknown"}),
+    ));
+    rows.push(event(
+        json!({"type":"task_complete","turn_id":"two","last_agent_message":null}),
+    ));
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert_eq!(r.events.len(), 3);
+    assert_eq!(r.events[0]["reason"], "cancelled");
+    assert_eq!(r.events[1]["turn_id"], "one");
+    assert_eq!(r.events[1]["result"], "unknown");
+    assert_eq!(r.events[2]["reason"], "completed");
+    assert!(of(&r, "reply").is_empty());
+}
+
+#[test]
+fn mismatch_truncation_and_missing_location_pause_without_inventing_a_final() {
+    let mut rows = codex();
+    rows.push(message("one", "a", "final_answer", "private"));
+    rows.push(complete("one", "other"));
+    assert_eq!(replay("codex", &rows).paused, Some("final_mismatch"));
+    let mut r = replay("codex", &codex());
+    r.poll(Cursor::new(""), false, false);
+    assert_eq!(r.paused, Some("file_truncated"));
+    let mut rows = candidate_rows("claude");
+    rows[1]["apiBlockIndex"] = Value::Null;
+    assert_eq!(replay("claude", &rows).paused, Some("missing_block_index"));
+}
+
+#[test]
+fn check_full_text_before_truncating_unicode_and_wait_for_newline() {
+    let text = "界".repeat(25_000);
+    let mut rows = codex();
+    rows.extend([
+        message("one", "a", "final_answer", &text),
+        complete("one", &text),
+    ]);
+    let mut r = Reader::new("codex", "main", 0);
+    r.poll(Cursor::new(lines(&rows).trim_end()), false, false);
+    assert!(r.events.is_empty());
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert_eq!(r.events[0]["truncated"], true);
+    assert_eq!(r.events[0]["text"].as_str().unwrap().len(), 65535);
+    assert_eq!(r.events[1]["type"], "turn.ended");
+}
+
+#[test]
+fn paused_formats_track_phase_evidence_without_disclosing_text() {
+    let mut rows = candidate_rows("claude");
+    rows.push(json!({"type":"system","uuid":"stop","isSidechain":false,"sessionId":"main","subtype":"stop_hook_summary","preventedContinuation":false}));
+    let claude = replay("claude", &rows);
+    assert_eq!(claude.evidence.progress, 2);
+    assert!(claude.evidence.stop_seen);
+    assert!(claude.events.is_empty());
+    let mut agy = Reader::new("agy", "main", 0);
+    agy.poll(Cursor::new(lines(&candidate_rows("agy"))), false, true);
+    assert_eq!(agy.evidence.progress, 4);
+    assert!(agy.events.is_empty());
+}
+
+#[test]
+fn rechecked_block_without_a_waiter_is_stuck_once_and_never_answerable() {
+    let mut r = replay("codex", &codex());
+    r.confirm_blocked(true);
+    r.confirm_blocked(true);
+    assert_eq!(of(&r, "stuck").len(), 1);
+    assert!(of(&r, "opened").is_empty());
+    r.confirm_blocked(false);
+    r.confirm_blocked(true);
+    assert_eq!(of(&r, "stuck").len(), 2);
+}

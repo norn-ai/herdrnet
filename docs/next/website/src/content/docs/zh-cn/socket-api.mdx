@@ -103,7 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | 窗格 | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_agent_reply`、`pane.report_agent_tool_call`、`pane.report_agent_request`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.set_remote_answers`、`pane.close`、`pane.wait_for_output` |
 | 弹窗 | `popup.close` |
 | 布局 | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| 智能体 | `agent.list`、`agent.list_network`、`agent.get`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
+| 智能体 | `agent.list`、`agent.list_network`、`agent.get`、`agent.events.info`、`agent.events.read`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
 | 事件 | `events.subscribe`、`events.wait` |
 | 集成 | `integration.install`、`integration.uninstall` |
 | 插件 | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -634,6 +634,22 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 短期元数据用 `ttl_ms`。取值必须在 `1` 到 `86400000` 毫秒之间。想让元数据保留到被替换、清除或窗格或工作区关闭时,省略 `ttl_ms`。展示字段继续按来源过期;该次调用更新的每个令牌都有独立期限。令牌元数据不会在服务器重启后恢复。
 
 钩子可能乱序发送更新时,使用 `seq`。对同一 `source`,序号小于等于最后接受序号的上报会被 API 接受,但被窗格状态忽略。每个窗格或工作区在其生命周期内最多接受来自 32 个不同来源的带序号令牌上报;清除或过期不会释放这些来源名额。
+
+### 实时记录事件
+
+```json
+{"id":"probe","method":"agent.events.info","params":{}}
+```
+
+```json
+{"id":"read","method":"agent.events.read","params":{"target":"w1:p1","after_seq":2}}
+```
+
+在运行中的服务上查询 `result.info`，核对服务实例、协议代次、各 CLI 的格式、判定依据和实际文件检查。第一代没有持久日志、重放、确认或热交接恢复，`ready` 始终为 false。缺少方法或 `paused` 非空时暂停切换。
+
+`agent.events.read` 按 `agent.get` 的规则解析本地目标。`result.stream` 返回序号大于可选参数 `after_seq` 的内存事件，最多保留 128 条。推进游标前核对终端、会话、进程实例和最早保留序号。绑定不可用时返回 `agent_events_unavailable`。未结算退出列在 `info.exited`，不推断退出码或信号。
+
+Linux 要求前台进程以可写方式打开匹配的默认记录文件。只有 Codex TUI 0.177.4 用户线程发布正文。完整的 commentary 和异步通知属于进展，最终回复需要同轮完成记录核对，取消需要同轮中止记录。命令时间可为空，输入标识来自文件。Claude 和 agy 缺少独立的公开可见性证明，保持暂停。文本提问不会生成远程请求。旧最终回复和调用接口的语义不变。
 
 ## 智能体对话历史
 

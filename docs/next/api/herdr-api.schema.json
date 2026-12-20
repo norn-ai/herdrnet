@@ -6159,6 +6159,38 @@
         {
           "properties": {
             "method": {
+              "const": "agent.events.info",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.events.read",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentRepliesParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "agent.replies",
               "type": "string"
             },
@@ -10981,6 +11013,34 @@
               "required": [
                 "type",
                 "agents"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "info": true,
+                "type": {
+                  "const": "agent_events_info",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "info"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "stream": true,
+                "type": {
+                  "const": "agent_events",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "stream"
               ],
               "type": "object"
             },

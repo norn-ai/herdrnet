@@ -1664,6 +1664,7 @@ impl App {
             return invalid_agent(id);
         };
         // Ignored reports are acknowledged too; hooks never retry them.
+        self.transcripts.wake();
         self.state.record_agent_reply(
             pane_id,
             crate::terminal::agent_replies::AgentReplyReport {

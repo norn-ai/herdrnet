@@ -1142,6 +1142,15 @@ impl App {
             }
             Method::AgentRead(params) => return self.handle_agent_read(request.id, params),
             Method::AgentExplain(target) => return self.handle_agent_explain(request.id, target),
+            Method::AgentEventsInfo(_) => {
+                return responses::encode_success(
+                    request.id,
+                    ResponseResult::AgentEventsInfo {
+                        info: self.transcripts.info(),
+                    },
+                )
+            }
+            Method::AgentEventsRead(params) => return self.handle_agent_events(request.id, params),
             Method::AgentReplies(params) => return self.handle_agent_replies(request.id, params),
             Method::AgentToolCalls(params) => {
                 return self.handle_agent_tool_calls(request.id, params);

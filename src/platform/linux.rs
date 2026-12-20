@@ -26,6 +26,8 @@ pub(crate) use super::unix_common::{
 #[cfg(test)]
 mod config_file_tests;
 
+mod transcript;
+pub(crate) use transcript::owned_transcript;
 mod shutdown;
 pub(crate) use shutdown::monitor_host_shutdown;
 

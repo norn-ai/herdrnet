@@ -1,0 +1,180 @@
+use super::*;
+use crate::terminal::agent_replies::MAX_AGENT_REPLY_BYTES;
+
+impl Reader {
+    pub(super) fn codex(&mut self, row: &Value, held: bool) -> Check {
+        let p = &row["payload"];
+        if row["type"] == "session_meta" {
+            if p["id"] != self.session
+                || p["session_id"] != self.session
+                || p["source"] != "cli"
+                || p["thread_source"] != "user"
+                || p["originator"] != "codex-tui"
+            {
+                return Err("unverified_thread");
+            }
+            if p["cli_version"] != VERSION {
+                return Err("unsupported_version");
+            }
+            self.version = Some(VERSION.into());
+            return Ok(());
+        }
+        if self.version.is_none() {
+            return Err("missing_metadata");
+        }
+        if row["type"] != "event_msg" {
+            return Ok(());
+        }
+        let kind = required(&p["type"])?;
+        if kind == "task_started" {
+            let turn = required(&p["turn_id"])?;
+            if p["started_at"].as_u64().ok_or("missing_start")? < self.since {
+                return Ok(());
+            }
+            if self.end.is_some() && !held {
+                self.finish();
+            }
+            if self.turn.is_some() || self.finished.contains(turn) {
+                return Err("unsettled_turn");
+            }
+            self.turn = Some(turn.into());
+            return Ok(());
+        }
+        if !matches!(kind, "item_completed" | "turn_aborted" | "task_complete") {
+            return Ok(());
+        }
+        let turn = required(&p["turn_id"])?;
+        let item = &p["item"];
+        if kind == "item_completed" && p["thread_id"] != self.session {
+            return Err("thread_mismatch");
+        }
+        let late = self.finished.contains(turn);
+        if self.turn.as_deref() != Some(turn) && !late {
+            // Prior turns in a resumed file predate the owning process.
+            if self.turn.is_none() {
+                return Ok(());
+            }
+            return Err("turn_mismatch");
+        }
+        let mut event = json!({
+            "turn_id":turn, "offset":self.offset, "observed_at_ms":now_unix_ms(),
+            "source_at_ms":p["completed_at_ms"].as_u64(), "source":"codex", "inputs":self.inputs
+        });
+        if kind != "item_completed" {
+            if late || self.end.is_some() {
+                return Ok(());
+            }
+            if self.inputs.is_empty() {
+                return Err("missing_input");
+            }
+            if kind == "turn_aborted" {
+                self.pending = None;
+                event["reason"] = json!("cancelled");
+            } else {
+                let text = self
+                    .pending
+                    .as_ref()
+                    .and_then(|v| v["text"].as_str())
+                    .map(str::to_owned);
+                if !matches!(
+                    p.get("last_agent_message"),
+                    Some(Value::Null | Value::String(_))
+                ) || text.as_deref()
+                    != p["last_agent_message"].as_str().filter(|s| !s.is_empty())
+                {
+                    return Err("final_mismatch");
+                }
+                if let Some(reply) = &mut self.pending {
+                    let mut text = text.unwrap_or_default();
+                    let truncated = text.len() > MAX_AGENT_REPLY_BYTES;
+                    text.truncate(text.floor_char_boundary(MAX_AGENT_REPLY_BYTES));
+                    reply["text"] = json!(text);
+                    reply["truncated"] = json!(truncated);
+                }
+                event["reason"] = json!("completed");
+            }
+            event["type"] = json!("turn.ended");
+            event["source_at_ms"] =
+                json!(p["completed_at"].as_u64().and_then(|s| s.checked_mul(1000)));
+            self.end = Some(event);
+            return Ok(());
+        }
+        let ty = required(&item["type"])?;
+        if !matches!(ty, "UserMessage" | "AgentMessage" | "CommandExecution") {
+            return Ok(());
+        }
+        let id = required(&item["id"])?;
+        if late && ty != "CommandExecution" {
+            return Ok(());
+        }
+        if !late && !self.seen.insert(id.into()) {
+            return Ok(());
+        }
+        if ty == "UserMessage" {
+            if self.end.is_some() || self.pending.is_some() {
+                return Err("input_after_final");
+            }
+            self.inputs.push(id.into());
+            return Ok(());
+        }
+        if !late && self.inputs.is_empty() {
+            return Err("missing_input");
+        }
+        event["id"] = json!(id);
+        if ty == "CommandExecution" {
+            event["type"] = json!("tool");
+            event["name"] = json!("CommandExecution");
+            event["phase"] = json!("end");
+            event["started_at_ms"] = json!(p["started_at_ms"].as_u64());
+            event["ended_at_ms"] = json!(p["completed_at_ms"].as_u64());
+            event["exit_code"] = json!(item["exit_code"].as_i64());
+            event["result"] = json!(
+                match (item["status"].as_str(), item["exit_code"].as_i64()) {
+                    (Some("failed"), _) => "failed",
+                    (Some("completed"), Some(0)) => "success",
+                    (_, Some(n)) if n != 0 => "failed",
+                    _ => "unknown",
+                }
+            );
+            if late {
+                event["inputs"] = Value::Null;
+            }
+            self.publish(event);
+            return Ok(());
+        }
+        if self.end.is_some() || self.pending.is_some() {
+            return Err("unexpected_continuation");
+        }
+        let phase = match (item["phase"].as_str(), item.get("delivery")) {
+            (Some("commentary" | "final_answer"), Some(v)) if v == "async" => "progress",
+            (Some("commentary"), None) => "progress",
+            (Some("final_answer"), None) => "final",
+            _ => return Err("unknown_phase"),
+        };
+        let mut text = String::new();
+        for part in item["content"].as_array().ok_or("missing_content")? {
+            if part["type"] != "Text" {
+                return Err("unknown_content");
+            }
+            if !text.is_empty() {
+                text.push('\n')
+            }
+            text.push_str(part["text"].as_str().ok_or("invalid_text")?);
+        }
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        event["type"] = json!("reply");
+        event["phase"] = json!(phase);
+        if phase == "final" {
+            event["text"] = json!(text);
+            self.pending = Some(event);
+        } else {
+            event["truncated"] = json!(text.len() > MAX_AGENT_REPLY_BYTES);
+            text.truncate(text.floor_char_boundary(MAX_AGENT_REPLY_BYTES));
+            event["text"] = json!(text);
+            self.publish(event);
+        }
+        Ok(())
+    }
+}

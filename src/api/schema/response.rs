@@ -114,6 +114,12 @@ pub enum ResponseResult {
     AgentList {
         agents: Vec<AgentInfo>,
     },
+    AgentEventsInfo {
+        info: serde_json::Value,
+    },
+    AgentEvents {
+        stream: serde_json::Value,
+    },
     AgentReplies {
         agent: AgentInfo,
         replies: Vec<AgentReplyInfo>,

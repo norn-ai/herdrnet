@@ -866,3 +866,24 @@ pub(crate) fn queue_desktop_notification(
         }
     }
 }
+
+/// The identity of the process and the open file must remain stable between reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TranscriptOwner {
+    pub pid: u32,
+    pub born: u64,
+    pub since: u64,
+    pub device: u64,
+    pub inode: u64,
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn owned_transcript(
+    _: u32,
+    _: &str,
+    _: &str,
+) -> Option<(TranscriptOwner, std::fs::File)> {
+    None
+}
+
+pub(crate) const TRANSCRIPT_OWNERSHIP: bool = cfg!(target_os = "linux");

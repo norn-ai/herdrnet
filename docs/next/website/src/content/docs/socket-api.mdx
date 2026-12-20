@@ -107,7 +107,7 @@ Raw socket method names use dot notation:
 | Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.graphics.info`, `pane.graphics.set`, `pane.graphics.clear`, `pane.graphics.stream`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_agent_reply`, `pane.report_agent_tool_call`, `pane.report_agent_request`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.set_remote_answers`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
-| Agent | `agent.list`, `agent.list_network`, `agent.get`, `agent.replies`, `agent.history`, `agent.tool_calls`, `agent.requests`, `agent.answer`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.call`, `agent.deliver_call_notice`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.hide`, `agent.show`, `agent.start`, `agent.start_in_new_workspace`, `agent.view.set`, `agent.view.clear` |
+| Agent | `agent.list`, `agent.list_network`, `agent.get`, `agent.events.info`, `agent.events.read`, `agent.replies`, `agent.history`, `agent.tool_calls`, `agent.requests`, `agent.answer`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.call`, `agent.deliver_call_notice`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.hide`, `agent.show`, `agent.start`, `agent.start_in_new_workspace`, `agent.view.set`, `agent.view.clear` |
 | Events | `events.subscribe`, `events.wait` |
 | Integrations | `integration.install`, `integration.uninstall` |
 | Plugins | `plugin.link`, `plugin.list`, `plugin.unlink`, `plugin.enable`, `plugin.disable`, `plugin.action.list`, `plugin.action.invoke`, `plugin.log.list`, `plugin.pane.open`, `plugin.pane.focus`, `plugin.pane.close` |
@@ -984,6 +984,22 @@ Presentation text is normalized before storage. Herdr trims surrounding whitespa
 Use `ttl_ms` for short-lived metadata. It must be between `1` and `86400000` milliseconds. Omit `ttl_ms` for metadata that should stay until replaced, cleared, or the pane/workspace closes. Presentation fields retain their existing source-scoped expiry behavior; each token updated by the call receives its own deadline. Token metadata is not restored after a server restart.
 
 Use `seq` when a hook may send updates out of order. For the same `source`, reports with a sequence number less than or equal to the last accepted sequence are accepted by the API but ignored by the pane state. A pane or workspace accepts sequenced token reports from at most 32 distinct sources during its lifetime; clearing or expiry does not release those source slots.
+
+### Live transcript events
+
+```json
+{"id":"probe","method":"agent.events.info","params":{}}
+```
+
+```json
+{"id":"read","method":"agent.events.read","params":{"target":"w1:p1","after_seq":2}}
+```
+
+Check `result.info` on the running server. It lists the server instance, generation, supported formats, evidence for each CLI and active file checks. Generation 1 has no durable log, replay, acknowledgments or handoff recovery. `ready` stays false. A missing method or a non-null `paused` reason prevents switching.
+
+`agent.events.read` resolves a local agent like `agent.get`. It returns `result.stream` with up to 128 volatile events after the optional exclusive `after_seq`. Check the terminal, session, process instance and first retained sequence before advancing. An unavailable binding returns `agent_events_unavailable`. Unsettled exits are listed in `info.exited` without inferred codes or signals.
+
+Linux requires the foreground executable to hold the matching default transcript open for writing. Only Codex TUI 0.177.4 user threads publish text. Complete commentary and async notifications are progress. A final needs a matching task completion. Cancellation requires a same-turn abort. Command times can be null. Input IDs come from the file. Claude and agy lack independent proof of public visibility and remain paused. Questions in text create no remote request. Existing final-reply and call APIs are unchanged.
 
 ## Agent conversation history
 

@@ -3470,6 +3470,7 @@ impl HeadlessServer {
             self.app.run_agent_manifest_update_check();
         }
 
+        self.app.poll_transcripts(now);
         changed |= self.app.run_hidden_idle_sweep_if_due(now);
 
         if self

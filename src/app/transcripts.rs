@@ -644,6 +644,10 @@ impl Feeds {
         self.next = None;
     }
     pub(super) fn info(&self) -> Value {
+        self.info_with_help(&platform::AGY_HELP)
+    }
+
+    fn info_with_help(&self, help: &platform::AgyHelp) -> Value {
         static SERVER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let server = SERVER.get_or_init(|| {
             format!(
@@ -690,7 +694,7 @@ impl Feeds {
                 "agy":{
                     "format":"PLANNER_RESPONSE.content", "failures":failures("agy"), "ownership":linux,
                     "mode":"interactive","owner_evidence":"writable_presence_lock",
-                    "excluded_launch_modes":platform::agy_excluded_launch_modes(),
+                    "excluded_launch_modes":help.excluded_launch_modes(),
                     "public_messages":linux, "complete_paused":"status_evidence_and_transcript_drain_pending",
                     "identity":["session","step_index"], "progress":linux, "final":false,
                     "complete":false, "cancel":false, "tools":false, "tool_start":false,
@@ -846,6 +850,26 @@ mod tests {
         assert_eq!(active["isolated_turns"], 1);
         assert_eq!(active["last_turn_issue"], "final_mismatch");
         assert_eq!(active["last_turn_issue_offset"], 42);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capability_query_observes_worker_refresh_only_in_its_own_registry() {
+        let feeds = Feeds::default();
+        let help = platform::AgyHelp::default();
+        let contains = |info: Value| {
+            info["integrations"]["agy"]["excluded_launch_modes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "info-fixture")
+        };
+        assert!(!contains(feeds.info_with_help(&help)));
+        std::thread::scope(|scope| {
+            scope.spawn(|| help.load_fixture_commands()).join().unwrap();
+        });
+        assert!(contains(feeds.info_with_help(&help)));
+        assert!(!contains(feeds.info()));
     }
 
     fn checking_feed(cli: &str) -> Feed {

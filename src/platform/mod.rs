@@ -889,33 +889,32 @@ pub(crate) fn owned_transcript(
 
 // Seed the declaration before the first registration. Never discard known
 // exclusions when an update removes commands or old processes stay alive.
-type AgySubcommands = std::sync::RwLock<std::collections::BTreeSet<String>>;
+pub(crate) static AGY_HELP: std::sync::LazyLock<AgyHelp> =
+    std::sync::LazyLock::new(AgyHelp::default);
 
-fn with_agy_subcommands<T>(use_commands: impl FnOnce(&AgySubcommands) -> T) -> T {
-    fn initial() -> AgySubcommands {
-        AgySubcommands::new(
-            include_str!("agy-subcommands.txt")
-                .lines()
-                .map(String::from)
-                .collect(),
-        )
-    }
-    #[cfg(not(test))]
-    {
-        static COMMANDS: std::sync::LazyLock<AgySubcommands> = std::sync::LazyLock::new(initial);
-        use_commands(&COMMANDS)
-    }
-    // Each libtest thread owns its synthetic CLI installation. Its help
-    // output must never change another test's capability response.
-    #[cfg(test)]
-    {
-        thread_local! { static COMMANDS: AgySubcommands = initial(); }
-        COMMANDS.with(use_commands)
+pub(crate) struct AgyHelp {
+    commands: std::sync::RwLock<std::collections::BTreeSet<String>>,
+    #[cfg(target_os = "linux")]
+    samples: linux::AgySamples,
+}
+
+impl Default for AgyHelp {
+    fn default() -> Self {
+        Self {
+            commands: std::sync::RwLock::new(
+                include_str!("agy-subcommands.txt")
+                    .lines()
+                    .map(String::from)
+                    .collect(),
+            ),
+            #[cfg(target_os = "linux")]
+            samples: Default::default(),
+        }
     }
 }
 
-pub(crate) fn agy_excluded_launch_modes() -> Vec<String> {
-    with_agy_subcommands(|commands| {
+impl AgyHelp {
+    pub(crate) fn excluded_launch_modes(&self) -> Vec<String> {
         [
             "-p",
             "--p",
@@ -930,9 +929,15 @@ pub(crate) fn agy_excluded_launch_modes() -> Vec<String> {
         ]
         .into_iter()
         .map(String::from)
-        .chain(commands.read().expect("agy command list").iter().cloned())
+        .chain(
+            self.commands
+                .read()
+                .expect("agy command list")
+                .iter()
+                .cloned(),
+        )
         .collect()
-    })
+    }
 }
 
 pub(crate) const TRANSCRIPT_OWNERSHIP: bool = cfg!(target_os = "linux");

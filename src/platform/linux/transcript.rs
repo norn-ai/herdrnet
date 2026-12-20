@@ -1,7 +1,7 @@
-mod agy_help;
+pub(super) mod agy_help;
 
 use super::foreground_process_group_id;
-use crate::platform::TranscriptOwner;
+use crate::platform::{AgyHelp, TranscriptOwner, AGY_HELP};
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -110,19 +110,19 @@ fn writable(info: &str) -> bool {
 
 // The presence lock identifies the conversation. Exclude only modes
 // where local transcript records do not represent one interactive TUI.
-fn interactive_agy(args: &[u8]) -> bool {
-    let Some(raw) = args.strip_suffix(&[0]) else {
-        return false;
-    };
-    let mut args = raw.split(|b| *b == 0);
-    if args.next().is_none_or(|s| s.is_empty()) {
-        return false;
-    }
-    crate::platform::with_agy_subcommands(|known| {
-        known
+impl AgyHelp {
+    fn interactive_agy(&self, args: &[u8]) -> bool {
+        let Some(raw) = args.strip_suffix(&[0]) else {
+            return false;
+        };
+        let mut args = raw.split(|b| *b == 0);
+        if args.next().is_none_or(|s| s.is_empty()) {
+            return false;
+        }
+        self.commands
             .read()
             .is_ok_and(|commands| interactive_args(args, &commands))
-    })
+    }
 }
 
 fn interactive_args<'a>(
@@ -171,14 +171,14 @@ fn owns_lock(info: &str, pid: u32) -> bool {
     })
 }
 
-fn agy_path(home: &Path, pid: u32, id: &str) -> Result<PathBuf, &'static str> {
+fn agy_path(help: &AgyHelp, home: &Path, pid: u32, id: &str) -> Result<PathBuf, &'static str> {
     let path = locked_agy_path(home, pid, id).ok_or(UNVERIFIED)?;
-    let refreshed = agy_help::refresh(home, pid).ok_or("agy_help_unavailable")?;
+    let refreshed = help.refresh(home, pid).ok_or("agy_help_unavailable")?;
     if refreshed && locked_agy_path(home, pid, id).as_ref() != Some(&path) {
         return Err(UNVERIFIED);
     }
     let args = fs::read(format!("/proc/{pid}/cmdline")).map_err(|_| UNVERIFIED)?;
-    if !interactive_agy(&args) {
+    if !help.interactive_agy(&args) {
         return Err("agy_launch_excluded");
     }
     Ok(path)
@@ -214,7 +214,7 @@ pub(crate) fn owned_transcript(
     let home = std::env::home_dir()
         .and_then(|path| path.canonicalize().ok())
         .ok_or(UNVERIFIED)?;
-    verify_owner(&home, cli, id, checks, || {
+    verify_owner(&AGY_HELP, &home, cli, id, checks, || {
         let pid = foreground_process_group_id(child)?;
         Some((pid, birth(pid)?))
     })
@@ -228,6 +228,7 @@ fn open_session(path: &Path) -> Result<(File, fs::Metadata), &'static str> {
 }
 
 fn verify_owner(
+    help: &AgyHelp,
     home: &Path,
     cli: &str,
     id: &str,
@@ -249,7 +250,7 @@ fn verify_owner(
             }
         }),
         "claude" => open_session(&claude_path(home, pid, born, id).ok_or(UNVERIFIED)?),
-        "agy" => open_session(&agy_path(home, pid, id)?),
+        "agy" => open_session(&agy_path(help, home, pid, id)?),
         _ => return Err(UNVERIFIED),
     };
     let (current_pid, current_born) = observe().ok_or(UNVERIFIED)?;
@@ -614,6 +615,10 @@ mod ownership_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn interactive_agy(args: &[u8]) -> bool {
+        AgyHelp::default().interactive_agy(args)
+    }
     #[test]
     fn writable_file_only_and_never_follow_a_replaced_path() {
         use std::io::Write;

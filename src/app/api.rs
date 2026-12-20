@@ -1145,6 +1145,7 @@ impl App {
             Method::AgentJournalOpen(_)
             | Method::AgentJournalRead(_)
             | Method::AgentJournalAck(_)
+            | Method::AgentJournalRetireReader(_)
             | Method::AgentIngest(_) => {
                 return responses::encode_error(
                     request.id,

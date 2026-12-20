@@ -103,7 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | ペイン | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_agent_reply`、`pane.report_agent_tool_call`、`pane.report_agent_request`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.set_remote_answers`、`pane.close`、`pane.wait_for_output` |
 | ポップアップ | `popup.close` |
 | レイアウト | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| エージェント | `agent.list`、`agent.list_network`、`agent.get`、`agent.events.info`、`agent.events.open`、`agent.events`、`agent.ack`、`agent.ingest`、`agent.events.register`、`agent.events.unregister`、`agent.events.read`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
+| エージェント | `agent.list`、`agent.list_network`、`agent.get`、`agent.events.info`、`agent.events.open`、`agent.events`、`agent.ack`、`agent.events.retire_reader`、`agent.ingest`、`agent.events.register`、`agent.events.unregister`、`agent.events.read`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
 | イベント | `events.subscribe`、`events.wait` |
 | インテグレーション | `integration.install`、`integration.uninstall` |
 | プラグイン | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -644,6 +644,14 @@ workspace の get/list 応答は結果の `tokens` マップを公開し、ス�
 Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世代の `durable_accept`、`continuous_replay`、`ack`、`handoff` を確認します。再開前に `journal.error` と `journal.streams` の該当項目を確認します。対象は明示的に登録した永続ログに限ります。下記のライブキャッシュは揮発性です。統合が完了するまで `ready` は false です。
 
 キューが満杯のときは `journal_busy`、ワーカー終了時は `journal_failed`、データベース破損時は `journal_invalid` が返ります。ログを利用できなくてもペインの引き継ぎは続行できます。引き継ぎ先がワーカーを起動し、ログを検証して書き込みロックを取得した後、機能とログ ID を再確認してから読み取りを再開します。付属スクリプトは送信処理を一つに制限し、呼び出しごとに最大 3 回試行します。終了コード 75 の場合、次回の呼び出しまたは `--resume` で再試行します。隔離した操作は調査または登録の修復が必要です。
+
+書き込み権限の引き継ぎに成功すると `journal.transfer=verified` を返します。`release_unconfirmed` または `handoff_interrupted` の場合は連続性を確認してください。終了時に元のファイル記述子がなければ、終了イベントの `drain_complete` は false になり、終了イベントと再読ページは欠落の開始位置 `gap_from_byte` を返します。上限は不明です。コミット済みのイベントは再読できます。起動時に `journal.loading` が真なら、復元待ちのストリームがあります。
+
+`journal.blocked_readers` はセグメントの回収を妨げている読者を待ち時間の長い順に最大 64 件表示します。各項目は `log_id`、`reader`、`ack`、`elapsed_ms` を含み、残りの有無は `more_blocked_readers` で確認できます。自動失効はありません。不要な読者を停止し、未処理の作業を照合してから、ローカルの `agent.events.retire_reader` を呼び出します。`through` はその読者の現在の確認位置に合わせます。位置が変わると `cursor_changed`、最後の読者を削除しようとすると `last_reader` が返ります。削除後すぐにセグメントが回収される場合があります。再登録時は保持範囲の下限から開始します。
+
+```json
+{"id":"retire","method":"agent.events.retire_reader","params":{"log_id":"log-from-open","reader":"obsolete","through":12}}
+```
 
 ```json
 {"id":"start","method":"agent.events.open","params":{"target":"w1:p1","instance":"run-7","session_id":"session-7","reader":"adapter","start":"process"}}

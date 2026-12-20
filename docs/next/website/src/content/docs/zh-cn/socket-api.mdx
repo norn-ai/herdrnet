@@ -103,7 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | 窗格 | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_agent_reply`、`pane.report_agent_tool_call`、`pane.report_agent_request`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.set_remote_answers`、`pane.close`、`pane.wait_for_output` |
 | 弹窗 | `popup.close` |
 | 布局 | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| 智能体 | `agent.list`、`agent.list_network`、`agent.get`、`agent.events.info`、`agent.events.open`、`agent.events`、`agent.ack`、`agent.ingest`、`agent.events.register`、`agent.events.unregister`、`agent.events.read`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
+| 智能体 | `agent.list`、`agent.list_network`、`agent.get`、`agent.events.info`、`agent.events.open`、`agent.events`、`agent.ack`、`agent.events.retire_reader`、`agent.ingest`、`agent.events.register`、`agent.events.unregister`、`agent.events.read`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
 | 事件 | `events.subscribe`、`events.wait` |
 | 集成 | `integration.install`、`integration.uninstall` |
 | 插件 | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -640,6 +640,14 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 在 Linux 本地服务上查询 `agent.events.info`，核对第 2 代的 `durable_accept`、`continuous_replay`、`ack`、`handoff`。恢复前检查 `journal.error` 和 `journal.streams` 中对应的实例。上述能力仅覆盖显式登记的持久日志。下方实时缓存仍在内存中。端到端集成完成前 `ready` 保持 false。
 
 队列满时返回 `journal_busy`。线程退出时报告 `journal_failed`，由接手服务重新启动日志线程。数据库损坏时报告 `journal_invalid`。日志不可用时仍可交接 pane。接手方验证日志并取得写锁后，重新核对能力和日志身份再续读。示例脚本只允许一个发送者，每次调用最多尝试三次。退出码 75 表示仍有待确认文件，下一次调用或 `--resume` 会重试。隔离项需人工核查或修复登记。
+
+写入权交接成功后报告 `journal.transfer=verified`。出现 `release_unconfirmed` 或 `handoff_interrupted` 时需要核查连续性。退出时没有原文件描述符，退出事件会标记 `drain_complete=false`，退出事件和重放页均返回缺口起点 `gap_from_byte`，上界未知。已提交事件仍可重读。启动时 `journal.loading` 表示还有待恢复的活动流。
+
+`journal.blocked_readers` 按等待时间从长到短列出阻止完整日志段回收的读者，最多 64 个，列出 `log_id`、`reader`、`ack` 和 `elapsed_ms`。通过 `more_blocked_readers` 判断是否还有其他读者。读者不会自动过期。先停止废弃的消费方并核清待处理工作，再调用本地 `agent.events.retire_reader`，将 `through` 设为该读者当前的确认位置。位置已变返回 `cursor_changed`。每个日志至少保留一名读者（`last_reader`）。注销后可能立即回收日志段，重新登记从保留下界开始。
+
+```json
+{"id":"retire","method":"agent.events.retire_reader","params":{"log_id":"log-from-open","reader":"obsolete","through":12}}
+```
 
 ```json
 {"id":"start","method":"agent.events.open","params":{"target":"w1:p1","instance":"run-7","session_id":"session-7","reader":"adapter","start":"process"}}

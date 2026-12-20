@@ -107,7 +107,7 @@ Raw socket method names use dot notation:
 | Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.graphics.info`, `pane.graphics.set`, `pane.graphics.clear`, `pane.graphics.stream`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_agent_reply`, `pane.report_agent_tool_call`, `pane.report_agent_request`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.set_remote_answers`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
-| Agent | `agent.list`, `agent.list_network`, `agent.get`, `agent.events.info`, `agent.events.open`, `agent.events`, `agent.ack`, `agent.ingest`, `agent.events.register`, `agent.events.unregister`, `agent.events.read`, `agent.replies`, `agent.history`, `agent.tool_calls`, `agent.requests`, `agent.answer`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.call`, `agent.deliver_call_notice`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.hide`, `agent.show`, `agent.start`, `agent.start_in_new_workspace`, `agent.view.set`, `agent.view.clear` |
+| Agent | `agent.list`, `agent.list_network`, `agent.get`, `agent.events.info`, `agent.events.open`, `agent.events`, `agent.ack`, `agent.events.retire_reader`, `agent.ingest`, `agent.events.register`, `agent.events.unregister`, `agent.events.read`, `agent.replies`, `agent.history`, `agent.tool_calls`, `agent.requests`, `agent.answer`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.call`, `agent.deliver_call_notice`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.hide`, `agent.show`, `agent.start`, `agent.start_in_new_workspace`, `agent.view.set`, `agent.view.clear` |
 | Events | `events.subscribe`, `events.wait` |
 | Integrations | `integration.install`, `integration.uninstall` |
 | Plugins | `plugin.link`, `plugin.list`, `plugin.unlink`, `plugin.enable`, `plugin.disable`, `plugin.action.list`, `plugin.action.invoke`, `plugin.log.list`, `plugin.pane.open`, `plugin.pane.focus`, `plugin.pane.close` |
@@ -990,6 +990,14 @@ Use `seq` when a hook may send updates out of order. For the same `source`, repo
 On a local Linux server, check `agent.events.info` for generation 2, `durable_accept`, `continuous_replay`, `ack` and `handoff`. Check `journal.error` and the matching `journal.streams` entry before resuming. These flags cover explicitly managed journals. The live cache below remains volatile. `ready` stays false until end-to-end integration is available.
 
 A full queue returns `journal_busy`. A stopped worker reports `journal_failed` until a replacement server takes over. A damaged journal reports `journal_invalid`. Pane handoff can proceed with the journal unavailable. Wait for the successor to verify the journal and acquire its lock, then recheck capabilities and identity before replay. The reference sender allows one sender and three attempts per invocation. Exit 75 leaves pending files for a subsequent invocation or `--resume`. Quarantined operations require review or registration repair.
+
+A successful writer transfer reports `journal.transfer=verified`. Investigate `release_unconfirmed` or `handoff_interrupted` before relying on continuity. An exit without the pinned file reports `drain_complete=false` and `gap_from_byte` on the exit and replay page. The upper bound is unknown. Replay committed events even when the tail needs reconciliation. During startup `journal.loading` indicates more open streams await restoration.
+
+`journal.blocked_readers` lists up to 64 readers preventing reclamation of a whole segment, oldest first, with `log_id`, `reader`, `ack` and `elapsed_ms`. Check `more_blocked_readers` for truncation. Readers never expire automatically. Stop the obsolete consumer and reconcile its work before calling local `agent.events.retire_reader`. Set `through` to that reader's current acknowledgment. A stale position returns `cursor_changed`. Keep at least one reader per log (`last_reader`). Removal can immediately reclaim segments and a subsequent registration starts at the retained floor.
+
+```json
+{"id":"retire","method":"agent.events.retire_reader","params":{"log_id":"log-from-open","reader":"obsolete","through":12}}
+```
 
 ```json
 {"id":"start","method":"agent.events.open","params":{"target":"w1:p1","instance":"run-7","session_id":"session-7","reader":"adapter","start":"process"}}

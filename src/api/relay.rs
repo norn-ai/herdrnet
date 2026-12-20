@@ -528,6 +528,10 @@ mod tests {
             ("agent.events", json!({"log_id":"l","reader":"r"})),
             ("agent.ack", json!({"log_id":"l","reader":"r","through":1})),
             (
+                "agent.events.retire_reader",
+                json!({"log_id":"l","reader":"r","through":1}),
+            ),
+            (
                 "agent.ingest",
                 json!({"log_id":"l","version":1,"id":"i","session_id":"s","turn_id":"t","action":"completed"}),
             ),

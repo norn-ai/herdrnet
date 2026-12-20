@@ -2804,3 +2804,135 @@ fn live_handoff_import_failure_rolls_back_old_server_at(failure_point: &str) {
 fn live_handoff_after_restored_failure_rolls_back_old_server() {
     live_handoff_import_failure_rolls_back_old_server_at("after_restored");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_handoff_reopens_owned_journal_before_resuming_the_same_turn() {
+    use serde_json::json;
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let home = base.join("config");
+    let runtime = base.join("runtime");
+    let api = runtime.join("herdr.sock");
+    let dir = base.join(".codex/sessions/2099/01/01");
+    fs::create_dir_all(&dir).unwrap();
+    let rollout = dir.join("rollout-fixture-main.jsonl");
+    let server = spawn_server_with_env(
+        &home,
+        &runtime,
+        &api,
+        &[
+            ("HOME", base.to_str().unwrap()),
+            ("XDG_STATE_HOME", base.to_str().unwrap()),
+        ],
+    );
+    wait_for_socket(&api, Duration::from_secs(10));
+    register_runtime_dir(&runtime);
+    let call = |method: &str, params: serde_json::Value| {
+        let v = request(&api, json!({"id":"proof","method":method,"params":params}));
+        assert!(v.get("error").is_none(), "{method} {v}");
+        v["result"].clone()
+    };
+    let pane =
+        call("workspace.create", json!({"cwd":base,"focus":true}))["root_pane"]["pane_id"].clone();
+    let pane_id = pane.as_str().unwrap();
+    let script = base.join("fixture");
+    fs::write(
+        &script,
+        format!(
+            "exec 3>>{}\necho online\nread -r input\n",
+            rollout.display()
+        ),
+    )
+    .unwrap();
+    call(
+        "pane.send_input",
+        json!({"pane_id":pane,"text":format!("HERDR_AGENT=codex /bin/sh {}",script.display()),"keys":["Enter"]}),
+    );
+    wait_for_agent(&api, pane_id, "Codex fixture", |r| {
+        r["result"]["agent"]["agent"] == "codex"
+    });
+    for (n, session) in ["before", "old", "main"].into_iter().enumerate() {
+        call(
+            "pane.report_agent_session",
+            json!({"pane_id":pane,"agent":"codex","source":"herdr:codex","seq":n+1,"agent_session_id":session,"session_start_source":"startup"}),
+        );
+    }
+    let open = || {
+        call("agent.events.open",json!({"target":pane,"instance":"fixture","session_id":"main","reader":"a","start":"process"}))["stream"].clone()
+    };
+    let registered = open();
+    assert_eq!(
+        registered["binding"]["boot"],
+        fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap()
+    );
+    let log = registered["log_id"].clone();
+    call(
+        "agent.events.open",
+        json!({"target":pane,"instance":"fixture","session_id":"main","reader":"retired","start":"process"}),
+    );
+    assert_eq!(
+        call(
+            "agent.events.retire_reader",
+            json!({"log_id":log,"reader":"retired","through":0})
+        )["stream"]["retired"],
+        "retired"
+    );
+    assert!(
+        registered["binding"]["epoch"].as_u64().unwrap() > 0,
+        "{registered}"
+    );
+    let info = || call("agent.events.info", json!({}))["info"]["journal"].clone();
+    let identity = info()["journal_id"].clone();
+    assert!(identity.is_string());
+    let append = |v: serde_json::Value| {
+        let mut file = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+        writeln!(file, "{v}").unwrap();
+    };
+    append(
+        json!({"type":"session_meta","payload":{"id":"main","session_id":"main","source":"cli","thread_source":"user","originator":"codex-tui","cli_version":"0.177.4"}}),
+    );
+    let event = |p: serde_json::Value| {
+        append(json!({"timestamp":"2099-01-01T00:00:00Z","type":"event_msg","payload":p}))
+    };
+    event(json!({"type":"task_started","turn_id":"one","started_at":4102444800_u64}));
+    let item = |body: serde_json::Value| {
+        event(json!({"type":"item_completed","turn_id":"one","thread_id":"main","item":body}))
+    };
+    item(json!({"type":"UserMessage","id":"u","content":[{"type":"text","text":"sample"}]}));
+    let reply = |id: &str| {
+        item(
+            json!({"type":"AgentMessage","id":id,"phase":"commentary","content":[{"type":"Text","text":id}]}),
+        )
+    };
+    let wait = |count: u64| {
+        let until = Instant::now() + Duration::from_secs(12);
+        loop {
+            let v = request(
+                &api,
+                json!({"id":"read","method":"agent.events","params":{"log_id":log,"reader":"a"}}),
+            );
+            let page = &v["result"]["stream"];
+            if page["last_seq"] == count {
+                return page.clone();
+            }
+            assert!(Instant::now() < until, "{v} {}", info());
+            thread::sleep(Duration::from_millis(30));
+        }
+    };
+    reply("first");
+    assert_eq!(wait(1)["events"][0]["event"]["text"], "first");
+    call("server.live_handoff", json!({}));
+    drop(server);
+    wait_for_api(&api, Duration::from_secs(10));
+    let page = wait(1);
+    assert_eq!(page["events"][0]["seq"], 1);
+    assert_eq!(info()["journal_id"], identity);
+    assert_eq!(open()["log_id"], log);
+    reply("second");
+    assert_eq!(wait(2)["events"][1]["event"]["text"], "second");
+    let state = info();
+    call("server.stop", json!({}));
+    cleanup_test_base(&base);
+    assert_eq!(state["transfer"], "verified", "{state}");
+}

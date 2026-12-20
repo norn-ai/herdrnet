@@ -166,17 +166,49 @@ struct Session {
     db: Store,
     active: HashMap<String, Active>,
     round: Instant,
+    next: Option<String>,
+    transfer: Option<&'static str>,
 }
 impl Session {
+    #[cfg(test)]
     fn open(root: &std::path::Path) -> Result<Self> {
-        let db = Store::open(root)?;
-        let mut active = HashMap::new();
-        for (log, value) in db.bindings()? {
+        Self::resume(Store::open(root)?, false)
+    }
+    fn resume(db: Store, expected: bool) -> Result<Self> {
+        let mut s = Self {
+            db,
+            active: HashMap::new(),
+            round: Instant::now(),
+            next: Some(String::new()),
+            transfer: None,
+        };
+        s.load_page()?;
+        s.transfer = s.db.claim_transfer(expected)?;
+        Ok(s)
+    }
+    fn load_page(&mut self) -> Result<()> {
+        let Some(cursor) = self.next.as_ref() else {
+            return Ok(());
+        };
+        let rows = self.db.bindings(cursor)?;
+        let next = if rows.len() == 32 {
+            rows.last().map(|(log, _)| log.clone())
+        } else {
+            None
+        };
+        for (log, value) in rows {
+            self.load(&log, value)?;
+        }
+        self.next = next;
+        Ok(())
+    }
+    fn load(&mut self, log: &str, value: Value) -> Result<()> {
+        if !self.active.contains_key(log) {
             let identity = serde_json::from_value(value).map_err(|_| Failure("journal_invalid"))?;
-            let lane = Lane::load(&db, &log)?;
-            let error = db.fault(&log)?;
-            active.insert(
-                log,
+            let lane = Lane::load(&self.db, log)?;
+            let error = self.db.fault(log)?;
+            self.active.insert(
+                log.to_owned(),
                 Active {
                     identity,
                     lane,
@@ -186,11 +218,7 @@ impl Session {
                 },
             );
         }
-        Ok(Self {
-            db,
-            active,
-            round: Instant::now(),
-        })
+        Ok(())
     }
     fn api(&mut self, method: Method, panes: &Panes) -> Result<Value> {
         match method {
@@ -227,7 +255,13 @@ impl Session {
             }
             Method::AgentJournalRead(p) => self.db.read(&p.log_id, &p.reader, p.after_seq),
             Method::AgentJournalAck(p) => self.db.ack(&p.log_id, &p.reader, p.through),
+            Method::AgentJournalRetireReader(p) => {
+                self.db.retire_reader(&p.log_id, &p.reader, p.through)
+            }
             Method::AgentIngest(p) => {
+                if !self.active.contains_key(&p.log_id) {
+                    self.load(&p.log_id, self.db.binding(&p.log_id)?)?;
+                }
                 let active = self.active.get(&p.log_id).ok_or(Failure("unknown_log"))?;
                 let i = &active.identity;
                 let waiting = panes
@@ -271,6 +305,9 @@ impl Session {
     fn poll(&mut self, panes: &Panes) -> Value {
         if let Err(failure) = self.db.check_file() {
             return json!({"error":failure.0});
+        }
+        if let Err(e) = self.load_page() {
+            return json!({"error":e.0});
         }
         let error = self.reconcile_requests(panes).err().map(|e| e.0);
         let now = Instant::now();
@@ -353,11 +390,20 @@ impl Session {
             .then(|| a.lane.saved["position"].as_u64().unwrap_or(0));
             states.push(json!({"log_id":log,"cli":a.identity.cli,"paused":paused,"elapsed_ms":elapsed.map(|d|d.as_millis()),"gap_from_byte":gap,"position":a.lane.saved["position"],"pending":a.lane.saved["pending"]}));
         }
-        json!({"version":1,"streams":states,"error":error,"journal_id":self.db.id().ok()})
+        self.active
+            .retain(|_, entry| !entry.lane.closed || entry.error.is_some());
+        let mut blocked = match self.db.blocked() {
+            Ok(rows) => rows,
+            Err(e) => return json!({"error":e.0}),
+        };
+        let more = blocked.len() > 64;
+        blocked.truncate(64);
+        json!({"version":1,"streams":states,"error":error,"journal_id":self.db.id().ok(),"transfer":self.transfer,"loading":self.next.is_some(),"blocked_readers":blocked,"more_blocked_readers":more})
     }
 }
 
 enum Work {
+    Release(mpsc::Sender<Result<()>>),
     Fence(mpsc::Sender<Result<Option<String>>>),
     Tick,
     Call(Box<Request>, Reply),
@@ -410,19 +456,24 @@ impl Journal {
         expected: Option<&str>,
         known: &std::sync::OnceLock<String>,
     ) -> Result<Session> {
-        let session = Session::open(root)?;
-        let id = session.db.id()?;
-        if expected.is_some_and(|wanted| wanted != id) {
-            return Err(Failure("journal_changed"));
-        }
+        let db = match expected {
+            Some(_) => Store::open_expected(root, expected)?,
+            None => Store::open(root)?,
+        };
+        let id = db.id()?;
+        let session = Session::resume(db, expected.is_some())?;
         let _ = known.set(id);
         Ok(session)
     }
     fn check_transfer(root: &std::path::Path, id: &str) -> Result<()> {
-        if Store::inspect(root)? != id {
-            return Err(Failure("journal_changed"));
+        match Store::inspect(root) {
+            Ok(actual) if actual == id => Ok(()),
+            Ok(_) => Err(Failure("journal_changed")),
+            // Only SQLite's explicit read-only rollback condition may defer
+            // the check to the locked read-write open.
+            Err(Failure("rollback_required")) => Ok(()),
+            Err(e) => Err(e),
         }
-        Ok(())
     }
     fn submit(&self, job: Work) -> Result<()> {
         self.tx
@@ -465,6 +516,13 @@ impl Journal {
                 Ordering::Release,
             );
             while let Ok(job) = rx.recv() {
+                if let Work::Release(tx) = job {
+                    let result = session
+                        .take()
+                        .map_or(Ok(()), |s: Session| s.db.mark_transfer());
+                    let _ = tx.send(result);
+                    break;
+                }
                 if matches!(job, Work::Tick) {
                     scheduled.store(false, Ordering::Release)
                 }
@@ -484,7 +542,7 @@ impl Journal {
                             Work::Fence(tx) => {
                                 let _ = tx.send(Ok(None));
                             }
-                            Work::Tick => {}
+                            Work::Tick | Work::Release(_) => {}
                         }
                         continue;
                     }
@@ -499,7 +557,7 @@ impl Journal {
                     match opened {
                         Ok(s) => {
                             if let Ok(mut state) = status.lock() {
-                                *state = json!({"version":1,"journal_id":known.get()});
+                                *state = json!({"version":1,"journal_id":known.get(),"transfer":s.transfer});
                             }
                             session = Some(s);
                             active.store(true, Ordering::Release);
@@ -513,7 +571,7 @@ impl Journal {
                                 Work::Fence(tx) => {
                                     let _ = tx.send(Err(e));
                                 }
-                                Work::Tick => {}
+                                Work::Tick | Work::Release(_) => {}
                             }
                             continue;
                         }
@@ -521,6 +579,7 @@ impl Journal {
                 }
                 let Some(s) = session.as_mut() else { continue };
                 match job {
+                    Work::Release(_) => break,
                     Work::Fence(tx) => {
                         let _ = tx.send(s.db.check_file().and_then(|()| s.db.id()).map(Some));
                     }
@@ -598,6 +657,12 @@ impl App {
         // Never join a possibly stalled worker on the service loop. The
         // successor retries the exclusive lock while pending calls finish.
         let j = &mut self.transcripts.journal;
+        let (tx, rx) = mpsc::channel();
+        if j.submit(Work::Release(tx)).is_err()
+            || !matches!(rx.recv_timeout(Duration::from_millis(50)), Ok(Ok(())))
+        {
+            tracing::warn!("could not confirm durable journal release during handoff");
+        }
         j.tx.take();
         j.handle.take();
     }
@@ -1440,5 +1505,215 @@ mod fault_tests {
         assert_eq!(app.journal_fence(), (None, Some("journal_busy".into())));
         assert!(now.elapsed() < Duration::from_secs(1));
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use std::fs;
+    fn identity() -> Value {
+        json!({"child":1,"born":1,"pid":1,"start_ticks":1,"boot":"gone","epoch":1,"cli":"codex","session":"main","start":"process"})
+    }
+
+    #[test]
+    fn boot_identity_comes_from_running_kernel() {
+        assert_eq!(
+            boot().unwrap(),
+            fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap()
+        );
+    }
+    #[test]
+    fn successor_recovers_hot_rollback_before_identity_check() {
+        let marker = "HERDR_TEST_UNFINISHED";
+        if let Some(root) = std::env::var_os(marker) {
+            let conn = rusqlite::Connection::open(PathBuf::from(root).join("events.db")).unwrap();
+            conn.execute_batch("PRAGMA cache_size=2; BEGIN IMMEDIATE; UPDATE identity SET id='uncommitted'; CREATE TABLE spill(b BLOB); INSERT INTO spill VALUES(zeroblob(1000000));").unwrap();
+            std::process::exit(23);
+        }
+        let root = std::env::temp_dir().join(generation());
+        let mut db = Store::open(&root).unwrap();
+        let id = db.id().unwrap();
+        let log = db.register("stable", "first", &identity()).unwrap()["log_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        db.append(&log, &Fact::new(json!(1), json!({"text":"stable"})))
+            .unwrap();
+        drop(db);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(marker, &root)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(23));
+        assert!(fs::read(root.join("events.db-journal"))
+            .unwrap()
+            .starts_with(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]));
+        let mut replacement = Journal {
+            expected: Some(id.clone()),
+            ..Default::default()
+        };
+        replacement.start(root.clone());
+        assert_eq!(replacement.fence(Duration::from_secs(10)), Ok(Some(id)));
+        replacement.close();
+        assert!(!root.join("events.db-journal").exists());
+        let mut db = Store::open(&root).unwrap();
+        assert_eq!(
+            db.read(&log, "first", None).unwrap()["events"][0]["event"]["text"],
+            "stable"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn history_is_lazy_and_open_streams_resume_in_bounded_pages() {
+        let root = std::env::temp_dir().join(generation());
+        let mut db = Store::open(&root).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..69 {
+            let id = db
+                .register(&format!("instance-{i}"), "first", &identity())
+                .unwrap()["log_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            if i < 4 {
+                db.save(
+                    &id,
+                    0,
+                    &json!({"closed":true}),
+                    &[Fact::new(json!(i), json!({"text":"closed"}))],
+                )
+                .unwrap();
+            }
+            if i == 3 {
+                assert!(db.bindings("").unwrap().is_empty());
+            }
+            ids.push(id);
+        }
+        drop(db);
+        let mut session = Session::open(&root).unwrap();
+        assert_eq!(session.active.len(), 32);
+        assert!(ids[..4].iter().all(|id| !session.active.contains_key(id)));
+        for _ in 0..4 {
+            session.poll(&Panes::new());
+        }
+        for id in &ids[4..] {
+            let v = session.db.read(id, "first", None).unwrap();
+            assert_eq!(v["events"][0]["event"]["type"], "exited");
+            assert_eq!(v["gap_from_byte"], 0);
+        }
+        assert_eq!(
+            session.db.read(&ids[0], "first", None).unwrap()["events"][0]["event"]["text"],
+            "closed"
+        );
+        assert!(session.active.is_empty());
+        let replay = || {
+            Method::AgentIngest(Ingest {
+                log_id: ids[0].clone(),
+                session_id: "main".into(),
+                turn_id: "closed".into(),
+                id: "late".into(),
+                version: 1,
+                action: JournalAction::Completed,
+                request_id: None,
+            })
+        };
+        assert_eq!(session.api(replay(), &Panes::new()).unwrap()["seq"], 2);
+        session.poll(&Panes::new());
+        assert!(session.active.is_empty());
+        assert_eq!(session.api(replay(), &Panes::new()).unwrap()["seq"], 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[tokio::test]
+    async fn lost_successor_reports_interrupted_transfer_and_unread_tail() {
+        let root = std::env::temp_dir().join(generation());
+        let mut db = Store::open(&root).unwrap();
+        let log = db.register("lost", "r", &identity()).unwrap()["log_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        db.save(&log, 0, &json!({"position":42}), &[]).unwrap();
+        drop(db);
+        let (mut app, _, _) = crate::app::transcripts::tests::bound_app();
+        app.transcripts.journal.start(root.clone());
+        assert!(app
+            .transcripts
+            .journal
+            .fence(Duration::from_secs(5))
+            .unwrap()
+            .is_some());
+        app.release_journal();
+        let mut j = Journal::default();
+        j.start(root.clone());
+        // The service intentionally detaches on a slow flush. Wait for
+        // actual writer ownership before injecting the cold-start tick.
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            match j.fence(Duration::from_secs(10)) {
+                Err(Failure("writer_busy")) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Ok(Some(_)) => break,
+                result => panic!("cold writer could not reopen: {result:?}"),
+            }
+        }
+        j.tx.as_ref().unwrap().send(Work::Tick).unwrap();
+        j.fence(Duration::from_secs(10)).unwrap();
+        assert_eq!(j.info()["transfer"], "handoff_interrupted");
+        j.close();
+        let mut db = Store::open(&root).unwrap();
+        let page = db.read(&log, "r", None).unwrap();
+        assert_eq!(page["gap_from_byte"], 42);
+        assert_eq!(page["events"][0]["event"]["gap_from_byte"], 42);
+        assert_eq!(page["events"][0]["event"]["drain_complete"], false);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn retire_only_the_named_reader_at_its_known_ack() {
+        let root = std::env::temp_dir().join(generation());
+        let mut s = Session::open(&root).unwrap();
+        let log = s.db.register("log", "slow", &identity()).unwrap()["log_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let other = s.db.register("other", "slow", &identity()).unwrap()["log_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.db.register("log", "fast", &identity()).unwrap();
+        let events = (0..256)
+            .map(|i| Fact::new(json!(i), json!({"i":i})))
+            .collect::<Vec<_>>();
+        crate::wall_clock::set_for_test(1000);
+        s.db.save(&log, 0, &json!({}), &events).unwrap();
+        crate::wall_clock::set_for_test(2000);
+        assert_eq!(s.db.blocked().unwrap().len(), 2);
+        for i in [0, 64, 128, 192] {
+            s.db.read(&log, "fast", Some(i)).unwrap();
+        }
+        assert_eq!(s.db.ack(&log, "fast", 256).unwrap()["floor"], 0);
+        drop(s);
+        let mut s = Session::open(&root).unwrap();
+        let info = s.poll(&Panes::new());
+        assert_eq!(info["blocked_readers"][0]["reader"], "slow");
+        assert_eq!(info["blocked_readers"][0]["elapsed_ms"], 1000);
+        assert_eq!(info["blocked_readers"].as_array().unwrap().len(), 1);
+        let mut remove = |id: &str, reader: &str, through: u64| {
+            let req:Request=serde_json::from_value(json!({"id":"test","method":"agent.events.retire_reader","params":{"log_id":id,"reader":reader,"through":through}})).unwrap();
+            s.api(req.method, &Panes::new())
+        };
+        assert_eq!(remove(&log, "wrong", 0), Err(Failure("unknown_reader")));
+        assert_eq!(remove(&log, "slow", 1), Err(Failure("cursor_changed")));
+        assert_eq!(remove(&other, "slow", 0), Err(Failure("last_reader")));
+        assert_eq!(remove(&log, "slow", 0).unwrap()["floor"], 256);
+        assert_eq!(
+            s.db.read(&log, "slow", None),
+            Err(Failure("unknown_reader"))
+        );
+        assert!(s.db.read(&other, "slow", None).is_ok());
+        assert_eq!(s.db.read(&log, "fast", None).unwrap()["floor"], 256);
+        assert_eq!(s.poll(&Panes::new())["blocked_readers"], json!([]));
+        fs::remove_dir_all(root).unwrap();
     }
 }

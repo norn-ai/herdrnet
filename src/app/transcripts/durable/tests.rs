@@ -619,6 +619,7 @@ fn checkpoint_size_at_observed_codex_volumes() {
         samples = vec![
             ("day", 13214, 42, 41, 1519, 260, 133226),
             ("week", 14805, 33, 33, 1885, 256, 176343),
+            ("codex_week_pooled", 56732, 288, 287, 7548, 1237, 731606),
             (
                 "seven_busy_days",
                 13214 * 7,

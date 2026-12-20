@@ -307,12 +307,16 @@ impl Lane {
             batch.extend(facts(b, reader));
             exit = Some(batch);
         }
-        let facts = exit.unwrap_or_else(|| {
+        let mut facts = exit.unwrap_or_else(|| {
             vec![Fact::new(
                 json!(["exit", b.session]),
                 crate::transcript::exit_event(None, Some("ownership_unverified")),
             )]
         });
+        let gap = self.saved["position"].as_u64().unwrap_or(0);
+        if let Some(fact) = facts.last_mut() {
+            fact.event["gap_from_byte"] = json!(gap);
+        }
         let mut state = self.saved.clone();
         if self.rev == 0 && state.is_null() {
             state = json!({})
@@ -321,6 +325,7 @@ impl Lane {
             .as_object_mut()
             .ok_or(Failure("journal_invalid"))?
             .insert("closed".into(), json!(true));
+        state["gap_from_byte"] = json!(gap);
         db.save(log, self.rev, &state, &facts)?;
         self.closed = true;
         Ok(())

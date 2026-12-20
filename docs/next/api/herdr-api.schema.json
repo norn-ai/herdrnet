@@ -6378,6 +6378,22 @@
         {
           "properties": {
             "method": {
+              "const": "agent.events.retire_reader",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/JournalAck"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "agent.ingest",
               "type": "string"
             },

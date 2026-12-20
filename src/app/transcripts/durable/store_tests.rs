@@ -556,3 +556,74 @@ fn zero_revision_cannot_restore_a_forged_checkpoint() {
         Err(Failure("journal_invalid"))
     ));
 }
+
+#[test]
+fn release_and_reader_operations_reject_unpinned_files() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let log = bind(&mut db);
+    db.register("alpha", "second", &json!({"child":5})).unwrap();
+    let path = tmp.0.join("events.db");
+    fs::rename(&path, tmp.0.join("old")).unwrap();
+    assert_eq!(db.mark_transfer(), Err(Failure("journal_missing")));
+    assert_eq!(db.claim_transfer(true), Err(Failure("journal_missing")));
+    assert_eq!(
+        db.retire_reader(&log, "first", 0),
+        Err(Failure("journal_missing"))
+    );
+    assert_eq!(db.binding(&log), Err(Failure("journal_missing")));
+    drop(db);
+    let tmp = Temp::new();
+    assert!(Store::open_expected(&tmp.0, Some("expected")).is_err());
+    assert!(!tmp.0.exists());
+}
+
+#[test]
+fn transfer_proof_is_consumed_once_and_interruption_remains_visible() {
+    let tmp = Temp::new();
+    let db = tmp.open();
+    db.mark_transfer().unwrap();
+    assert_eq!(db.claim_transfer(true).unwrap(), Some("verified"));
+    assert_eq!(
+        db.claim_transfer(true).unwrap(),
+        Some("release_unconfirmed")
+    );
+    db.mark_transfer().unwrap();
+    assert_eq!(
+        db.claim_transfer(false).unwrap(),
+        Some("handoff_interrupted")
+    );
+    drop(db);
+    let db = tmp.open();
+    assert_eq!(
+        db.claim_transfer(true).unwrap(),
+        Some("handoff_interrupted")
+    );
+}
+
+#[test]
+fn retirement_and_reclamation_rollback_together() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let log = bind(&mut db);
+    db.register("alpha", "second", &json!({"child":5})).unwrap();
+    db.conn.execute_batch("CREATE TRIGGER reject_floor BEFORE UPDATE OF floor ON streams BEGIN SELECT RAISE(ABORT,'floor'); END;").unwrap();
+    assert!(db.retire_reader(&log, "first", 0).is_err());
+    assert!(db.read(&log, "first", None).is_ok());
+}
+
+#[test]
+fn on_demand_binding_cannot_use_another_stream_or_receipt() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let first = bind(&mut db);
+    let second = db.register("other", "first", &json!({"child":6})).unwrap()["log_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drop(db);
+    let db = tmp.open();
+    assert_eq!(db.binding(&first).unwrap()["child"], 5);
+    assert_eq!(db.binding(&second).unwrap()["child"], 6);
+    assert_eq!(db.binding("unknown"), Err(Failure("unknown_log")));
+}

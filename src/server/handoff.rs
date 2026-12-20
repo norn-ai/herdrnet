@@ -37,6 +37,8 @@ pub(crate) const COMMIT_TIMEOUT: Duration = READY_TIMEOUT;
 pub(crate) struct HandoffManifest {
     pub version: u32,
     pub source_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_id: Option<String>,
     pub source_protocol: u32,
     pub expected_version: Option<String>,
     pub expected_protocol: Option<u32>,
@@ -325,6 +327,7 @@ pub(crate) fn manifest_for(
 ) -> HandoffManifest {
     HandoffManifest {
         version: HANDOFF_VERSION,
+        journal_id: None,
         source_version: crate::build_info::version(),
         source_protocol: crate::protocol::PROTOCOL_VERSION,
         expected_version,

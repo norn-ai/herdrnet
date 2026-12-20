@@ -34,6 +34,8 @@ pub(crate) struct HandoffRuntimeState {
     /// told that the server changed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remote_answers: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_epoch: Option<u64>,
 }
 
 #[cfg(unix)]

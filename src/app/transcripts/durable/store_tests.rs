@@ -1,0 +1,288 @@
+use super::*;
+struct Temp(std::path::PathBuf);
+impl Temp {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(super::super::generation()))
+    }
+    fn open(&self) -> Store {
+        Store::open(&self.0).unwrap()
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn bind(db: &mut Store) -> String {
+    db.register("alpha", "first", &json!({"child":5})).unwrap()["log_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+fn events() -> Vec<Fact> {
+    (0..600)
+        .map(|id| {
+            let kind = match id {
+                10 => "request.open",
+                11 => "request.withdraw",
+                n if n % 3 == 0 => "reply",
+                _ => "tool",
+            };
+            Fact::new(
+                json!(["original", id]),
+                json!({"type":kind,"turn_id":"turn","text":"same","id":id}),
+            )
+        })
+        .collect()
+}
+#[test]
+fn replay_after_disconnect_is_exact_even_after_ack_loss() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let log = bind(&mut db);
+    assert!(Store::open(&tmp.0).is_err());
+    let facts = events();
+    assert_eq!(
+        db.save(&log, 0, &json!({"offset":999}), &facts).unwrap(),
+        (1..=600).collect::<Vec<_>>()
+    );
+    drop(db);
+    let mut db = tmp.open();
+    assert_eq!(bind(&mut db), log);
+    assert!(db.register("alpha", "first", &json!({"child":6})).is_err());
+    assert_eq!(db.checkpoint(&log).unwrap(), (1, json!({"offset":999})));
+    let second = db.register("alpha", "second", &json!({"child":5})).unwrap();
+    assert_eq!(second["last_seq"], 600);
+    assert_eq!(second["ack"], 0);
+    let mut after = 0;
+    assert!(db.ack(&log, "first", 600).is_err());
+    while after < 600 {
+        let batch = db.read(&log, "first", Some(after)).unwrap();
+        assert_eq!(batch["after_seq"], after);
+        let rows = batch["events"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        for event in rows {
+            let f = &facts[after as usize];
+            after += 1;
+            assert_eq!(event["seq"], after);
+            assert_eq!(event["source_id"], f.key);
+            assert_eq!(event["event"], f.event);
+        }
+    }
+    assert!(db.read(&log, "unknown", None).is_err());
+    assert!(db.read("other", "first", None).is_err());
+    assert!(db.read(&log, "second", Some(400)).is_err());
+    assert!(db.ack(&log, "first", 601).is_err());
+    db.ack(&log, "first", 600).unwrap();
+    drop(db);
+    let mut db = tmp.open();
+    assert_eq!(db.ack(&log, "first", 600).unwrap()["ack"], 600);
+    assert_eq!(db.read(&log, "first", None).unwrap()["after_seq"], 600);
+    assert_eq!(
+        db.read(&log, "second", None).unwrap()["events"][0]["seq"],
+        1
+    );
+    let mut n = 0;
+    while n < 600 {
+        n = db.read(&log, "second", None).unwrap()["through"]
+            .as_u64()
+            .unwrap();
+        db.ack(&log, "second", n).unwrap();
+    }
+    assert!(matches!(
+        db.read(&log, "first", Some(0)),
+        Err(Failure("cursor_expired"))
+    ));
+    assert_eq!(db.append(&log, &facts[0]).unwrap(), 1);
+    assert_eq!(db.append(&log, &facts[599]).unwrap(), 600);
+    assert!(db
+        .append(
+            &log,
+            &Fact::new(facts[0].key.clone(), json!({"type":"changed"}))
+        )
+        .is_err());
+    assert!(db
+        .append(&log, &Fact::new(json!("new"), json!({})))
+        .is_err());
+}
+#[test]
+fn transaction_abort_never_advances_checkpoint_or_receipt() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let log = bind(&mut db);
+    db.conn.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON events WHEN new.seq=2 BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+    let f = events();
+    assert!(db.save(&log, 0, &json!(7), &f[..2]).is_err());
+    assert_eq!(db.checkpoint(&log).unwrap(), (0, Value::Null));
+    assert_eq!(db.read(&log, "first", None).unwrap()["last_seq"], 0);
+    db.conn.execute_batch("DROP TRIGGER fail").unwrap();
+    assert_eq!(db.save(&log, 0, &json!(7), &f[..2]).unwrap(), vec![1, 2]);
+    assert!(db.save(&log, 0, &json!(8), &f[..3]).is_err());
+    assert_eq!(db.checkpoint(&log).unwrap(), (1, json!(7)));
+    db.conn
+        .execute("DELETE FROM events WHERE seq=2", [])
+        .unwrap();
+    assert!(db.read(&log, "first", None).is_err());
+}
+
+#[test]
+fn private_files_and_missing_or_changed_databases_fail_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let a = Temp::new();
+    let db = a.open();
+    let file = a.0.join("events.db");
+    assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(&a.0).unwrap().mode() & 0o777, 0o700);
+    drop(db);
+    assert!(valid(&file, true).is_err());
+    assert!(valid(&a.0, false).is_err());
+    let link = a.0.join("other");
+    fs::hard_link(&file, &link).unwrap();
+    assert!(matches!(Store::open(&a.0), Err(Failure("unsafe_journal"))));
+    fs::remove_file(link).unwrap();
+    for path in [&a.0, &file] {
+        let mode = fs::metadata(path).unwrap().mode() & 0o777;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o040)).unwrap();
+        assert!(matches!(Store::open(&a.0), Err(Failure("unsafe_journal"))));
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let b = Temp::new();
+    std::os::unix::fs::symlink(&a.0, &b.0).unwrap();
+    assert!(matches!(Store::open(&b.0), Err(Failure("unsafe_journal"))));
+    fs::remove_file(&b.0).unwrap();
+    fs::remove_file(&file).unwrap();
+    assert!(matches!(Store::open(&a.0), Err(Failure("journal_missing"))));
+    let f = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&file)
+        .unwrap();
+    drop(f);
+    assert!(matches!(Store::open(&a.0), Err(Failure("journal_invalid"))));
+}
+
+#[test]
+fn out_of_order_and_cross_log_cursors_never_allow_reclamation() {
+    let t = Temp::new();
+    let mut db = t.open();
+    let log = bind(&mut db);
+    let log2 = db.register("beta", "first", &json!({"child":7})).unwrap()["log_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(db.register("", "first", &json!({})).is_err());
+    assert!(db.register("foo", "", &json!({})).is_err());
+    let f = events();
+    db.save(&log, 0, &json!({}), &f).unwrap();
+    assert_eq!(db.read(&log, "first", None).unwrap()["through"], 64);
+    assert!(db.ack(&log2, "first", 64).is_err());
+    assert_eq!(db.ack(&log, "first", 64).unwrap()["ack"], 64);
+    assert_eq!(db.ack(&log, "first", 1).unwrap()["ack"], 64);
+    assert_eq!(db.read(&log2, "first", None).unwrap()["events"], json!([]));
+    db.conn
+        .execute("DELETE FROM events WHERE seq=67", [])
+        .unwrap();
+    assert!(matches!(
+        db.read(&log, "first", None),
+        Err(Failure("journal_gap"))
+    ));
+}
+
+#[test]
+fn wrong_future_revision_cannot_skip_a_page() {
+    let temp = Temp::new();
+    let mut db = temp.open();
+    let log = bind(&mut db);
+    assert!(matches!(
+        db.save(&log, 1, &json!(7), &events()[..1]),
+        Err(Failure("checkpoint_changed"))
+    ));
+    assert_eq!(db.checkpoint(&log).unwrap(), (0, Value::Null));
+    assert_eq!(db.read(&log, "first", None).unwrap()["last_seq"], 0);
+}
+
+#[test]
+fn only_whole_segments_can_be_reclaimed() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let log = bind(&mut db);
+    db.save(&log, 0, &json!({}), &events()[..100]).unwrap();
+    db.read(&log, "first", None).unwrap();
+    assert_eq!(db.ack(&log, "first", 32).unwrap()["floor"], 0);
+    assert_eq!(
+        db.read(&log, "first", Some(0)).unwrap()["events"][0]["seq"],
+        1
+    );
+    assert!(valid(&tmp.0, false).is_err());
+    let stream = tmp.0.join("socket");
+    let _sock = std::os::unix::net::UnixListener::bind(&stream).unwrap();
+    fs::set_permissions(&stream, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    assert!(valid(&stream, false).is_err());
+}
+
+#[test]
+fn replacement_must_reopen_the_same_private_journal() {
+    let tmp = Temp::new();
+    let other = Temp::new();
+    let a = tmp.open();
+    let b = other.open();
+    let identity = a.id().unwrap();
+    assert_eq!(Store::inspect(&tmp.0).unwrap(), identity);
+    assert_ne!(b.id().unwrap(), identity);
+    drop(a);
+    assert_eq!(tmp.open().id().unwrap(), identity);
+}
+
+#[test]
+fn missing_database_or_a_modified_record_is_never_served() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let id = bind(&mut db);
+    db.append(&id, &events()[0]).unwrap();
+    db.conn.execute("UPDATE events SET body='{}'", []).unwrap();
+    assert!(matches!(
+        db.read(&id, "first", None),
+        Err(Failure("journal_gap"))
+    ));
+    fs::rename(tmp.0.join("events.db"), tmp.0.join("old")).unwrap();
+    assert!(matches!(
+        db.append(&id, &events()[0]),
+        Err(Failure("journal_missing"))
+    ));
+}
+
+#[test]
+fn home_alias_works_but_a_replaced_database_does_not() {
+    let tmp = Temp::new();
+    fs::create_dir(&tmp.0).unwrap();
+    let alias = tmp.0.join("home");
+    std::os::unix::fs::symlink(&tmp.0, &alias).unwrap();
+    let root = alias.join("journal");
+    let mut db = Store::open(&root).unwrap();
+    assert_eq!(Store::inspect(&root).unwrap(), db.id().unwrap());
+    let id = bind(&mut db);
+    let file = root.join("events.db");
+    fs::rename(&file, root.join("old")).unwrap();
+    fs::copy(root.join("old"), &file).unwrap();
+    assert_eq!(
+        db.append(&id, &events()[0]),
+        Err(Failure("journal_changed"))
+    );
+    assert_eq!(db.read(&id, "first", None), Err(Failure("journal_changed")));
+    assert_eq!(db.ack(&id, "first", 0), Err(Failure("journal_changed")));
+    assert_eq!(
+        db.register("b", "second", &json!({})),
+        Err(Failure("journal_changed"))
+    );
+}
+#[test]
+fn foreign_owner_is_rejected_even_with_private_modes() {
+    let tmp = Temp::new();
+    let _db = tmp.open();
+    let m = fs::metadata(&tmp.0).unwrap();
+    assert_eq!(
+        valid_metadata(&m, true, m.uid().wrapping_add(1)),
+        Err(Failure("unsafe_journal"))
+    );
+}

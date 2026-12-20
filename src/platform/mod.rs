@@ -868,7 +868,7 @@ pub(crate) fn queue_desktop_notification(
 }
 
 /// The identity of the process and the open file must remain stable between reads.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TranscriptOwner {
     pub pid: u32,
     pub born: u64,

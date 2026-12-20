@@ -521,6 +521,16 @@ mod tests {
         use serde_json::json;
         for (method, params) in [
             ("agent.events.info", json!({})),
+            (
+                "agent.events.open",
+                json!({"target":"name@other","instance":"i","reader":"r","start":"process","session_id":"s"}),
+            ),
+            ("agent.events", json!({"log_id":"l","reader":"r"})),
+            ("agent.ack", json!({"log_id":"l","reader":"r","through":1})),
+            (
+                "agent.ingest",
+                json!({"log_id":"l","version":1,"id":"i","session_id":"s","turn_id":"t","action":"completed"}),
+            ),
             ("agent.events.register", json!({"target":"reviewer@cpu1"})),
             ("agent.events.read", json!({"target":"reviewer@cpu1"})),
             (

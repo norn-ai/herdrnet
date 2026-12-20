@@ -1,0 +1,418 @@
+//! One SQLite writer per session. Receipts outlive reclaimed payloads.
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::Path,
+};
+type Result<T> = std::result::Result<T, Failure>;
+#[derive(Debug, PartialEq)]
+pub(super) struct Failure(pub &'static str);
+impl From<rusqlite::Error> for Failure {
+    fn from(e: rusqlite::Error) -> Self {
+        use rusqlite::ErrorCode::*;
+        match e.sqlite_error_code() {
+            Some(DatabaseBusy | DatabaseLocked | DiskFull | SystemIoFailure | CannotOpen) => {
+                Self("retry_storage")
+            }
+            _ => Self("journal_invalid"),
+        }
+    }
+}
+fn parse(s: String) -> Result<Value> {
+    serde_json::from_str(&s).map_err(|_| Failure("journal_invalid"))
+}
+pub(super) struct Store {
+    conn: Connection,
+    lock: File,
+    path: std::path::PathBuf,
+}
+pub(super) struct Fact {
+    pub key: Value,
+    pub event: Value,
+}
+impl Fact {
+    pub fn new(key: Value, event: Value) -> Self {
+        Self { key, event }
+    }
+}
+fn valid(path: &Path, dir: bool) -> Result<()> {
+    let m = fs::symlink_metadata(path).map_err(|_| Failure("retry_storage"))?;
+    // SAFETY: geteuid only reads the effective uid.
+    valid_metadata(&m, dir, unsafe { libc::geteuid() })
+}
+fn valid_metadata(m: &fs::Metadata, dir: bool, uid: u32) -> Result<()> {
+    if m.uid() != uid
+        || m.mode() & 0o077 != 0
+        || if dir {
+            !m.is_dir()
+        } else {
+            !m.is_file() || m.nlink() != 1
+        }
+    {
+        return Err(Failure("unsafe_journal"));
+    }
+    Ok(())
+}
+fn sync_dir(path: &Path) -> Result<()> {
+    File::open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| Failure("retry_storage"))
+}
+impl Store {
+    pub fn open(root: &Path) -> Result<Self> {
+        let create = match fs::DirBuilder::new().mode(0o700).create(root) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(_) => return Err(Failure("retry_storage")),
+        };
+        valid(root, true)?;
+        let path = fs::canonicalize(root)
+            .map_err(|_| Failure("retry_storage"))?
+            .join("events.db");
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create_new(create)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Failure("journal_missing")
+                } else {
+                    Failure("retry_storage")
+                }
+            })?;
+        valid(&path, false)?;
+        lock.try_lock().map_err(|_| Failure("writer_busy"))?;
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.execute_batch(
+            "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;",
+        )?;
+        if create {
+            conn.execute_batch("BEGIN IMMEDIATE;
+        CREATE TABLE identity(id TEXT NOT NULL);
+        INSERT INTO identity VALUES(lower(hex(randomblob(16))));
+        CREATE TABLE pending(log TEXT, id TEXT, body TEXT, PRIMARY KEY(log,id));
+        CREATE TABLE ranges(log TEXT,rev INTEGER,decisions TEXT,PRIMARY KEY(log,rev));
+        CREATE TABLE streams(log TEXT PRIMARY KEY,instance TEXT UNIQUE NOT NULL,binding TEXT NOT NULL,rev INTEGER NOT NULL DEFAULT 0,checkpoint TEXT NOT NULL DEFAULT 'null',high INTEGER NOT NULL DEFAULT 0,floor INTEGER NOT NULL DEFAULT 0,paused TEXT,fault TEXT);
+        CREATE TABLE readers(log TEXT REFERENCES streams,reader TEXT,ack INTEGER,offered INTEGER,PRIMARY KEY(log,reader));
+        CREATE TABLE events(log TEXT REFERENCES streams,seq INTEGER,source TEXT,body TEXT,PRIMARY KEY(log,seq));
+        CREATE TABLE receipts(log TEXT REFERENCES streams,source TEXT,digest BLOB,seq INTEGER NOT NULL,PRIMARY KEY(log,source));
+        PRAGMA user_version=1; COMMIT;")?;
+            sync_dir(root)?;
+            sync_dir(root.parent().ok_or(Failure("unsafe_journal"))?)?;
+        }
+        if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? != 1 {
+            return Err(Failure("journal_invalid"));
+        }
+        let db = Self { conn, lock, path };
+        db.check_file()?;
+        Ok(db)
+    }
+    pub fn check_file(&self) -> Result<()> {
+        let actual = fs::symlink_metadata(&self.path).map_err(|_| Failure("journal_missing"))?;
+        let pinned = self
+            .lock
+            .metadata()
+            .map_err(|_| Failure("journal_missing"))?;
+        if (actual.dev(), actual.ino()) != (pinned.dev(), pinned.ino()) {
+            return Err(Failure("journal_changed"));
+        }
+        valid(&self.path, false)
+    }
+    fn identity(conn: &Connection) -> Result<String> {
+        Ok(conn.query_row("SELECT id FROM identity", [], |r| r.get(0))?)
+    }
+    pub fn id(&self) -> Result<String> {
+        Self::identity(&self.conn)
+    }
+    pub fn inspect(root: &Path) -> Result<String> {
+        valid(root, true)?;
+        let path = fs::canonicalize(root)
+            .map_err(|_| Failure("retry_storage"))?
+            .join("events.db");
+        valid(&path, false)?;
+        Self::identity(&Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?)
+    }
+    pub fn pending(&self) -> Result<Vec<(String, Value)>> {
+        let mut q = self.conn.prepare("SELECT log,body FROM pending")?;
+        let mut out = Vec::new();
+        for row in q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            let (log, body) = row?;
+            out.push((log, parse(body)?))
+        }
+        Ok(out)
+    }
+    pub fn withdrawn(&self, log: &str, key: Value) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM receipts WHERE log=? AND source=?)",
+            params![log, key.to_string()],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn mark_gap(&self, log: &str, reason: &str) -> Result<()> {
+        self.check_file()?;
+        self.conn.execute(
+            "UPDATE streams SET fault=? WHERE log=?",
+            params![reason, log],
+        )?;
+        Ok(())
+    }
+    pub fn fault(&self, log: &str) -> Result<Option<&'static str>> {
+        let reason: Option<String> = self.conn.query_row(
+            "SELECT coalesce(paused,fault) FROM streams WHERE log=?",
+            [log],
+            |r| r.get(0),
+        )?;
+        Ok(match reason.as_deref() {
+            None => None,
+            Some("source_conflict") => Some("source_conflict"),
+            Some("source_changed") => Some("source_changed"),
+            Some("file_truncated") => Some("file_truncated"),
+            Some("binding_changed") => Some("binding_changed"),
+            _ => return Err(Failure("journal_invalid")),
+        })
+    }
+    pub fn bindings(&self) -> Result<Vec<(String, Value)>> {
+        let mut q = self.conn.prepare("SELECT log,binding FROM streams")?;
+        let mut out = Vec::new();
+        for row in q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            let (log, binding) = row?;
+            out.push((log, parse(binding)?));
+        }
+        Ok(out)
+    }
+    pub fn register(&mut self, instance: &str, reader: &str, binding: &Value) -> Result<Value> {
+        if [instance, reader]
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > 128)
+        {
+            return Err(Failure("invalid_identity"));
+        }
+        self.check_file()?;
+        let tx = self.conn.transaction()?;
+        tx.execute("INSERT INTO streams(log,instance,binding) VALUES(?1,?2,?3) ON CONFLICT(instance) DO NOTHING",params![super::generation(),instance,binding.to_string()])?;
+        let (log, stored, high, floor): (String, String, u64, u64) = tx.query_row(
+            "SELECT log,binding,high,floor FROM streams WHERE instance=?",
+            [instance],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        if parse(stored)? != *binding {
+            return Err(Failure("instance_conflict"));
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO readers VALUES(?1,?2,?3,?3)",
+            params![log, reader, floor],
+        )?;
+        let (ack, _) = Self::cursor(&tx, &log, reader)?;
+        tx.commit()?;
+        Ok(
+            json!({"log_id":log,"instance":instance,"ack":ack,"last_seq":high,"floor":floor,"binding":binding}),
+        )
+    }
+    pub fn checkpoint(&self, log: &str) -> Result<(u64, Value)> {
+        let (rev, body) = self.conn.query_row(
+            "SELECT rev,checkpoint FROM streams WHERE log=?",
+            [log],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((rev, parse(body)?))
+    }
+    fn commit(
+        &mut self,
+        log: &str,
+        checkpoint: Option<(u64, &Value)>,
+        facts: &[Fact],
+    ) -> Result<Vec<u64>> {
+        self.check_file()?;
+        let tx = self.conn.transaction()?;
+        let (mut high, paused): (u64, Option<String>) = tx
+            .query_row("SELECT high,paused FROM streams WHERE log=?", [log], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?
+            .ok_or(Failure("unknown_log"))?;
+        if paused.is_some() {
+            return Err(Failure("source_conflict"));
+        }
+        let mut positions = Vec::new();
+        for f in facts {
+            let key = f.key.to_string();
+            let body = f.event.to_string();
+            let digest = Sha256::digest(body.as_bytes()).to_vec();
+            let prior: Option<(Vec<u8>, u64)> = tx
+                .query_row(
+                    "SELECT digest,seq FROM receipts WHERE log=? AND source=?",
+                    params![log, key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((old, seq)) = prior {
+                if old != digest {
+                    tx.rollback()?;
+                    self.conn.execute(
+                        "UPDATE streams SET paused='source_conflict' WHERE log=?",
+                        [log],
+                    )?;
+                    return Err(Failure("source_conflict"));
+                }
+                positions.push(seq);
+                continue;
+            }
+            high = high.checked_add(1).ok_or(Failure("sequence_exhausted"))?;
+            tx.execute(
+                "INSERT INTO events VALUES(?,?,?,?)",
+                params![log, high, key, body],
+            )?;
+            tx.execute(
+                "INSERT INTO receipts VALUES(?,?,?,?)",
+                params![log, key, digest, high],
+            )?;
+            if f.event["type"] == "integration" {
+                let id = json!([f.event["turn_id"], f.event["id"]]).to_string();
+                match f.event["action"].as_str() {
+                    Some("request_open") => {
+                        tx.execute("INSERT INTO pending VALUES(?,?,?)", params![log, id, body])?;
+                    }
+                    Some("request_withdraw") => {
+                        tx.execute("DELETE FROM pending WHERE log=? AND id=?", params![log, id])?;
+                    }
+                    _ => {}
+                }
+            }
+            positions.push(high);
+        }
+        if let Some((rev, state)) = checkpoint {
+            if let Some(decisions) = state.get("records") {
+                tx.execute(
+                    "INSERT INTO ranges VALUES(?,?,?)",
+                    params![log, rev, decisions.to_string()],
+                )?;
+            }
+            if tx.execute(
+                "UPDATE streams SET rev=rev+1,checkpoint=? WHERE log=? AND rev=?",
+                params![state.to_string(), log, rev],
+            )? != 1
+            {
+                return Err(Failure("checkpoint_changed"));
+            }
+        }
+        tx.execute("UPDATE streams SET high=? WHERE log=?", params![high, log])?;
+        tx.commit()?;
+        Ok(positions)
+    }
+    pub fn save(&mut self, log: &str, rev: u64, state: &Value, facts: &[Fact]) -> Result<Vec<u64>> {
+        self.commit(log, Some((rev, state)), facts)
+    }
+    pub fn append(&mut self, log: &str, f: &Fact) -> Result<u64> {
+        self.commit(log, None, std::slice::from_ref(f))?
+            .pop()
+            .ok_or(Failure("journal_invalid"))
+    }
+    fn cursor(tx: &Transaction<'_>, log: &str, reader: &str) -> Result<(u64, u64)> {
+        tx.query_row(
+            "SELECT ack,offered FROM readers WHERE log=? AND reader=?",
+            params![log, reader],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or(Failure("unknown_reader"))
+    }
+    pub fn read(&mut self, log: &str, reader: &str, after: Option<u64>) -> Result<Value> {
+        self.check_file()?;
+        let tx = self.conn.transaction()?;
+        let (ack, offered) = Self::cursor(&tx, log, reader)?;
+        let (floor, high, paused): (u64, u64, Option<String>) = tx.query_row(
+            "SELECT floor,high,coalesce(paused,fault) FROM streams WHERE log=?",
+            [log],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let after = after.unwrap_or(ack);
+        if after < floor {
+            return Err(Failure("cursor_expired"));
+        }
+        if after > offered {
+            return Err(Failure("cursor_not_delivered"));
+        }
+        let mut page = Vec::new();
+        let mut through = after;
+        let mut bytes = 0;
+        {
+            let mut q = tx.prepare(
+                "SELECT e.seq,e.source,e.body,r.digest FROM events e
+                  JOIN receipts r ON r.log=e.log AND r.source=e.source AND r.seq=e.seq
+                  WHERE e.log=? AND e.seq>? ORDER BY e.seq LIMIT 64",
+            )?;
+            let mut rows = q.query(params![log, after])?;
+            while let Some(row) = rows.next()? {
+                let seq: u64 = row.get(0)?;
+                if seq != through + 1 {
+                    return Err(Failure("journal_gap"));
+                }
+                let body: String = row.get(2)?;
+                if row.get::<_, Vec<u8>>(3)? != Sha256::digest(body.as_bytes()).to_vec() {
+                    return Err(Failure("journal_gap"));
+                }
+                bytes += body.len();
+                if bytes > 512 * 1024 && !page.is_empty() {
+                    break;
+                }
+                page.push(json!({"seq":seq,"source_id":parse(row.get(1)?)?,"event":parse(body)?}));
+                through = seq;
+            }
+        }
+        if through < high && page.len() < 64 && bytes <= 512 * 1024 {
+            return Err(Failure("journal_gap"));
+        }
+        if through > offered {
+            tx.execute(
+                "UPDATE readers SET offered=? WHERE log=? AND reader=?",
+                params![through, log, reader],
+            )?;
+        }
+        tx.commit()?;
+        Ok(
+            json!({"log_id":log,"ack":ack,"after_seq":after,"through":through,"last_seq":high,"floor":floor,"events":page,"paused":paused}),
+        )
+    }
+    pub fn ack(&mut self, log: &str, reader: &str, seq: u64) -> Result<Value> {
+        self.check_file()?;
+        let tx = self.conn.transaction()?;
+        let (ack, offered) = Self::cursor(&tx, log, reader)?;
+        if seq > offered {
+            return Err(Failure("cursor_not_delivered"));
+        }
+        let ack = ack.max(seq);
+        tx.execute(
+            "UPDATE readers SET ack=? WHERE log=? AND reader=?",
+            params![ack, log, reader],
+        )?;
+        let low: u64 = tx.query_row("SELECT MIN(ack) FROM readers WHERE log=?", [log], |r| {
+            r.get(0)
+        })?;
+        let floor = low / 256 * 256;
+        tx.execute(
+            "DELETE FROM events WHERE log=? AND seq<=?",
+            params![log, floor],
+        )?;
+        tx.execute(
+            "UPDATE streams SET floor=? WHERE log=?",
+            params![floor, log],
+        )?;
+        tx.commit()?;
+        Ok(json!({"log_id":log,"ack":ack,"floor":floor}))
+    }
+}
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;

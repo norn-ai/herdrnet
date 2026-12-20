@@ -2152,6 +2152,7 @@ impl PaneRuntime {
             terminal_title: self.terminal_title(),
             initial_history_ansi: None,
             remote_answers: false,
+            conversation_epoch: None,
         }
     }
 
@@ -2363,6 +2364,7 @@ impl PaneRuntime {
             terminal_title,
             initial_history_ansi,
             remote_answers: _,
+            conversation_epoch: _,
         } = state;
         let pane_id = PaneId::from_raw(pane_id);
         use std::os::fd::FromRawFd;

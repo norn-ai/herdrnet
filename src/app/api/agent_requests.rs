@@ -59,6 +59,11 @@ pub(crate) struct AgentRequestWaiter {
 }
 
 impl AgentRequestWaiter {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn journal_waiter(&self, id: &TerminalId) -> Option<Arc<AtomicBool>> {
+        (&self.terminal_id == id).then(|| self.hook.waiting.clone())
+    }
+
     fn respond(self, result: ResponseResult) -> bool {
         self.hook
             .respond(encode_success(self.api_request_id, result))

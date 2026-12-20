@@ -6,7 +6,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 const MAX_PENDING_BLOCKS: usize = 128;
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Default, PartialEq)]
 enum ClaudeHistory {
     #[default]
     Unknown,
@@ -14,11 +14,12 @@ enum ClaudeHistory {
     CurrentOrUndated,
 }
 
-#[derive(Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 #[cfg_attr(test, derive(PartialEq))]
 pub(super) struct Evidence {
     history: ClaudeHistory,
     blocks: HashSet<(String, u64)>,
+    #[serde(skip)]
     pub(super) before_tool: Vec<Value>,
 }
 
@@ -28,7 +29,7 @@ fn timestamp(value: &Value) -> Option<u64> {
 }
 
 impl Reader {
-    pub(super) fn idle_claude_history(&self) -> bool {
+    pub(crate) fn idle_claude_history(&self) -> bool {
         self.evidence.history == ClaudeHistory::OldInput
     }
 

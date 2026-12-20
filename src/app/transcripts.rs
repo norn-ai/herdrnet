@@ -1,5 +1,7 @@
 //! One in-flight file check per terminal. The server loop owns publication,
 //! and validates the terminal binding again before accepting worker output.
+#[cfg(target_os = "linux")]
+mod durable;
 use super::App;
 use crate::{
     agent_resume::{is_official_agent_source, AgentSessionRefKind},
@@ -38,6 +40,8 @@ fn generation() -> String {
 
 #[derive(Default)]
 pub(super) struct Feeds {
+    #[cfg(target_os = "linux")]
+    journal: durable::Journal,
     registered: HashSet<TerminalId>,
     next: Option<Instant>,
     conflict_round: Option<(Instant, platform::WriterChecks)>,
@@ -741,7 +745,38 @@ impl Feeds {
         self.next = None;
     }
     pub(super) fn info(&self) -> Value {
-        self.info_with_help(&platform::AGY_HELP)
+        let info = self.info_with_help(&platform::AGY_HELP);
+        #[cfg(target_os = "linux")]
+        let info = {
+            let mut v = info;
+            v["journal"] = self.journal.info();
+            if self.journal.supported() {
+                v["generation"] = json!(2);
+                for flag in ["durable_accept", "continuous_replay", "ack", "handoff"] {
+                    v[flag] = json!(true);
+                }
+                v["log_id"] = v["journal"]["journal_id"].clone();
+                v["ingest"] =
+                    json!({"version":1,"requires_sender_outbox":true,"legacy_reports":false});
+            }
+            if let Some(streams) = v["journal"]["streams"].as_array().cloned() {
+                for stream in streams {
+                    if let (Some(cli), Some(reason)) =
+                        (stream["cli"].as_str(), stream["paused"].as_str())
+                    {
+                        if !matches!(reason, "awaiting_records" | "awaiting_metadata") {
+                            if let Some(failures) =
+                                v["integrations"][cli]["failures"].as_array_mut()
+                            {
+                                failures.push(json!({"log_id":stream["log_id"],"reason":reason}));
+                            }
+                        }
+                    }
+                }
+            }
+            v
+        };
+        info
     }
 
     fn info_with_help(&self, help: &platform::AgyHelp) -> Value {
@@ -803,11 +838,21 @@ impl Feeds {
 }
 
 impl App {
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn dispatch_journal(
+        &mut self,
+        request: crate::api::schema::Request,
+        tx: mpsc::Sender<String>,
+    ) {
+        let _ = tx.send(self.handle_api_request(request));
+    }
     pub(crate) fn poll_transcripts(&mut self, now: Instant) {
         if self.transcripts.next.is_some_and(|at| at > now) {
             return;
         }
         self.transcripts.next = Some(now + Duration::from_millis(250));
+        #[cfg(target_os = "linux")]
+        self.poll_journal();
         let feeds = &mut self.transcripts;
         let sweep = feeds.sweep(now);
         feeds.reap(&sweep);

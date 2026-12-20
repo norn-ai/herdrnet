@@ -1142,6 +1142,16 @@ impl App {
             }
             Method::AgentRead(params) => return self.handle_agent_read(request.id, params),
             Method::AgentExplain(target) => return self.handle_agent_explain(request.id, target),
+            Method::AgentJournalOpen(_)
+            | Method::AgentJournalRead(_)
+            | Method::AgentJournalAck(_)
+            | Method::AgentIngest(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "journal_unavailable",
+                    "requires a local journal worker",
+                );
+            }
             Method::AgentEventsInfo(_) => {
                 return responses::encode_success(
                     request.id,

@@ -532,3 +532,58 @@ pub struct AgentSessionInfo {
     pub kind: crate::agent_resume::AgentSessionRefKind,
     pub value: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalAction {
+    ToolStart,
+    ToolSuccess,
+    ToolFailure,
+    RequestOpen,
+    RequestWithdraw,
+    Completed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentIngestParams {
+    pub version: u32,
+    pub log_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    pub id: String,
+    pub action: JournalAction,
+    pub request_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalStart {
+    Process,
+    Takeover,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JournalOpen {
+    pub target: String,
+    pub instance: String,
+    pub session_id: String,
+    pub reader: String,
+    pub start: JournalStart,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JournalRead {
+    pub log_id: String,
+    pub reader: String,
+    pub after_seq: Option<u64>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JournalAck {
+    pub log_id: String,
+    pub reader: String,
+    pub through: u64,
+}

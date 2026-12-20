@@ -1,0 +1,322 @@
+use super::*;
+mod store;
+use store::{Fact, Failure, Store};
+#[cfg(test)]
+mod tests;
+
+type Result<T> = std::result::Result<T, Failure>;
+use crate::api::schema::{AgentIngestParams as Ingest, JournalAction};
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::MetadataExt;
+type Snapshot = (TranscriptOwner, std::fs::File, u64);
+
+fn facts(b: &Binding, reader: &mut Reader) -> Vec<Fact> {
+    reader
+        .events
+        .drain(..)
+        .map(|mut event| {
+            let key = json!([
+                "file",
+                b.cli,
+                b.session,
+                event["type"],
+                (b.cli == "codex").then_some(&event["turn_id"]),
+                event["id"],
+                event["apiBlockIndex"]
+            ]);
+            if let Some(map) = event.as_object_mut() {
+                for k in ["seq", "committed_at_ms", "observed_at_ms"] {
+                    map.remove(k);
+                }
+            }
+            Fact::new(key, event)
+        })
+        .collect()
+}
+
+// Check the last committed record boundary on every reopen, including copy-truncate.
+fn anchor(file: &std::fs::File, end: u64) -> Result<Value> {
+    use std::os::unix::fs::FileExt;
+    let start = end.saturating_sub(4096);
+    let mut buf = vec![0; (end - start) as usize];
+    file.read_exact_at(&mut buf, start)
+        .map_err(|_| Failure("read_failed"))?;
+    Ok(json!(format!("{:x}", Sha256::digest(&buf))))
+}
+
+#[derive(Default)]
+struct Lane {
+    scan: Scan,
+    rev: u64,
+    saved: Value,
+    closed: bool,
+    retiring: Option<u64>,
+    rotation: Option<u64>,
+}
+impl Lane {
+    fn load(db: &Store, log: &str) -> Result<Self> {
+        let (rev, saved) = db.checkpoint(log)?;
+        let mut scan = Scan::default();
+        if rev != 0 {
+            scan.owner = serde_json::from_value(saved["owner"].clone())
+                .map_err(|_| Failure("journal_invalid"))?;
+            scan.reader = serde_json::from_value(saved["reader"].clone())
+                .map_err(|_| Failure("journal_invalid"))?;
+            scan.verified_end = saved["verified_end"].as_u64();
+            scan.contested = saved["contested"] == true;
+        }
+        Ok(Self {
+            scan,
+            rev,
+            rotation: saved["rotation"].as_u64(),
+            retiring: saved["retiring"].as_u64(),
+            closed: saved["closed"] == true,
+            saved,
+        })
+    }
+    fn persist(&mut self, db: &mut Store, log: &str, b: &Binding) -> Result<()> {
+        let reader = self
+            .scan
+            .reader
+            .as_mut()
+            .ok_or(Failure("ownership_unverified"))?;
+        let pending = reader.unresolved();
+        let records = reader.decisions.take();
+
+        let file = self
+            .scan
+            .file
+            .as_ref()
+            .ok_or(Failure("ownership_unverified"))?;
+        let boundary = anchor(file, reader.offset)?;
+        let events = facts(b, reader);
+        let mut state = json!({"owner":self.scan.owner,"verified_end":self.scan.verified_end,
+            "rotation":self.rotation,"retiring":self.retiring,"closed":self.closed,"contested":self.scan.contested,"records":records,
+            "pending":pending,"position":pending.unwrap_or(reader.offset),"reader":reader,
+            "parsed":reader.offset,"anchor":boundary});
+        // Unclassified candidates are never serialized. Reparse the unresolved
+        // suffix from the preceding safe checkpoint on restart.
+        if pending.is_some() && !self.closed && b.cli == "claude" {
+            for key in ["reader", "anchor", "position", "parsed"] {
+                state[key] = self.saved[key].clone();
+            }
+        }
+        db.save(log, self.rev, &state, &events)?;
+        self.saved = state;
+        self.rev += 1;
+        Ok(())
+    }
+    fn page(
+        &mut self,
+        db: &mut Store,
+        log: &str,
+        b: &Binding,
+        (owner, file, end): Snapshot,
+        confirmed: bool,
+        held: bool,
+        sweep: &Sweep,
+    ) -> Result<()> {
+        let meta = file.metadata().map_err(|_| Failure("read_failed"))?;
+        if (meta.dev(), meta.ino()) != (owner.device, owner.inode)
+            || self.scan.owner.is_some_and(|o| o != owner)
+        {
+            return Err(Failure("source_changed"));
+        }
+        if self.scan.verified_end.is_some_and(|n| end < n) || end > meta.len() {
+            return Err(Failure("file_truncated"));
+        }
+        if let Some(pos) = self.saved["parsed"].as_u64() {
+            if self.saved["anchor"] != anchor(&file, pos)? {
+                return Err(Failure("source_changed"));
+            }
+        }
+        if !confirmed {
+            if self.rev == 0 {
+                let state = json!({"owner":owner,"reader":null,"pending":0,"candidate_end":end});
+                db.save(log, 0, &state, &[])?;
+                self.saved = state;
+                self.rev = 1;
+                self.scan.owner = Some(owner);
+            }
+            return Ok(());
+        }
+        let reader = self
+            .scan
+            .reader
+            .get_or_insert_with(|| Reader::new(&b.cli, &b.session, owner.since));
+        let before = reader.offset;
+        let changed = self.scan.verified_end != Some(end) || self.scan.contested;
+        reader.decisions = Some(Vec::new());
+        self.scan
+            .read_verified(b, owner, (file, end), held, false, sweep);
+        if self.scan.deferred {
+            return Ok(());
+        }
+        let reason = self.scan.error;
+        if let Some(reader) = self.scan.reader.as_ref() {
+            if changed
+                || reader.offset != before
+                || !reader.events.is_empty()
+                || self.scan.contested
+            {
+                self.persist(db, log, b)?;
+            }
+        }
+        if let Some(e) = reason {
+            return Err(Failure(e));
+        }
+        Ok(())
+    }
+}
+
+fn ingest(db: &mut Store, p: Ingest, session: &str, waiting: bool) -> Result<Value> {
+    if p.version != 1
+        || session != p.session_id
+        || [&p.id, &p.turn_id].iter().any(|s| {
+            s.is_empty()
+                || s.len() > 256
+                || !s
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+        })
+    {
+        return Err(Failure("invalid_source"));
+    }
+    let mut action = p.action;
+    if matches!(
+        action,
+        JournalAction::RequestOpen | JournalAction::RequestWithdraw
+    ) && p.request_id.is_none()
+    {
+        return Err(Failure("invalid_request"));
+    }
+    if action == JournalAction::RequestOpen
+        && (!waiting
+            || db.withdrawn(
+                &p.log_id,
+                json!(["hook", session, p.turn_id, p.id, "request_withdraw"]),
+            )?)
+    {
+        action = JournalAction::RequestWithdraw
+    }
+    let key = json!(["hook", session, p.turn_id, p.id, action]);
+    let body = json!({"type":"integration","session_id":session,"turn_id":p.turn_id,"id":p.id,"action":action,"request_id":p.request_id});
+    let seq = db.append(&p.log_id, &Fact::new(key, body))?;
+    Ok(json!({"status":"saved","log_id":p.log_id,"seq":seq,"action":action}))
+}
+
+mod worker;
+pub(super) use worker::Journal;
+
+impl Lane {
+    fn takeover(
+        &mut self,
+        db: &mut Store,
+        log: &str,
+        b: &Binding,
+        pid: u32,
+        born: u64,
+    ) -> Result<()> {
+        let writers = platform::WriterChecks::default();
+        let (owner, file, end) =
+            platform::owned_transcript(b.child, &b.cli, &b.session, &writers).map_err(Failure)?;
+        if (owner.pid, owner.born) != (pid, born) {
+            return Err(Failure("ownership_unverified"));
+        }
+        self.scan
+            .check_writer(b, owner, &writers)
+            .map_err(Failure)?;
+        let mut reader = Reader::new(&b.cli, &b.session, owner.since);
+        reader.resume_after_conflict(0, end);
+        self.scan.owner = Some(owner);
+        self.scan.file = Some(file);
+        self.scan.verified_end = Some(end);
+        self.scan.reader = Some(reader);
+        self.persist(db, log, b)
+    }
+    fn retire(&mut self, db: &mut Store, log: &str, b: &Binding, sweep: &Sweep) -> Result<()> {
+        let mut exit = None;
+        if let (Some(file), Some(owner), Some(reader)) =
+            (&self.scan.file, self.scan.owner, &mut self.scan.reader)
+        {
+            let current = file.metadata().map_err(|_| Failure("read_failed"))?.len();
+            let end = *self.retiring.get_or_insert(current);
+            if current < end
+                || self
+                    .scan
+                    .verified_end
+                    .is_some_and(|verified| verified > end)
+            {
+                return Err(Failure("file_truncated"));
+            }
+            if let Some(pos) = self.saved["parsed"].as_u64() {
+                if self.saved["anchor"] != anchor(file, pos)? {
+                    return Err(Failure("source_changed"));
+                }
+            }
+            let conflict =
+                self.scan.contested || sweep.writers.verify(&b.cli, &b.session, owner).is_err();
+            let limit = if conflict {
+                self.scan.verified_end.unwrap_or(0)
+            } else {
+                end
+            };
+            let before = reader.offset;
+            let mut candidate = reader.clone();
+            candidate.decisions = Some(Vec::new());
+            candidate.poll_snapshot(file, limit, false, false);
+            if !conflict && self.scan.verified_end != Some(end) && Scan::recheck(b, owner).is_err()
+            {
+                self.scan.contested = true;
+                return Err(Failure("writer_conflict"));
+            }
+            *reader = candidate;
+            self.scan.verified_end = Some(limit);
+            if reader.events.len() > MAX_EVENTS - 3
+                || (reader.offset < limit && reader.offset > before)
+            {
+                return self.persist(db, log, b);
+            }
+            let reason = reader.paused.or_else(|| {
+                if reader.offset != limit {
+                    Some("incomplete_exit")
+                } else if !reader.format_verified && !reader.idle_claude_history() {
+                    Some("missing_metadata")
+                } else {
+                    None
+                }
+            });
+            reader.release_verified_prefix();
+            reader.exit(reason);
+            if conflict {
+                if let Some(e) = reader.events.back_mut() {
+                    e["writer_issue"] = json!("writer_conflict");
+                    e["tail_excluded"] = json!(limit < end);
+                }
+            }
+            self.closed = true;
+            return self.persist(db, log, b);
+        }
+        if let Some(reader) = self.scan.reader.as_mut() {
+            let mut batch = Vec::new();
+            reader.flush_verified(|r| batch.extend(facts(b, r)));
+            reader.exit(Some("ownership_unverified"));
+            batch.extend(facts(b, reader));
+            exit = Some(batch);
+        }
+        let facts = exit.unwrap_or_else(|| {
+            vec![Fact::new(
+                json!(["exit", b.session]),
+                crate::transcript::exit_event(None, Some("ownership_unverified")),
+            )]
+        });
+        let mut state = self.saved.clone();
+        if state.is_null() {
+            state = json!({})
+        }
+        state["closed"] = json!(true);
+        db.save(log, self.rev, &state, &facts)?;
+        self.closed = true;
+        Ok(())
+    }
+}

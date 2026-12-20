@@ -317,6 +317,12 @@ impl HeadlessServer {
         api_server: Option<api::ServerHandle>,
         should_quit: Arc<AtomicBool>,
     ) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let app = {
+            let mut app = app;
+            app.start_journal();
+            app
+        };
         let client_path = client_socket_path();
         prepare_socket_path(&client_path)?;
 
@@ -3157,6 +3163,16 @@ impl HeadlessServer {
                 .app
                 .handle_deferred_agent_api_request(msg.request, msg.respond_to);
             return changed | deferred_changed;
+        }
+        if matches!(
+            &msg.request.method,
+            api::schema::Method::AgentJournalOpen(_)
+                | api::schema::Method::AgentJournalRead(_)
+                | api::schema::Method::AgentJournalAck(_)
+                | api::schema::Method::AgentIngest(_)
+        ) {
+            self.app.dispatch_journal(msg.request, msg.respond_to);
+            return changed;
         }
         if let api::schema::Method::PaneReportAgentRequest(params) = msg.request.method {
             self.app.handle_agent_request_report(

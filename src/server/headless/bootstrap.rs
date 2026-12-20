@@ -168,6 +168,8 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             std::mem::take(&mut received.manifest.agent_calls),
             &mut imports,
         )?;
+        #[cfg(target_os = "linux")]
+        let app = app.expect_journal(received.manifest.journal_id.take())?;
         crate::server::handoff::report_restored(&mut received.stream)?;
         if std::env::var("HERDR_TEST_HANDOFF_IMPORT_FAIL").as_deref() == Ok("after_restored") {
             return Err(io::Error::other(

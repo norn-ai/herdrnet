@@ -27,6 +27,7 @@ pub(crate) use super::unix_common::{
 mod config_file_tests;
 
 mod transcript;
+pub(crate) use transcript::birth as journal_birth;
 pub(crate) use transcript::{agy_help::AgySamples, owned_transcript, WriterChecks};
 mod shutdown;
 pub(crate) use shutdown::monitor_host_shutdown;

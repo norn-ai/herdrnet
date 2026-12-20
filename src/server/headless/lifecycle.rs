@@ -27,6 +27,8 @@ impl HeadlessServer {
         params: crate::api::schema::ServerLiveHandoffParams,
     ) -> io::Result<()> {
         info!("starting live handoff");
+        #[cfg(target_os = "linux")]
+        let journal_id = self.app.journal_fence()?;
         let import_exe = params.import_exe.as_deref().map(std::path::PathBuf::from);
         let socket_path = crate::server::handoff::handoff_socket_path();
         let token = format!(
@@ -87,6 +89,7 @@ impl HeadlessServer {
             let terminal = self.app.state.terminals.get(terminal_id);
             let has_agent_session =
                 terminal.is_some_and(|terminal| terminal.persisted_agent_session.is_some());
+            handoff_runtime.conversation_epoch = terminal.map(|t| t.conversation_epoch);
             handoff_runtime.remote_answers =
                 terminal.is_some_and(crate::terminal::TerminalState::remote_answers);
             if !has_agent_session {
@@ -108,6 +111,11 @@ impl HeadlessServer {
             self.app.public_pane_aliases_for_handoff(),
             self.app.agent_calls_for_handoff(),
         );
+        #[cfg(target_os = "linux")]
+        let manifest = crate::server::handoff::HandoffManifest {
+            journal_id,
+            ..manifest
+        };
         let mut import_child = match crate::server::handoff::spawn_handoff_import(
             import_exe.as_deref(),
             &socket_path,
@@ -207,6 +215,8 @@ impl HeadlessServer {
             return Err(err);
         }
 
+        #[cfg(target_os = "linux")]
+        self.app.release_journal();
         for (terminal_id, runtime) in self.app.terminal_runtimes.drain_for_handoff() {
             if !pane_by_terminal.contains_key(&terminal_id) {
                 continue;

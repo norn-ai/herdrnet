@@ -1,4 +1,4 @@
-//! Volatile per-process transcript evidence. Never serialize input records or
+//! Per-process transcript evidence. Never serialize input records or
 //! include parser errors in diagnostics: even malformed lines may be private.
 use crate::wall_clock::now_unix_ms;
 use serde_json::{json, Value};
@@ -64,23 +64,28 @@ pub(crate) struct TurnIssues {
     pub offset: u64,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Reader {
     cli: String,
     session: String,
     since: u64,
-    offset: u64,
+    pub(crate) offset: u64,
+    #[serde(skip)]
+    pub(crate) decisions: Option<Vec<(u64, u64, &'static str)>>,
     seq: u64,
+    #[serde(skip)]
     pub(crate) events: VecDeque<Value>,
     // One Claude tool record can release up to MAX_PENDING_BLOCKS at once.
     // Move the already verified blocks here and page them before reading on.
     ready: VecDeque<Value>,
     draining: bool,
     pub(crate) backpressured: bool,
+    #[serde(skip)]
     pub(crate) paused: Option<&'static str>,
     pub(crate) version: Option<String>,
     pub(crate) format_verified: bool,
+    #[serde(skip)]
     pub(crate) issues: TurnIssues,
     isolating: bool,
     evidence: candidates::Evidence,
@@ -105,6 +110,22 @@ impl Reader {
             since,
             ..Self::default()
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unresolved(&self) -> Option<u64> {
+        self.evidence
+            .before_tool
+            .first()
+            .or(self.pending.as_ref())
+            .or(self.end.as_ref())
+            .and_then(|v| v["offset"].as_u64())
+    }
+    fn advance_record(&mut self, n: u64, reason: &'static str) {
+        if let Some(decisions) = self.decisions.as_mut() {
+            decisions.push((self.offset, self.offset + n, reason));
+        }
+        self.offset += n;
     }
 
     // The cursor advances only past complete records. An unchanged EOF
@@ -183,7 +204,7 @@ impl Reader {
         true
     }
 
-    fn release_verified_prefix(&mut self) {
+    pub(crate) fn release_verified_prefix(&mut self) {
         self.finish();
         self.publish_pending_progress();
     }
@@ -290,7 +311,7 @@ impl Reader {
                 return Ok(());
             }
             if self.offset < self.skip_before && (self.cli != "codex" || self.format_verified) {
-                self.offset += n as u64;
+                self.advance_record(n as u64, "disputed");
                 continue;
             }
             let record: Value = serde_json::from_slice(&buf).map_err(|_| "invalid_record")?;
@@ -309,13 +330,23 @@ impl Reader {
             {
                 return Ok(());
             }
+            let seq = self.seq;
+            let mut classification = "control_or_excluded";
             if let Err(reason) = self.consume(&record, waiting || background) {
                 if recovery(reason) != "next_turn" {
                     return Err(reason);
                 }
                 self.isolate_turn(reason);
+                classification = reason;
+            } else if self.seq != seq {
+                classification = "published";
+            } else if self.pending.is_some()
+                || self.end.is_some()
+                || !self.evidence.before_tool.is_empty()
+            {
+                classification = "pending";
             }
-            self.offset += n as u64;
+            self.advance_record(n as u64, classification);
         }
         if !waiting
             && !background
@@ -419,6 +450,18 @@ impl Reader {
                 return Err("incomplete_exit");
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn flush_verified(&mut self, mut drain: impl FnMut(&mut Self)) {
+        // At most one already-authorized Claude tool group remains.
+        while let Some(event) = self.ready.pop_front() {
+            self.publish(event);
+            if self.events.len() == MAX_EVENTS {
+                drain(self);
+            }
+        }
+        self.release_verified_prefix();
     }
 
     pub(crate) fn exit(&mut self, error: Option<&str>) {

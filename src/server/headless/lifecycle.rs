@@ -113,6 +113,7 @@ impl HeadlessServer {
         );
         #[cfg(target_os = "linux")]
         let manifest = crate::server::handoff::HandoffManifest {
+            journal_release_notice: journal_id.is_some(),
             journal_id,
             journal_error,
             ..manifest
@@ -217,7 +218,16 @@ impl HeadlessServer {
         }
 
         #[cfg(target_os = "linux")]
-        self.app.release_journal();
+        {
+            let release = self.app.release_journal();
+            if manifest.journal_release_notice {
+                use std::io::Write as _;
+                // Committed already. The notice cannot veto PTY ownership.
+                if let Err(err) = stream.write_all(&[release]) {
+                    tracing::debug!(%err, "successor did not receive journal release notice");
+                }
+            }
+        }
         for (terminal_id, runtime) in self.app.terminal_runtimes.drain_for_handoff() {
             if !pane_by_terminal.contains_key(&terminal_id) {
                 continue;

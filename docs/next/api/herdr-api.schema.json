@@ -2786,6 +2786,32 @@
           ],
           "type": "object"
         },
+        "JournalRetireReader": {
+          "additionalProperties": false,
+          "properties": {
+            "confirm": {
+              "type": "boolean"
+            },
+            "log_id": {
+              "type": "string"
+            },
+            "reader": {
+              "type": "string"
+            },
+            "through": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "log_id",
+            "reader",
+            "through",
+            "confirm"
+          ],
+          "type": "object"
+        },
         "JournalStart": {
           "enum": [
             "process",
@@ -6382,7 +6408,7 @@
               "type": "string"
             },
             "params": {
-              "$ref": "#/schemas/request/$defs/JournalAck"
+              "$ref": "#/schemas/request/$defs/JournalRetireReader"
             }
           },
           "required": [

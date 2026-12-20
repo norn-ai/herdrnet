@@ -587,3 +587,14 @@ pub struct JournalAck {
     pub reader: String,
     pub through: u64,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JournalRetireReader {
+    pub log_id: String,
+    pub reader: String,
+    pub through: u64,
+    pub confirm: bool,
+    #[serde(skip)]
+    pub(crate) peer: Option<(u32, i32)>,
+}

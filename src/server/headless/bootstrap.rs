@@ -205,6 +205,10 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         if let Err(err) = crate::server::handoff::report_owned(&mut received.stream) {
             warn!(err = %err, "failed to report handoff ownership; continuing as owner");
         }
+        #[cfg(target_os = "linux")]
+        if received.manifest.journal_release_notice {
+            server.app.receive_journal_release(received.stream);
+        }
         info!("handoff import server started");
         print_ready_message(&api::socket_path(), &client_socket_path());
         server.app.run_plugin_startup_hooks();

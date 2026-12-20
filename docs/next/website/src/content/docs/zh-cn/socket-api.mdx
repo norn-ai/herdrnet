@@ -645,10 +645,14 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 `journal.handoff_error` 记录交接时移交方的写入屏障错误，当前状态看 `journal.error`。发布状态期间查询可能短暂返回 `journal_busy`。等待独占写入权时报告 `writer_busy`。连续竞争达 10 秒后报告 `writer_lock_stalled`、`action_required=true` 和 `elapsed_ms`。交接时原因是 `previous_writer_not_released`，冷启动时是 `writer_lock_held`。请检查持锁进程和存储状态。共用此日志的流暂时不可用，待确认文件应保留。后台继续重试，取得写锁并核验日志后自动恢复。
 
+启动时 `journal_checking` 期间持久化能力为 false。没有日志目录时报告 `journal_not_open`，可以首次调用 `agent.events.open`。目录存在却缺库时报告 `journal_missing`。50 毫秒内确认释放时报告 `journal.release=confirmed`，已排队仍在等待时为 `pending`。后者即使未留下释放标记，接手方独占重开并核对身份后也会报告 `journal.transfer=recovered`，无需人工处置。释放失败或通知丢失分别为 `failed` 或 `unknown`。
+
+仅在核清读者进度后设置 `confirm=true`。缺失返回 `invalid_request`，false 返回 `confirmation_required`。操作不可逆，仍信任本机同用户客户端。服务逐次记日志，在 `journal.recent_retirements` 中保留最近 32 次注销的 socket 连接方 `uid` 和 `pid`、Unix 毫秒时间 `at_ms`、`log_id`、`reader`、`through`、新下界 `floor` 和回收事件数 `reclaimed`。
+
 `journal.blocked_readers` 按等待时间从长到短列出阻止完整日志段回收的读者，最多 64 个，列出 `log_id`、`reader`、`ack` 和 `elapsed_ms`。通过 `more_blocked_readers` 判断是否还有其他读者。读者不会自动过期。先停止废弃的消费方并核清待处理工作，再调用本地 `agent.events.retire_reader`，将 `through` 设为该读者当前的确认位置。位置已变返回 `cursor_changed`。每个日志至少保留一名读者（`last_reader`）。注销后可能立即回收日志段，重新登记从保留下界开始。
 
 ```json
-{"id":"retire","method":"agent.events.retire_reader","params":{"log_id":"log-from-open","reader":"obsolete","through":12}}
+{"id":"retire","method":"agent.events.retire_reader","params":{"log_id":"log-from-open","reader":"obsolete","through":12,"confirm":true}}
 ```
 
 ```json

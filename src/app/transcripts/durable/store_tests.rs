@@ -568,7 +568,7 @@ fn release_and_reader_operations_reject_unpinned_files() {
     assert_eq!(db.mark_transfer(), Err(Failure("journal_missing")));
     assert_eq!(db.claim_transfer(true), Err(Failure("journal_missing")));
     assert_eq!(
-        db.retire_reader(&log, "first", 0),
+        db.retire_reader(&log, "first", 0, (1, 2)),
         Err(Failure("journal_missing"))
     );
     assert_eq!(db.binding(&log), Err(Failure("journal_missing")));
@@ -608,7 +608,7 @@ fn retirement_and_reclamation_rollback_together() {
     let log = bind(&mut db);
     db.register("alpha", "second", &json!({"child":5})).unwrap();
     db.conn.execute_batch("CREATE TRIGGER reject_floor BEFORE UPDATE OF floor ON streams BEGIN SELECT RAISE(ABORT,'floor'); END;").unwrap();
-    assert!(db.retire_reader(&log, "first", 0).is_err());
+    assert!(db.retire_reader(&log, "first", 0, (1, 2)).is_err());
     assert!(db.read(&log, "first", None).is_ok());
 }
 
@@ -810,4 +810,31 @@ fn future_schema_is_rejected_before_journal_configuration() {
             facts[0].event
         );
     }
+}
+
+#[test]
+fn retirement_audit_is_atomic_and_bounded() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let log = bind(&mut db);
+    for i in 0..34 {
+        db.register("alpha", "short", &json!({"child":5})).unwrap();
+        db.retire_reader(&log, "short", 0, (7, i)).unwrap();
+    }
+    let records = db.retirements().unwrap();
+    assert_eq!(records.len(), 32);
+    assert_eq!(records[0]["pid"], 33);
+    assert_eq!(records[31]["pid"], 2);
+    assert_eq!(
+        db.conn
+            .query_row("SELECT count(*) FROM retirements", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        32
+    );
+    db.register("alpha", "last", &json!({"child":5})).unwrap();
+    db.conn.execute_batch("CREATE TRIGGER abort_audit BEFORE INSERT ON retirements BEGIN SELECT RAISE(ABORT,'audit'); END;").unwrap();
+    assert!(db.retire_reader(&log, "last", 0, (7, 34)).is_err());
+    assert!(db.read(&log, "last", None).is_ok());
+    assert_eq!(db.retirements().unwrap(), records);
 }

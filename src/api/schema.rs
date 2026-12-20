@@ -138,7 +138,7 @@ pub enum Method {
     #[serde(rename = "agent.ack")]
     AgentJournalAck(JournalAck),
     #[serde(rename = "agent.events.retire_reader")]
-    AgentJournalRetireReader(JournalAck),
+    AgentJournalRetireReader(JournalRetireReader),
     #[serde(rename = "agent.ingest")]
     AgentIngest(AgentIngestParams),
     #[serde(rename = "agent.events.info")]

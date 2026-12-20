@@ -168,6 +168,7 @@ struct Session {
     round: Instant,
     next: Option<String>,
     transfer: Option<&'static str>,
+    retirements: std::collections::VecDeque<Value>,
 }
 impl Session {
     #[cfg(test)]
@@ -176,6 +177,7 @@ impl Session {
     }
     fn resume(db: Store, expected: bool) -> Result<Self> {
         let mut s = Self {
+            retirements: db.retirements()?,
             db,
             active: HashMap::new(),
             round: Instant::now(),
@@ -256,7 +258,18 @@ impl Session {
             Method::AgentJournalRead(p) => self.db.read(&p.log_id, &p.reader, p.after_seq),
             Method::AgentJournalAck(p) => self.db.ack(&p.log_id, &p.reader, p.through),
             Method::AgentJournalRetireReader(p) => {
-                self.db.retire_reader(&p.log_id, &p.reader, p.through)
+                if !p.confirm {
+                    return Err(Failure("confirmation_required"));
+                }
+                let peer = p.peer.ok_or(Failure("peer_unavailable"))?;
+                let entry = self
+                    .db
+                    .retire_reader(&p.log_id, &p.reader, p.through, peer)?;
+                self.retirements.push_front(entry.clone());
+                self.retirements.truncate(32);
+                Ok(
+                    json!({"log_id":p.log_id,"retired":p.reader,"floor":entry["floor"],"reclaimed":entry["reclaimed"]}),
+                )
             }
             Method::AgentIngest(p) => {
                 if !self.active.contains_key(&p.log_id) {
@@ -398,7 +411,7 @@ impl Session {
         };
         let more = blocked.len() > 64;
         blocked.truncate(64);
-        json!({"version":1,"streams":states,"error":error,"journal_id":self.db.id().ok(),"transfer":self.transfer,"loading":self.next.is_some(),"blocked_readers":blocked,"more_blocked_readers":more})
+        json!({"version":1,"streams":states,"error":error,"journal_id":self.db.id().ok(),"transfer":self.transfer,"loading":self.next.is_some(),"recent_retirements":self.retirements,"blocked_readers":blocked,"more_blocked_readers":more})
     }
 }
 
@@ -446,7 +459,14 @@ impl WriterWait {
     }
 }
 
+// One optional byte following the committed line. Never use the notice
+// itself as evidence of ownership. Only the locked reopen grants that.
+const RELEASED: u8 = b'R';
+const PENDING: u8 = b'P';
+const FAILED: u8 = b'F';
+
 enum Work {
+    Notice(std::os::unix::net::UnixStream),
     Release(mpsc::Sender<Result<()>>),
     Fence(mpsc::Sender<Result<Option<String>>>),
     Tick,
@@ -459,6 +479,7 @@ pub(in crate::app::transcripts) struct Journal {
     expected: Option<String>,
     known: Arc<std::sync::OnceLock<String>>,
     transfer_error: Option<String>,
+    notice: Arc<std::sync::OnceLock<&'static str>>,
     panes: Arc<Mutex<Panes>>,
     status: Arc<Mutex<Value>>,
     scheduled: Arc<AtomicBool>,
@@ -494,17 +515,28 @@ impl Journal {
             return json!({"error":"journal_failed"});
         }
         let mut info = match self.status.try_lock() {
+            Ok(state) if state.is_null() => json!({"error":"journal_checking"}),
             Ok(state) => state.clone(),
             Err(std::sync::TryLockError::WouldBlock) => json!({"error":"journal_busy"}),
             Err(std::sync::TryLockError::Poisoned(_)) => json!({"error":"journal_failed"}),
         };
+        if let Some(release) = self.notice.get() {
+            info["release"] = json!(release);
+            // A queued release can outlive the old process. We know it
+            // relinquished the lock because claim_transfer ran under it.
+            if *release == "pending" && info["transfer"] == "release_unconfirmed" {
+                info["transfer"] = json!("recovered");
+            }
+        }
         if let Some(reason) = &self.transfer_error {
             info["handoff_error"] = json!(reason);
         }
         info
     }
     pub(in crate::app::transcripts) fn supported(&self, status: &Value) -> bool {
-        self.handle.as_ref().is_some_and(|h| !h.is_finished()) && status["error"].is_null()
+        self.handle.as_ref().is_some_and(|h| !h.is_finished())
+            && status["error"].is_null()
+            && status["journal_id"].is_string()
     }
     fn open_checked(
         root: &std::path::Path,
@@ -563,15 +595,33 @@ impl Journal {
         let panes = self.panes.clone();
         let status = self.status.clone();
         let scheduled = self.scheduled.clone();
+        let notice = self.notice.clone();
         let active = self.active.clone();
         let run = move || {
             let mut session = None;
             let mut wait = WriterWait::default();
-            active.store(
-                recovering || root.symlink_metadata().is_ok(),
-                Ordering::Release,
-            );
+            let existing = recovering || root.symlink_metadata().is_ok();
+            if !existing {
+                if let Ok(mut state) = status.lock() {
+                    *state = json!({"error":"journal_not_open"});
+                }
+            }
+            active.store(existing, Ordering::Release);
             while let Ok(job) = rx.recv() {
+                if let Work::Notice(mut stream) = job {
+                    use std::io::Read;
+                    let mut byte = [0];
+                    let result = stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .and_then(|()| stream.read_exact(&mut byte));
+                    let _ = notice.set(match (result, byte[0]) {
+                        (Ok(()), RELEASED) => "confirmed",
+                        (Ok(()), PENDING) => "pending",
+                        (Ok(()), FAILED) => "failed",
+                        _ => "unknown",
+                    });
+                    continue;
+                }
                 if let Work::Release(tx) = job {
                     let result = session
                         .take()
@@ -591,6 +641,9 @@ impl Journal {
                         .symlink_metadata()
                         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
                     if absent && !recovering && !creating {
+                        if let Ok(mut state) = status.lock() {
+                            *state = json!({"error":"journal_not_open"});
+                        }
                         match job {
                             Work::Call(req, reply) => {
                                 respond(reply, req.id, Err(Failure("journal_missing")))
@@ -598,7 +651,7 @@ impl Journal {
                             Work::Fence(tx) => {
                                 let _ = tx.send(Ok(None));
                             }
-                            Work::Tick | Work::Release(_) => {}
+                            Work::Tick | Work::Release(_) | Work::Notice(_) => {}
                         }
                         continue;
                     }
@@ -613,7 +666,7 @@ impl Journal {
                     match opened {
                         Ok(s) => {
                             if let Ok(mut state) = status.lock() {
-                                *state = json!({"version":1,"journal_id":known.get(),"transfer":s.transfer});
+                                *state = json!({"version":1,"journal_id":known.get(),"transfer":s.transfer,"recent_retirements":s.retirements});
                             }
                             session = Some(s);
                             active.store(true, Ordering::Release);
@@ -628,7 +681,7 @@ impl Journal {
                                 Work::Fence(tx) => {
                                     let _ = tx.send(Err(e));
                                 }
-                                Work::Tick | Work::Release(_) => {}
+                                Work::Tick | Work::Release(_) | Work::Notice(_) => {}
                             }
                             continue;
                         }
@@ -636,7 +689,7 @@ impl Journal {
                 }
                 let Some(s) = session.as_mut() else { continue };
                 match job {
-                    Work::Release(_) => break,
+                    Work::Release(_) | Work::Notice(_) => break,
                     Work::Fence(tx) => {
                         let _ = tx.send(s.db.check_file().and_then(|()| s.db.id()).map(Some));
                     }
@@ -648,6 +701,7 @@ impl Journal {
                     }
                     Work::Call(req, reply) => {
                         let Request { id, method } = *req;
+                        let retiring = matches!(method, Method::AgentJournalRetireReader(_));
                         let Ok(result) =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 s.api(method, &snapshot)
@@ -657,6 +711,9 @@ impl Journal {
                             break;
                         };
                         if let Ok(mut status) = status.lock() {
+                            if retiring && result.is_ok() {
+                                status["recent_retirements"] = json!(s.retirements);
+                            }
                             if let Err(Failure(reason)) = &result {
                                 if matches!(
                                     *reason,
@@ -707,18 +764,29 @@ impl App {
             }
         }
     }
-    pub(crate) fn release_journal(&mut self) {
+    pub(crate) fn receive_journal_release(&self, stream: std::os::unix::net::UnixStream) {
+        let _ = self.transcripts.journal.submit(Work::Notice(stream));
+    }
+    pub(crate) fn release_journal(&mut self) -> u8 {
         // Never join a possibly stalled worker on the service loop. The
         // successor retries the exclusive lock while pending calls finish.
         let j = &mut self.transcripts.journal;
         let (tx, rx) = mpsc::channel();
-        if j.submit(Work::Release(tx)).is_err()
-            || !matches!(rx.recv_timeout(Duration::from_millis(50)), Ok(Ok(())))
-        {
-            tracing::warn!("could not confirm durable journal release during handoff");
+        let release = if j.submit(Work::Release(tx)).is_err() {
+            FAILED
+        } else {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok(())) => RELEASED,
+                Err(mpsc::RecvTimeoutError::Timeout) => PENDING,
+                _ => FAILED,
+            }
+        };
+        if release == FAILED {
+            tracing::warn!("durable journal release failed during handoff");
         }
         j.tx.take();
         j.handle.take();
+        release
     }
     pub(crate) fn expect_journal(mut self, id: Option<String>, issue: Option<String>) -> Self {
         let j = &mut self.transcripts.journal;
@@ -1273,8 +1341,9 @@ mod transfer {
         drop(db);
         let mut old = Journal::default();
         old.start(root.clone());
-        assert!(old.supported(&old.info()));
+        assert!(!old.supported(&old.info()));
         assert_eq!(old.fence(Duration::from_secs(5)).unwrap(), Some(id.clone()));
+        assert!(old.supported(&old.info()));
         let rpc = |j: &Journal, params: Value| {
             let req: Request = serde_json::from_value(params).unwrap();
             let (tx, rx) = mpsc::channel();
@@ -1401,7 +1470,7 @@ mod fault_tests {
             drop(reply);
         }));
         let now = Instant::now();
-        app.release_journal();
+        assert_eq!(app.release_journal(), PENDING);
         let elapsed = now.elapsed();
         let _ = done.send(());
         check.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -1507,6 +1576,102 @@ mod fault_tests {
         .unwrap();
         req.method
     }
+    #[tokio::test]
+    async fn pending_release_requires_exclusive_reopen_and_matching_identity() {
+        use std::{io::Write, os::unix::net::UnixStream};
+        for (byte, notice, transfer) in [
+            (b'P', "pending", "recovered"),
+            (b'F', "failed", "release_unconfirmed"),
+            (b'R', "confirmed", "release_unconfirmed"),
+            (0, "unknown", "release_unconfirmed"),
+        ] {
+            let root = std::env::temp_dir().join(generation());
+            let db = Store::open(&root).unwrap();
+            let id = db.id().unwrap();
+            let (app, _, _) = crate::app::transcripts::tests::bound_app();
+            let mut app = app.expect_journal(Some(id.clone()), None);
+            app.transcripts.journal.start(root.clone());
+            let (mut old, new) = UnixStream::pair().unwrap();
+            if byte != 0 {
+                old.write_all(&[byte]).unwrap();
+            }
+            drop(old);
+            app.receive_journal_release(new);
+            assert_eq!(send(&app, read())["error"]["code"], "writer_busy");
+            let status = app.transcripts.info();
+            assert_eq!(status["journal"]["release"], notice);
+            assert!(status["journal"]["transfer"].is_null());
+            assert_eq!(status["handoff"], false);
+            drop(db);
+            assert_eq!(send(&app, read())["error"]["code"], "unknown_reader");
+            let status = app.transcripts.info();
+            assert_eq!(status["journal"]["transfer"], transfer);
+            assert_eq!(status["journal"]["journal_id"], id);
+            assert_eq!(status["handoff"], true);
+            app.transcripts.journal.close();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn journal_capabilities_require_a_successful_open() {
+        let root = std::env::temp_dir().join(generation());
+        let db = Store::open(&root).unwrap();
+        let id = db.id().unwrap();
+        drop(db);
+        let (mut app, _, _) = crate::app::transcripts::tests::bound_app();
+        app.transcripts.journal.start(root.clone());
+        let info = app.transcripts.info();
+        assert_eq!(info["durable_accept"], false);
+        assert_eq!(info["handoff"], false);
+        assert_eq!(info["journal"]["error"], "journal_checking");
+        assert!(!app.transcripts.journal.supported(&json!({"error":null})));
+        assert_eq!(
+            app.transcripts.journal.fence(Duration::from_secs(5)),
+            Ok(Some(id))
+        );
+        assert_eq!(app.transcripts.info()["durable_accept"], true);
+        app.transcripts.journal.close();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn foreign_v1_is_rejected_before_any_migration() {
+        let root = std::env::temp_dir().join(generation());
+        drop(Store::open(&root).unwrap());
+        let path = root.join("events.db");
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch("DROP TABLE claude_ids; DROP TABLE transfer; DROP INDEX blocked; DROP INDEX open_logs; ALTER TABLE readers DROP COLUMN blocked_since; PRAGMA user_version=1;").unwrap();
+        drop(c);
+        let before = std::fs::read(&path).unwrap();
+        let known = std::sync::OnceLock::new();
+        assert!(matches!(
+            Journal::open_checked(&root, Some("foreign"), &known),
+            Err(Failure("journal_changed"))
+        ));
+        assert!(known.get().is_none());
+        assert!(std::fs::read(&path).unwrap() == before);
+        drop(Store::open(&root).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inspection_reports_a_missing_database_in_an_existing_directory() {
+        let root = std::env::temp_dir().join(generation());
+        drop(Store::open(&root).unwrap());
+        std::fs::remove_file(root.join("events.db")).unwrap();
+        assert_eq!(
+            Journal::check_transfer(&root, "missing"),
+            Err(Failure("journal_missing"))
+        );
+        assert!(matches!(
+            Store::open(&root),
+            Err(Failure("journal_missing"))
+        ));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn disconnected_worker_is_not_a_busy_worker() {
         let (mut app, _, _) = crate::app::transcripts::tests::bound_app();
@@ -1900,14 +2065,50 @@ mod recovery_tests {
         assert_eq!(info["blocked_readers"][0]["reader"], "slow");
         assert_eq!(info["blocked_readers"][0]["elapsed_ms"], 1000);
         assert_eq!(info["blocked_readers"].as_array().unwrap().len(), 1);
+        let raw = json!({"id":"test","method":"agent.events.retire_reader","params":{"log_id":log,"reader":"slow","through":0}});
+        assert!(serde_json::from_value::<Request>(raw.clone()).is_err());
+        let mut refused = raw.clone();
+        refused["params"]["confirm"] = json!(false);
+        let mut req: Request = serde_json::from_value(refused).unwrap();
+        if let Method::AgentJournalRetireReader(p) = &mut req.method {
+            p.peer = Some((12, 34));
+        }
+        let result = s.api(req.method, &Panes::new());
+        assert_eq!(s.db.read(&log, "fast", None).unwrap()["floor"], 0);
+        assert_eq!(result, Err(Failure("confirmation_required")));
+        assert_eq!(s.db.read(&log, "slow", None).unwrap()["floor"], 0);
+        let mut untrusted = raw.clone();
+        untrusted["params"]["confirm"] = json!(true);
+        let req: Request = serde_json::from_value(untrusted.clone()).unwrap();
+        assert_eq!(
+            s.api(req.method, &Panes::new()),
+            Err(Failure("peer_unavailable"))
+        );
+        untrusted["params"]["peer"] = json!([1, 2]);
+        assert!(serde_json::from_value::<Request>(untrusted).is_err());
         let mut remove = |id: &str, reader: &str, through: u64| {
-            let req:Request=serde_json::from_value(json!({"id":"test","method":"agent.events.retire_reader","params":{"log_id":id,"reader":reader,"through":through}})).unwrap();
+            let mut req:Request=serde_json::from_value(json!({"id":"test","method":"agent.events.retire_reader","params":{"log_id":id,"reader":reader,"through":through,"confirm":true}})).unwrap();
+            if let Method::AgentJournalRetireReader(p) = &mut req.method {
+                p.peer = Some((12, 34));
+            }
             s.api(req.method, &Panes::new())
         };
         assert_eq!(remove(&log, "wrong", 0), Err(Failure("unknown_reader")));
         assert_eq!(remove(&log, "slow", 1), Err(Failure("cursor_changed")));
         assert_eq!(remove(&other, "slow", 0), Err(Failure("last_reader")));
-        assert_eq!(remove(&log, "slow", 0).unwrap()["floor"], 256);
+        let retired = remove(&log, "slow", 0).unwrap();
+        assert_eq!(retired["floor"], 256);
+        assert_eq!(retired["reclaimed"], 256);
+        drop(s);
+        let mut s = Session::open(&root).unwrap();
+        let info = s.poll(&Panes::new());
+        let audit = &info["recent_retirements"][0];
+        assert_eq!(audit["reader"], "slow");
+        assert_eq!(audit["uid"], 12);
+        assert_eq!(audit["pid"], 34);
+        assert_eq!(audit["log_id"], log);
+        assert_eq!(audit["at_ms"], 2000);
+        assert_eq!(audit["reclaimed"], 256);
         assert_eq!(
             s.db.read(&log, "slow", None),
             Err(Failure("unknown_reader"))

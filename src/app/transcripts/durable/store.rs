@@ -50,7 +50,10 @@ impl Fact {
     }
 }
 fn valid(path: &Path, dir: bool) -> Result<()> {
-    let m = fs::symlink_metadata(path).map_err(|_| Failure("retry_storage"))?;
+    let m = fs::symlink_metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Failure("journal_missing"),
+        _ => Failure("retry_storage"),
+    })?;
     // SAFETY: geteuid only reads the effective uid.
     valid_metadata(&m, dir, unsafe { libc::geteuid() })
 }
@@ -602,7 +605,23 @@ impl Store {
         tx.commit()?;
         Ok(json!({"log_id":log,"ack":ack,"floor":floor}))
     }
-    pub fn retire_reader(&mut self, log: &str, reader: &str, through: u64) -> Result<Value> {
+    pub fn retirements(&self) -> Result<std::collections::VecDeque<Value>> {
+        if !self.conn.table_exists(None, "retirements")? {
+            return Ok(Default::default());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT body FROM retirements ORDER BY rowid DESC LIMIT 32")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|row| parse(row?)).collect()
+    }
+    pub fn retire_reader(
+        &mut self,
+        log: &str,
+        reader: &str,
+        through: u64,
+        (uid, pid): (u32, i32),
+    ) -> Result<Value> {
         self.check_file()?;
         let tx = self.conn.transaction()?;
         let (ack, _) = Self::cursor(&tx, log, reader)?;
@@ -620,9 +639,24 @@ impl Store {
             "DELETE FROM readers WHERE log=? AND reader=?",
             params![log, reader],
         )?;
+        let previous: u64 =
+            tx.query_row("SELECT floor FROM streams WHERE log=?", [log], |r| r.get(0))?;
         let floor = Self::reclaim(&tx, log)?;
+        let reclaimed = floor
+            .checked_sub(previous)
+            .ok_or(Failure("journal_invalid"))?;
+        let at_ms = now_unix_ms();
+        let audit = json!({"uid":uid,"pid":pid,"at_ms":at_ms,"log_id":log,"reader":reader,
+            "through":through,"floor":floor,"reclaimed":reclaimed});
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS retirements(body TEXT NOT NULL)")?;
+        tx.execute(
+            "INSERT INTO retirements(body) VALUES(?)",
+            [audit.to_string()],
+        )?;
+        tx.execute_batch("DELETE FROM retirements WHERE rowid NOT IN (SELECT rowid FROM retirements ORDER BY rowid DESC LIMIT 32)")?;
         tx.commit()?;
-        Ok(json!({"log_id":log,"retired":reader,"floor":floor}))
+        tracing::warn!(uid,pid,at_ms,log_id=?log,reader=?reader,through,floor,reclaimed,"journal reader retired");
+        Ok(audit)
     }
     fn refresh_blockers(tx: &Transaction<'_>, log: &str) -> Result<()> {
         tx.execute("UPDATE readers SET blocked_since=CASE WHEN ack/256=(SELECT floor/256 FROM streams WHERE log=?1) AND ack/256<(SELECT high/256 FROM streams WHERE log=?1) THEN coalesce(blocked_since,?2) END WHERE log=?1",params![log,now_unix_ms()])?;

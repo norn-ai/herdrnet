@@ -266,6 +266,14 @@ fn handle_connection_with_stop(
         }
     };
 
+    #[cfg(target_os = "linux")]
+    let request = {
+        let mut request = request;
+        if let Method::AgentJournalRetireReader(p) = &mut request.method {
+            p.peer = crate::platform::journal_peer(&stream);
+        }
+        request
+    };
     let request_id = request.id.clone();
     let method = api_method_name(&request.method);
     let changes_ui = request_changes_ui(&request);

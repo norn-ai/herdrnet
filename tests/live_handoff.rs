@@ -2808,6 +2808,17 @@ fn live_handoff_after_restored_failure_rolls_back_old_server() {
 #[cfg(target_os = "linux")]
 #[test]
 fn live_handoff_reopens_owned_journal_before_resuming_the_same_turn() {
+    check_journal_transfer(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_handoff_recovers_pending_journal_release_after_old_process_exits() {
+    check_journal_transfer(true);
+}
+
+#[cfg(target_os = "linux")]
+fn check_journal_transfer(delay_release: bool) {
     use serde_json::json;
     let _lock = test_lock();
     let base = unique_test_dir();
@@ -2817,7 +2828,7 @@ fn live_handoff_reopens_owned_journal_before_resuming_the_same_turn() {
     let dir = base.join(".codex/sessions/2099/01/01");
     fs::create_dir_all(&dir).unwrap();
     let rollout = dir.join("rollout-fixture-main.jsonl");
-    let server = spawn_server_with_env(
+    let mut server = spawn_server_with_env(
         &home,
         &runtime,
         &api,
@@ -2874,7 +2885,7 @@ fn live_handoff_reopens_owned_journal_before_resuming_the_same_turn() {
     assert_eq!(
         call(
             "agent.events.retire_reader",
-            json!({"log_id":log,"reader":"retired","through":0})
+            json!({"log_id":log,"reader":"retired","through":0,"confirm":true})
         )["stream"]["retired"],
         "retired"
     );
@@ -2922,7 +2933,26 @@ fn live_handoff_reopens_owned_journal_before_resuming_the_same_turn() {
     };
     reply("first");
     assert_eq!(wait(1)["events"][0]["event"]["text"], "first");
+    // A reserved SQLite lock allows the identity read but delays the
+    // release marker until the old process has exited on its own.
+    let blocker = delay_release.then(|| {
+        let dir = if cfg!(debug_assertions) {
+            "herdr-dev"
+        } else {
+            "herdr"
+        };
+        let conn =
+            rusqlite::Connection::open(home.join(dir).join("agent-events/events.db")).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn
+    });
     call("server.live_handoff", json!({}));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "old server did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(blocker);
     drop(server);
     wait_for_api(&api, Duration::from_secs(10));
     let page = wait(1);
@@ -2933,8 +2963,24 @@ fn live_handoff_reopens_owned_journal_before_resuming_the_same_turn() {
     assert_eq!(wait(2)["events"][1]["event"]["text"], "second");
     let state = info();
     call("server.stop", json!({}));
+    let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&base).unwrap());
     cleanup_test_base(&base);
-    assert_eq!(state["transfer"], "verified", "{state}");
+    assert!(
+        matches!(state["release"].as_str(), Some("confirmed" | "pending")),
+        "{state}"
+    );
+    assert!(
+        matches!(state["transfer"].as_str(), Some("verified" | "recovered")),
+        "{state}"
+    );
+    if delay_release {
+        assert_eq!(state["release"], "pending", "{state}");
+        assert_eq!(state["transfer"], "recovered", "{state}");
+    }
+    let audit = &state["recent_retirements"][0];
+    assert_eq!(audit["reader"], "retired");
+    assert_eq!(audit["pid"], std::process::id());
+    assert_eq!(audit["uid"], owner);
 }
 
 #[cfg(target_os = "linux")]

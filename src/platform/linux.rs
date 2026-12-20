@@ -1171,6 +1171,29 @@ fn process_session_id(pid: u32) -> Option<i32> {
     fields.get(3)?.parse().ok()
 }
 
+pub(crate) fn journal_peer(stream: &crate::ipc::LocalStream) -> Option<(u32, i32)> {
+    use std::os::fd::AsRawFd;
+    let crate::ipc::LocalStream::UdSocket(socket) = stream;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the connected descriptor and the sized credentials buffer
+    // remain valid for the duration of getsockopt.
+    let rc = unsafe {
+        libc::getsockopt(
+            socket.inner().as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut cred).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0 && len as usize == std::mem::size_of::<libc::ucred>()).then_some((cred.uid, cred.pid))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

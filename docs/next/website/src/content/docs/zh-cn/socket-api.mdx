@@ -655,7 +655,11 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 首次调用 `agent.events.read` 只传 `target`，将 `result.stream.generation` 与已消费序号一起保存。传 `after_seq` 时必须带上该代次。重建后可能从 1 开始并重放先前记录。收到 `agent_events_reset` 后丢弃旧游标，按原生事件身份核对后再继续。首次读取时绑定不可用会返回 `agent_events_unavailable`。用 `first_seq` 检查是否有事件被淘汰。每条流最多缓存 32 条事件，补充 hook 证据前的序列化总量不超过 1 MiB。
 
-退出后通过 `info.retiring` 查看补读状态。读取 `info.exited` 中的流时传 `generation`，省略目标，可带 `after_seq`。每个终端只留最近一条已关闭的流，全局最多 16 条。补读未完成时以 `paused` 报错，不能确认退出事件。取消或退出时，已完整写入但没有完成证据的公开回复作为进展发布。只有确认取消后才以取消原因发布 `turn.ended`。工具开始事件可能比结束事件更晚收到，不能用接收时间计算耗时。
+退出后通过 `info.retiring` 查看补读状态。读取 `info.exited` 中的流时传 `generation`，省略目标，可带 `after_seq`。每个终端只留最近一条已关闭的流，全局最多 16 条。即使末行不完整或归属校验失败，也会报告 `exited`。事件中的 `drain_complete` 表示是否补读完成，`drain_error` 记录失败原因，成功时为 null。取消或退出时，已完整写入但没有完成证据的公开回复作为进展发布。只有确认取消后才以取消原因发布 `turn.ended`。工具开始事件可能比结束事件更晚收到，不能用接收时间计算耗时。
+
+正文有两个独立的截断标记。`source_truncated` 表示 agy 在 `truncated_fields` 中列出了 `content`，文件只保留了正文前缀。`display_truncated` 表示 Herdr 按 64 KiB 展示上限在 UTF-8 字符边界截断。消费方应分别显示适用的原因。任一标记为真时，`truncated` 为真。
+
+同一会话出现另一个存活的 Claude 登记，或可见的另一进程持有 Codex 文件的可写描述符时，读取暂停并报告 `writer_conflict`。冲突消失后，读取器跳过首次确认无冲突时文件末尾之前的内容，等待新轮次（`waiting_for_clean_turn`）。无法识别的 Claude 助手记录仅隔离当前轮次，原因保留在 `last_turn_issue` 中。
 
 在 Linux 上，Codex TUI 的前台进程须以可写方式打开用户线程的记录文件。完整的 commentary 和异步通知属于进展，最终回复需要同轮完成记录核对，取消需要同轮中止记录。命令时间可为空，输入标识来自文件。
 

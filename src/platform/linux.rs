@@ -27,7 +27,7 @@ pub(crate) use super::unix_common::{
 mod config_file_tests;
 
 mod transcript;
-pub(crate) use transcript::owned_transcript;
+pub(crate) use transcript::{owned_transcript, WriterChecks};
 mod shutdown;
 pub(crate) use shutdown::monitor_host_shutdown;
 

@@ -1,6 +1,6 @@
 # Transcript privacy and ownership mutation audit
 
-The Linux audit covered 195 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
+The Linux audit covered 231 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
 
 Run the baseline with inherited HERDR_* variables unset.
 
@@ -12,7 +12,7 @@ For each row, remove the indicated predicate or bypass only its rejection path i
 
 The audit compiled the Linux and parser variants separately using the production modules and their focused tests. The application variants used copies of the affected functions in a separate test binary, selecting one changed body per process. The final suite ran against the normal checkout. An initial malformed JSON substitution produced the same invalid-record error via the object check. M17 instead skipped the invalid line to exercise the actual failure boundary.
 
-The ownership fixtures use a real foreground PTY, real descriptors and Linux locks. A supplied expected UID avoids requiring a privileged ownership change. Controlled observations simulate PID reuse and foreground replacement between checks. The tests do not establish exclusive ownership by concurrent Claude writers.
+The ownership fixtures use a real foreground PTY, real descriptors and Linux locks. A supplied expected UID avoids requiring a privileged ownership change. Controlled observations simulate PID reuse and foreground replacement between checks. The conflict tests use concurrent Linux processes and synthetic Claude registrations. They cover other writers visible at the time of inspection. They cannot prove absence of an unobservable writer or one active only between polls.
 
 A skipped internal block must leave the reader usable. The tests check pause reasons as well as event contents. C24–C26 distinguish an intentional skip from a parser error. C41 additionally tests accidental publication. C06 and C07 use a well-formed interruption between pending text and matching tool evidence.
 
@@ -25,18 +25,18 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | A03 | Pane label matches integration | `transcript_binding_requires_official_id_matching_supported_pane` |
 | A04 | Supported CLI kind | `transcript_binding_requires_official_id_matching_supported_pane` |
 | A05 | Process ID changes invalidate the scan | `transcript_scan_rechecks_process_and_file_before_consuming_any_bytes` |
-| A06 | Changed process start ticks invalidate the scan | `transcript_scan_rechecks_process_and_file_before_consuming_any_bytes` |
+| A06 | Process start ticks change invalidates the scan | `transcript_scan_rechecks_process_and_file_before_consuming_any_bytes` |
 | A07 | Stable file identity within one process | `transcript_scan_rechecks_process_and_file_before_consuming_any_bytes` |
 | A08 | Recheck binding on API read | `read_checks_the_current_binding_before_the_next_scan` |
 | A09 | Only registered terminals enter polling | `registration_rebuild_and_revocation_fence_old_cursors_and_workers` |
 | A10 | Recheck binding before accepting pending work | `registration_rebuild_and_revocation_fence_old_cursors_and_workers` |
-| A11 | Revoke registration | `transcript_info_reflects_registration_without_starting_or_resetting_a_reader` |
+| A11 | Revoke registration | `registration_rebuild_and_revocation_fence_old_cursors_and_workers` |
 | A12 | Revoke live stream | `registration_rebuild_and_revocation_fence_old_cursors_and_workers` |
 | A13 | Revoke retiring stream | `transcript_revocation_discards_retiring_streams_and_previous_generations` |
 | A14 | Revoke cached closed stream | `transcript_revocation_discards_retiring_streams_and_previous_generations` |
 | A15 | Match exact closed generation | `transcript_revocation_discards_retiring_streams_and_previous_generations` |
-| A16 | Discard cached events on replacement | `cli_restart_clears_old_events_even_with_same_terminal_and_session` |
-| A17 | Rotate generation on replacement | `cli_restart_clears_old_events_even_with_same_terminal_and_session` |
+| A16 | Retire a replaced process before creating the next feed | `foreground_replacement_retires_before_rebinding_the_same_session` |
+| A17 | Allocate a fresh generation in the feed constructor | `foreground_replacement_retires_before_rebinding_the_same_session` |
 | A18 | First reply integration source | `transcript_reply_requires_both_source_and_native_id` |
 | A19 | First reply session ID | `transcript_reply_requires_both_source_and_native_id` |
 | A20 | Hook evidence session | `transcript_hook_evidence_excludes_synthetic_starts_and_unrelated_ids` |
@@ -45,6 +45,15 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | A23 | Reject a mismatched generation | `registration_rebuild_and_revocation_fence_old_cursors_and_workers` |
 | A24 | Check current child process on retirement | `exit_drains_pinned_file_after_in_flight_scan_before_reporting_exit` |
 | A25 | Require owner information for a retained first reply | `transcript_reply_requires_both_source_and_native_id` |
+| A26 | Verify writers during live reads | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
+| A27 | Remember contested ownership | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
+| A28 | Discard staged events on conflict | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
+| A29 | Refuse exit reads from an unresolved conflict | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
+| A30 | Refuse exit reads after process replacement | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
+| A31 | Repeat the writer check at exit | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
+| A32 | Report exit even without a reader | `failed_worker_still_reports_exit_once` |
+| A33 | Set the recovery boundary on the first clean snapshot | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
+| A34 | Clear conflict status after setting that boundary | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
 
 ## Linux process and file ownership
 
@@ -69,7 +78,7 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | L17 | Check agy interactive launch at the call site | `agy_path_checks_real_process_descriptor_and_lock` |
 | L18 | Match the exact agy session lock path | `agy_path_checks_real_process_descriptor_and_lock` |
 | L19 | Writable lock descriptor | `agy_path_checks_real_process_descriptor_and_lock` |
-| L20 | Lock owner PID | `agy_path_checks_real_process_descriptor_and_lock` |
+| L20 | Lock owner PID | `lock_requires_writable_exclusive_whole_file_and_exact_owner` |
 | L21 | Lock record prefix | `lock_requires_writable_exclusive_whole_file_and_exact_owner` |
 | L22 | FLOCK mechanism | `lock_requires_writable_exclusive_whole_file_and_exact_owner` |
 | L23 | Advisory lock | `lock_requires_writable_exclusive_whole_file_and_exact_owner` |
@@ -93,6 +102,20 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | L41 | NUL-terminated agy argv | `agy_mode_must_be_a_verified_interactive_launch` |
 | L42 | Required agy option argument | `agy_mode_must_be_a_verified_interactive_launch` |
 | L43 | Substitute the current process for foreground lookup | `owned_transcript_reads_foreground_writer` |
+| L44 | Bypass Claude concurrent writer check | `claude_conflict_needs_another_live_registration_for_same_session` |
+| L45 | Match registry PID to filename | `claude_conflict_needs_another_live_registration_for_same_session` |
+| L46 | Match concurrent Claude session ID | `claude_conflict_needs_another_live_registration_for_same_session` |
+| L47 | Validate start ticks in concurrent registry | `claude_conflict_needs_another_live_registration_for_same_session` |
+| L48 | Exclude only the same Claude process instance | `claude_conflict_needs_another_live_registration_for_same_session` |
+| L49 | Bypass Codex concurrent writer check | `codex_conflict_uses_writable_inode_even_through_an_alias` |
+| L50 | Exclude only the same Codex process instance | `codex_conflict_uses_writable_inode_even_through_an_alias` |
+| L51 | Ignore writable descriptors | `codex_conflict_uses_writable_inode_even_through_an_alias` |
+| L52 | Treat read-only descriptors as writers | `codex_conflict_uses_writable_inode_even_through_an_alias` |
+| L53 | Drop inode identity from the conflict lookup | `codex_conflict_uses_writable_inode_even_through_an_alias` |
+| L54 | Drop device identity from the conflict lookup | `codex_conflict_uses_writable_inode_even_through_an_alias` |
+| L55 | Accept a detected conflict | `claude_conflict_needs_another_live_registration_for_same_session` |
+| L56 | Accept unavailable writer evidence | `claude_conflict_needs_another_live_registration_for_same_session` |
+| L57 | Omit regular files from the descriptor index | `codex_conflict_uses_writable_inode_even_through_an_alias` |
 
 ## Claude and shared explicit input handling
 
@@ -170,6 +193,12 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | G17 | Report malformed text instead of ignoring it | `agy_requires_explicit_input_and_completed_model_text` |
 | G18 | Substitute thinking for public content | `agy_requires_explicit_input_and_completed_model_text` |
 | G19 | Attach raw planner record to progress | `agy_requires_explicit_input_and_completed_model_text` |
+| G20 | Ignore content in truncated_fields | `agy_distinguishes_source_and_display_truncation` |
+| G21 | Ignore source truncation in combined flag | `agy_distinguishes_source_and_display_truncation` |
+| G22 | Suppress source flag | `agy_distinguishes_source_and_display_truncation` |
+| G23 | Suppress display flag | `agy_distinguishes_source_and_display_truncation` |
+| G24 | Allow non-string field names | `agy_distinguishes_source_and_display_truncation` |
+| G25 | Allow malformed truncation metadata | `agy_distinguishes_source_and_display_truncation` |
 
 ## Codex user thread and public messages
 
@@ -217,6 +246,7 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | X40 | Require item type | `invalid_record_and_missing_identity_never_cross_a_boundary` |
 | X41 | Copy raw command into tool event | `codex_requires_main_thread_completed_public_items` |
 | X42 | Copy raw message into reply event | `diagnostics_and_public_events_never_copy_untrusted_sibling_fields` |
+| X43 | Omit display limit when releasing pending progress | `pending_progress_obeys_display_limit_on_every_release_path` |
 
 ## Shared reader boundaries and diagnostics
 
@@ -229,7 +259,7 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | M05 | Require nonempty record type | `records_and_exit_snapshot_have_explicit_boundaries` |
 | M06 | Clear pending final on isolation | `bad_turn_never_publishes_its_final_and_recovers_at_the_next_start` |
 | M07 | Clear pending Claude blocks on isolation | `claude_input_identity_and_isolation_clear_unpublished_blocks` |
-| M08 | Clear active non-Codex turn on isolation | `local_block_errors_wait_for_fresh_main_input` |
+| M08 | Clear active non-Codex turn on isolation | `agy_requires_explicit_input_and_completed_model_text` |
 | M09 | Bound exit scan to captured file length | `records_and_exit_snapshot_have_explicit_boundaries` |
 | M10 | Require complete exit drain | `exit_requires_an_intact_tail_and_never_invents_completion` |
 | M11 | Prevent reads after exit | `rejected_source_stays_closed_after_rewrite_and_after_exit` |
@@ -240,3 +270,9 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | M16 | Reject oversized records | `invalid_record_and_missing_identity_never_cross_a_boundary` |
 | M17 | Skip malformed JSON instead of stopping | `rejected_source_stays_closed_after_rewrite_and_after_exit` |
 | M18 | Require nonempty identity strings | `codex_requires_main_thread_completed_public_items` |
+| M19 | Discard shared bytes through first clean EOF | `overlapping_writes_are_not_replayed_when_ownership_recovers` |
+| M20 | Require Codex metadata before skipping disputed bytes | `conflict_does_not_bypass_codex_metadata_or_preserve_an_open_turn` |
+| M21 | Invalidate the previous turn on writer conflict | `conflict_does_not_bypass_codex_metadata_or_preserve_an_open_turn` |
+| M22 | Publish exit on failed drain | `exit_requires_an_intact_tail_and_never_invents_completion` |
+| M23 | Report incomplete drain accurately | `exit_requires_an_intact_tail_and_never_invents_completion` |
+| M24 | Retain drain failure reason | `exit_requires_an_intact_tail_and_never_invents_completion` |

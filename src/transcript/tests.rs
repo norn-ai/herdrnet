@@ -150,7 +150,7 @@ fn cancellation_at_screen_tool_or_question_and_exit_are_distinct() {
             json!({"type":"turn_aborted","turn_id":"one","reason":"interrupted"}),
         ));
         let mut r = replay("codex", &rows);
-        r.exit();
+        r.exit(None);
         assert_eq!(of(&r, "turn.ended")[0]["reason"], "cancelled");
         assert_eq!(of(&r, "turn.ended")[0]["evidence"], "turn_aborted");
         assert_eq!(of(&r, "reply").len(), usize::from(point != "screen"));
@@ -321,8 +321,8 @@ fn replay_observed_record_orders_through_each_reader() {
             if let Some(reason) = ended {
                 assert_eq!(of(&r, "turn.ended")[0]["reason"], reason);
             }
-            r.exit();
-            r.exit();
+            r.exit(None);
+            r.exit(None);
             assert_eq!(of(&r, "exited").len(), 1);
         }
     }
@@ -963,13 +963,18 @@ fn exit_requires_an_intact_tail_and_never_invents_completion() {
         std::fs::remove_file(path).unwrap();
         if partial {
             assert_eq!(result, Err("incomplete_exit"));
-            assert!(reader.events.is_empty());
+            assert_eq!(reader.events.len(), 1);
+            assert_eq!(reader.events[0]["type"], "exited");
+            assert_eq!(reader.events[0]["drain_complete"], false);
+            assert_eq!(reader.events[0]["drain_error"], "incomplete_exit");
         } else {
             assert_eq!(result, Ok(()));
             assert_eq!(reader.events.len(), 2);
             assert_eq!(reader.events[0]["phase"], "progress");
             assert_eq!(reader.events[0]["text"], "ready");
             assert_eq!(reader.events[1]["type"], "exited");
+            assert_eq!(reader.events[1]["drain_complete"], true);
+            assert!(reader.events[1]["drain_error"].is_null());
         }
     }
 }
@@ -1063,4 +1068,83 @@ fn claude_skips_native_thinking_and_recovers_from_unclassified_assistant() {
     assert_eq!(r.issues.last_reason, Some("invalid_assistant_format"));
     assert_eq!(r.events.len(), 1);
     assert_eq!(r.events[0]["turn_id"], "new");
+}
+
+#[test]
+fn failed_drain_emits_exactly_one_exit_without_claiming_a_turn_end() {
+    use std::io::Write;
+    let mut isolated = codex();
+    isolated.push(message("one", "x", "hidden", "private"));
+    for (data, reason) in [
+        (String::new(), "missing_metadata"),
+        (lines(&isolated), "unknown_phase"),
+        ("bad\n".to_owned(), "invalid_record"),
+    ] {
+        let path = std::env::temp_dir().join(crate::terminal::TerminalId::alloc().as_str());
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        file.write_all(data.as_bytes()).unwrap();
+        let mut r = Reader::new("codex", "main", 0);
+        assert_eq!(r.drain_exit(&mut file), Err(reason));
+        assert_eq!(r.events.len(), 1);
+        r.exit(Some(reason));
+        assert_eq!(r.events.len(), 1);
+        assert_eq!(r.events[0]["type"], "exited");
+        assert_eq!(r.events[0]["drain_complete"], false);
+        assert_eq!(r.events[0]["drain_error"], reason);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn overlapping_writes_are_not_replayed_when_ownership_recovers() {
+    for cli in ["claude", "codex"] {
+        let (mut rows, fresh) = if cli == "codex" {
+            let mut old = codex();
+            old.push(message("one", "a", "commentary", "private"));
+            let mut new = start("next");
+            new.push(message("next", "b", "commentary", "clean"));
+            (old, new)
+        } else {
+            let mut old = candidate_rows(cli);
+            let mut input = old[0].clone();
+            let mut answer = old.pop().unwrap();
+            input["uuid"] = json!("next");
+            answer["message"]["content"][0]["text"] = json!("clean");
+            (old, vec![input, answer])
+        };
+        let mut r = Reader::new(cli, "main", 0);
+        r.resume_after_conflict(lines(&rows).len() as u64 - 1);
+        r.poll(Cursor::new(lines(&rows)), false, false);
+        assert!(r.events.is_empty());
+        assert_eq!(r.paused, Some("waiting_for_clean_turn"));
+        rows.extend(fresh);
+        r.poll(Cursor::new(lines(&rows)), false, false);
+        assert_eq!(r.paused, None);
+        assert_eq!(r.events.len(), 1);
+        assert_eq!(r.events[0]["text"], "clean");
+    }
+}
+
+#[test]
+fn conflict_does_not_bypass_codex_metadata_or_preserve_an_open_turn() {
+    let mut rows = codex();
+    rows[0]["payload"]["session_id"] = json!("other");
+    let mut r = Reader::new("codex", "main", 0);
+    r.resume_after_conflict(lines(&rows).len() as u64);
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert_eq!(r.paused, Some("unverified_thread"));
+
+    let mut rows = codex();
+    rows.push(message("one", "a", "final_answer", "private"));
+    let mut r = replay("codex", &rows);
+    assert!(r.pending.is_some());
+    r.resume_after_conflict(lines(&rows).len() as u64);
+    rows.push(event(
+        json!({"type":"task_complete","turn_id":"one","last_agent_message":"private"}),
+    ));
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert!(r.events.is_empty());
+    assert!(r.pending.is_none());
+    assert_eq!(r.paused, Some("waiting_for_clean_turn"));
 }

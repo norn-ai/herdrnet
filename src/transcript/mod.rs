@@ -24,11 +24,14 @@ pub(crate) fn recovery(reason: &str) -> &'static str {
         | "awaiting_metadata"
         | "ownership_unverified"
         | "source_changed"
+        | "writer_conflict"
+        | "writer_check_failed"
         | "read_failed" => "retry",
         "invalid_assistant_format"
         | "invalid_input_format"
         | "invalid_planner_format"
         | "invalid_truncated_fields"
+        | "waiting_for_clean_turn"
         | "missing_block"
         | "missing_block_index"
         | "missing_step"
@@ -77,6 +80,7 @@ pub(crate) struct Reader {
     pending: Option<Value>,
     end: Option<Value>,
     exit_limit: Option<u64>,
+    skip_before: u64,
     exited: bool,
     stuck: bool,
 }
@@ -110,6 +114,15 @@ impl Reader {
         } else if self.isolating {
             self.paused = self.issues.last_reason;
         }
+    }
+
+    // No record from a shared interval can be attributed to this pane.
+    // Keep the original cursor and sequence, but require a fresh turn after
+    // the first uncontested EOF. This also excludes a split record.
+    pub(crate) fn resume_after_conflict(&mut self, end: u64) {
+        self.skip_before = end;
+        self.events.clear();
+        self.isolate_turn("waiting_for_clean_turn");
     }
 
     fn isolate_turn(&mut self, reason: &'static str) {
@@ -179,6 +192,10 @@ impl Reader {
             }
             if buf.last() != Some(&b'\n') {
                 return Ok(());
+            }
+            if self.offset < self.skip_before && (self.cli != "codex" || self.format_verified) {
+                self.offset += n as u64;
+                continue;
             }
             let record: Value = serde_json::from_slice(&buf).map_err(|_| "invalid_record")?;
             if !record.is_object() {
@@ -264,6 +281,12 @@ impl Reader {
     // The descriptor was opened while ownership was verifiable. Read the
     // exit snapshot only, even if a replacement later appends to this inode.
     pub(crate) fn drain_exit(&mut self, file: &mut std::fs::File) -> Check {
+        let result = self.drain(file);
+        self.exit(result.err());
+        result
+    }
+
+    fn drain(&mut self, file: &mut std::fs::File) -> Check {
         let end = file.metadata().map_err(|_| "read_failed")?.len();
         self.exit_limit = Some(end);
         let mut buf = std::io::BufReader::new(file);
@@ -271,6 +294,9 @@ impl Reader {
             let before = self.offset;
             self.poll(&mut buf, false, false);
             if let Some(reason) = self.paused {
+                if recovery(reason) == "next_turn" && self.offset > before && self.offset < end {
+                    continue;
+                }
                 return Err(reason);
             }
             if self.offset == end {
@@ -279,7 +305,6 @@ impl Reader {
                 }
                 // Without completion evidence this public item can only be progress.
                 self.publish_pending_progress();
-                self.exit();
                 return Ok(());
             }
             if self.offset > end || self.offset == before {
@@ -288,12 +313,17 @@ impl Reader {
         }
     }
 
-    pub(crate) fn exit(&mut self) {
+    pub(crate) fn exit(&mut self, error: Option<&str>) {
         if !self.exited {
-            self.publish(json!({"type":"exited","turn_id":self.turn,"code":null,"signal":null}));
+            self.publish(exit_event(self.turn.as_deref(), error));
         }
         self.exited = true;
     }
+}
+
+pub(crate) fn exit_event(turn: Option<&str>, error: Option<&str>) -> Value {
+    json!({"type":"exited","turn_id":turn,"code":null,"signal":null,
+           "drain_complete":error.is_none(),"drain_error":error})
 }
 
 // Version strings are diagnostics only. Never echo arbitrary record data.

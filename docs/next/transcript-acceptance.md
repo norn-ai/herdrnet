@@ -7,7 +7,15 @@ cargo test --locked --bin herdr measure_transcript_owner_checks -- --nocapture
 cargo test --locked --bin herdr -- transcript agent_replies_clear_when_the_session_changes
 ```
 
-The Linux test opens synthetic Codex session files for one and then fifteen independent writer processes. It averages 100 sequential sweeps of process-group and birth checks, writable descriptor and inode validation, and the boot-time lookup. On the review machine the debug build took 0.101 ms and 1.432 ms per sweep respectively. At four sweeps per second these times occupy approximately 0.04% and 0.57% of the polling interval. The figures measure elapsed time for ownership checks only. They exclude PTY setup, transcript parsing, worker scheduling and API serialization. The test checks descriptor ownership on every iteration and has no timing threshold.
+The Linux test averages 100 sequential ownership sweeps in a debug build. Each synthetic pane uses an independent writer, a known PID in place of the foreground PTY lookup, real start ticks and a default session layout. The test opens each transcript, rechecks the process and verifies the write lock, live registrations or writable file descriptors. Timings exclude transcript parsing, worker scheduling and API serialization. There is no timing threshold.
+
+| CLI | 1 writer | 15 writers | Increase |
+| --- | ---: | ---: | ---: |
+| agy | 0.075 ms | 1.067 ms | 0.992 ms |
+| Claude | 0.114 ms | 12.868 ms | 12.754 ms |
+| Codex | 4.450 ms | 5.593 ms | 1.143 ms |
+
+Codex shares a lazy index of visible regular file descriptors within each sweep. Cost depends on host process and descriptor counts. Claude scans live session registrations for each writer. These are point-in-time checks. Linux permissions can hide descriptors and a writer that opens and closes between samples can escape observation. On detected contention, discard staged output and skip the disputed range through the first clean snapshot. Require a new explicit input or verified task start before resuming.
 
 The lifecycle tests cover default isolation, opt-in, revocation with a pending worker, generation mismatch after rebinding, eviction by count and bytes, and exit while a read is pending. The exit cases unlink the source while holding its descriptor. Both a late completion and a held completion must yield an ordered final reply, turn end and process exit.
 

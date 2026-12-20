@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::BufReader,
-    sync::mpsc,
+    sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
 
@@ -72,6 +72,7 @@ impl Binding {
 struct Scan {
     file: Option<std::fs::File>,
     replaced: bool,
+    contested: bool,
     owner: Option<TranscriptOwner>,
     reader: Option<Reader>,
     error: Option<&'static str>,
@@ -79,12 +80,46 @@ struct Scan {
 }
 
 impl Scan {
-    fn run(&mut self, b: &Binding, waiting: bool, background: bool) {
+    fn drain(&mut self, binding: &Binding) -> Result<(), &'static str> {
+        let owner = self.owner.ok_or("ownership_unverified")?;
+        if self.contested {
+            return Err("writer_conflict");
+        }
+        if self.replaced {
+            return Err("source_changed");
+        }
+        self.check_writer(binding, owner, &platform::WriterChecks::default())?;
+        let reader = self.reader.as_mut().ok_or("ownership_unverified")?;
+        let file = self.file.as_mut().ok_or("ownership_unverified")?;
+        reader.drain_exit(file)
+    }
+
+    fn check_writer(
+        &mut self,
+        b: &Binding,
+        owner: TranscriptOwner,
+        writers: &platform::WriterChecks,
+    ) -> Result<(), &'static str> {
+        writers.verify(&b.cli, &b.session, owner).inspect_err(|_| {
+            self.contested = true;
+            if let Some(reader) = self.reader.as_mut() {
+                reader.events.clear();
+            }
+        })
+    }
+
+    fn run(
+        &mut self,
+        b: &Binding,
+        waiting: bool,
+        background: bool,
+        writers: &platform::WriterChecks,
+    ) {
         let Some((owner, file)) = platform::owned_transcript(b.child, &b.cli, &b.session) else {
             self.error = Some("ownership_unverified");
             return;
         };
-        self.read_verified(b, owner, file, waiting, background);
+        self.read_verified(b, owner, file, waiting, background, writers);
     }
     fn read_verified(
         &mut self,
@@ -93,6 +128,7 @@ impl Scan {
         file: std::fs::File,
         waiting: bool,
         background: bool,
+        writers: &platform::WriterChecks,
     ) {
         if let Some(previous) = self.owner {
             if (previous.pid, previous.born) != (owner.pid, owner.born) {
@@ -105,9 +141,22 @@ impl Scan {
             }
         }
         self.owner = Some(owner);
+        if let Err(reason) = self.check_writer(b, owner, writers) {
+            self.error = Some(reason);
+            self.file = Some(file);
+            return;
+        }
         let reader = self
             .reader
             .get_or_insert_with(|| Reader::new(&b.cli, &b.session, owner.since));
+        if self.contested {
+            let Ok(meta) = file.metadata() else {
+                self.error = Some("read_failed");
+                return;
+            };
+            reader.resume_after_conflict(meta.len());
+            self.contested = false;
+        }
         reader.poll(BufReader::new(&file), waiting, background);
         self.file = Some(file);
         self.error = reader
@@ -169,16 +218,7 @@ impl Feed {
     fn accept(&mut self, mut scan: Scan, held: bool) {
         self.transition(scan.error);
         if let Some(owner) = scan.owner {
-            let instance = format!("{}-{}", owner.pid, owner.born);
-            if self.instance.as_ref().is_some_and(|old| old != &instance) {
-                self.generation = generation();
-                self.events.clear();
-                self.sizes.clear();
-                self.bytes = 0;
-                self.issues = TurnIssues::default();
-                self.version = None;
-            }
-            self.instance = Some(instance);
+            self.instance = Some(format!("{}-{}", owner.pid, owner.born));
         }
         if let Some(reader) = &mut scan.reader {
             if reader.issues.count != self.issues.count {
@@ -189,36 +229,64 @@ impl Feed {
             self.version = reader.version.clone();
             // A real waiting connection can arrive while the file read runs.
             while let Some(next) = reader.events.front() {
-                if (held
-                    || scan
-                        .error
-                        .is_some_and(|reason| recovery(reason) != "next_turn"))
+                if !self.draining
+                    && (held
+                        || scan
+                            .error
+                            .is_some_and(|reason| recovery(reason) != "next_turn"))
                     && (next["phase"] == "final" || next["type"] == "turn.ended")
                 {
                     break;
                 }
-                let Some(mut event) = reader.events.pop_front() else {
+                let Some(event) = reader.events.pop_front() else {
                     break;
                 };
-                event["instance"] = json!(self.instance);
-                event["committed_at_ms"] = json!(crate::wall_clock::now_unix_ms());
-                let size = event.to_string().len();
-                if size > CACHE_BYTES {
-                    self.transition(Some("event_too_large"));
-                    continue;
-                }
-                while self.events.len() == MAX_EVENTS || self.bytes + size > CACHE_BYTES {
-                    self.events.pop_front();
-                    self.bytes -= self.sizes.pop_front().expect("one size per cached event");
-                }
-                self.bytes += size;
-                self.sizes.push_back(size);
-                self.events.push_back(event);
+                self.cache(event);
             }
         }
         self.scan = Some(scan);
     }
-    fn poll(&mut self, waiting: bool, background: bool, blocked: bool) {
+    fn cache(&mut self, mut event: Value) {
+        event["instance"] = json!(self.instance);
+        event["committed_at_ms"] = json!(crate::wall_clock::now_unix_ms());
+        let size = event.to_string().len();
+        if size > CACHE_BYTES {
+            self.transition(Some("event_too_large"));
+            return;
+        }
+        while self.events.len() == MAX_EVENTS || self.bytes + size > CACHE_BYTES {
+            self.events.pop_front();
+            self.bytes -= self.sizes.pop_front().expect("one size per cached event");
+        }
+        self.bytes += size;
+        self.sizes.push_back(size);
+        self.events.push_back(event);
+    }
+
+    fn ensure_exit(&mut self) {
+        if self.events.back().is_some_and(|e| e["type"] == "exited") {
+            return;
+        }
+        let reason = self.paused.unwrap_or("reader_failed");
+        let mut event = crate::transcript::exit_event(None, Some(reason));
+        event["seq"] = json!(
+            self.events
+                .back()
+                .and_then(|e| e["seq"].as_u64())
+                .unwrap_or(0)
+                + 1
+        );
+        event["session_id"] = json!(self.binding.session);
+        self.cache(event);
+    }
+
+    fn poll(
+        &mut self,
+        waiting: bool,
+        background: bool,
+        blocked: bool,
+        writers: Arc<platform::WriterChecks>,
+    ) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(mut scan) => {
@@ -256,7 +324,7 @@ impl Feed {
         self.pending = Some(rx);
         tokio::task::spawn_blocking(move || {
             scan.blocked = blocked && !waiting;
-            scan.run(&b, waiting, background);
+            scan.run(&b, waiting, background, &writers);
             let _ = tx.send(scan);
         });
     }
@@ -280,13 +348,11 @@ impl Feed {
             return true;
         }
         self.draining = true;
+        let binding = self.binding.clone();
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         tokio::task::spawn_blocking(move || {
-            scan.error = match (&mut scan.reader, &mut scan.file) {
-                (Some(reader), Some(file)) => reader.drain_exit(file).err(),
-                _ => Some("ownership_unverified"),
-            };
+            scan.error = scan.drain(&binding).err();
             let _ = tx.send(scan);
         });
         false
@@ -335,7 +401,8 @@ impl Feeds {
                 i += 1;
                 continue;
             }
-            let feed = self.retiring.remove(i);
+            let mut feed = self.retiring.remove(i);
+            feed.ensure_exit();
             self.exited.retain(|old| old.terminal != feed.terminal);
             if self.exited.len() == CLOSED_STREAMS {
                 self.exited.pop_front();
@@ -445,6 +512,7 @@ impl App {
                 }
             }
         }
+        let writers = Arc::new(platform::WriterChecks::default());
         for id in &feeds.registered {
             let Some(t) = self.state.terminals.get(id) else {
                 continue;
@@ -468,6 +536,7 @@ impl App {
                 !t.agent_requests().is_empty(),
                 t.pending_background_work_active(),
                 t.state == crate::detect::AgentState::Blocked,
+                Arc::clone(&writers),
             );
         }
     }
@@ -571,42 +640,6 @@ mod tests {
         assert_eq!(integrations["agy"]["failures"][0]["terminal_id"], json!(id));
         assert_eq!(integrations["codex"]["failures"], json!([]));
         assert_eq!(integrations["claude"]["failures"], json!([]));
-    }
-
-    #[test]
-    fn cli_restart_clears_old_events_even_with_same_terminal_and_session() {
-        let id = TerminalId::alloc();
-        let mut feed = Feed::new(
-            id.clone(),
-            Binding {
-                child: 1,
-                epoch: 1,
-                cli: "claude".into(),
-                session: "main".into(),
-            },
-        );
-        let first = feed.generation.clone();
-        for born in [123, 456] {
-            let mut reader = Reader::new("claude", "main", 0);
-            reader.events.push_back(json!({"seq":1,"phase":"progress"}));
-            feed.accept(
-                Scan {
-                    owner: Some(TranscriptOwner {
-                        pid: 42,
-                        born,
-                        since: 0,
-                        device: 1,
-                        inode: 1,
-                    }),
-                    reader: Some(reader),
-                    ..Scan::default()
-                },
-                false,
-            );
-        }
-        assert_eq!(feed.events.len(), 1);
-        assert_eq!(feed.events[0]["instance"], "42-456");
-        assert_ne!(feed.generation, first);
     }
 
     fn bound_app() -> (App, TerminalId, String) {
@@ -799,15 +832,139 @@ mod tests {
             .unwrap();
             let response = read(&mut app, json!({"generation":generation,"after_seq":0}));
             let events = &response["result"]["stream"]["events"];
-            assert_eq!(events[0]["phase"], "final", "{response}");
-            assert_eq!(events[0]["text"], "done");
-            assert_eq!(events[1]["type"], "turn.ended");
-            assert_eq!(events[2]["type"], "exited");
-            assert_eq!(events[2]["seq"], 3);
-            assert_eq!(events.as_array().unwrap().len(), 3);
+            if platform::TRANSCRIPT_OWNERSHIP {
+                assert_eq!(events[0]["phase"], "final", "{response}");
+                assert_eq!(events[0]["text"], "done");
+                assert_eq!(events[1]["type"], "turn.ended");
+                assert_eq!(events[2]["type"], "exited");
+                assert_eq!(events[2]["seq"], 3);
+                assert_eq!(events.as_array().unwrap().len(), 3);
+                assert_eq!(events[2]["drain_complete"], true);
+            } else {
+                // A synthetic descriptor cannot authorize a drain on an
+                // unsupported platform. Exit is still observable.
+                assert_eq!(events.as_array().unwrap().len(), 1);
+                assert_eq!(events[0]["type"], "exited");
+                assert_eq!(events[0]["drain_error"], "ownership_unverified");
+                assert_eq!(events[0]["drain_complete"], false);
+            }
             app.transcripts.unregister(id.as_str());
             assert!(app.transcripts.exited.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn foreground_replacement_retires_before_rebinding_the_same_session() {
+        let (mut app, id, _) = bound_app();
+        let binding = Binding::current(&app.state.terminals[&id], 40000).unwrap();
+        let mut feed = Feed::new(id.clone(), binding);
+        let old = feed.generation.clone();
+        feed.cache(json!({"type":"reply","text":"old","seq":1}));
+        feed.scan.as_mut().unwrap().replaced = true;
+        app.transcripts.register(id.clone());
+        app.transcripts.live.insert(id.clone(), feed);
+        let now = Instant::now();
+        app.poll_transcripts(now);
+        assert!(!app.transcripts.live.contains_key(&id));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app.transcripts.exited.is_empty() {
+                app.transcripts.reap();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let stream = app.transcripts.closed_stream(&old, Some(1)).unwrap();
+        let last = &stream["events"][0];
+        assert_eq!(last["type"], "exited");
+        assert_eq!(last["seq"], 2);
+        assert_eq!(last["drain_complete"], false);
+        assert_eq!(last["drain_error"], "ownership_unverified");
+        app.poll_transcripts(now + Duration::from_secs(1));
+        let new = &app.transcripts.live[&id];
+        assert_ne!(old, new.generation);
+        assert!(new.events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_worker_still_reports_exit_once() {
+        let (mut app, id, _) = bound_app();
+        let binding = Binding::current(&app.state.terminals[&id], 40000).unwrap();
+        let mut feed = Feed::new(id, binding);
+        feed.scan = None;
+        feed.pending = Some(mpsc::channel().1);
+        app.transcripts.retiring.push(feed);
+        app.transcripts.reap();
+        app.transcripts.reap();
+        let events = &app.transcripts.exited[0].events;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "exited");
+        assert_eq!(events[0]["drain_error"], "reader_failed");
+        assert_eq!(events[0]["drain_complete"], false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events() {
+        use std::os::unix::fs::MetadataExt;
+        let (app, id, _) = bound_app();
+        let b = Binding::current(&app.state.terminals[&id], 40000).unwrap();
+        let path = std::env::temp_dir().join(generation());
+        let writer = std::fs::File::create_new(&path).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let meta = writer.metadata().unwrap();
+        let owner = TranscriptOwner {
+            pid: 0,
+            born: 0,
+            since: 0,
+            device: meta.dev(),
+            inode: meta.ino(),
+        };
+        for live in [false, true] {
+            let mut reader = Reader::new("codex", "main", 0);
+            reader.events.push_back(json!({"text":"unverified"}));
+            let mut scan = Scan {
+                owner: Some(owner),
+                file: Some(file.try_clone().unwrap()),
+                reader: Some(reader),
+                ..Default::default()
+            };
+            if live {
+                scan.read_verified(
+                    &b,
+                    owner,
+                    file.try_clone().unwrap(),
+                    false,
+                    false,
+                    &platform::WriterChecks::default(),
+                );
+                assert_eq!(scan.error, Some("writer_conflict"));
+            } else {
+                assert_eq!(scan.drain(&b), Err("writer_conflict"));
+            }
+            assert!(scan.contested);
+            assert!(scan.reader.as_ref().unwrap().events.is_empty());
+        }
+        drop(writer);
+        let mut scan = Scan {
+            owner: Some(owner),
+            contested: true,
+            ..Default::default()
+        };
+        assert_eq!(scan.drain(&b), Err("writer_conflict"));
+        scan.read_verified(
+            &b,
+            owner,
+            file,
+            false,
+            false,
+            &platform::WriterChecks::default(),
+        );
+        assert_eq!(scan.error, Some("waiting_for_clean_turn"));
+        assert!(!scan.contested);
+        scan.replaced = true;
+        assert_eq!(scan.drain(&b), Err("source_changed"));
     }
 
     #[tokio::test]
@@ -878,7 +1035,7 @@ mod tests {
             inode: 78,
         };
         let mut unavailable = Scan::default();
-        unavailable.run(&binding, false, false);
+        unavailable.run(&binding, false, false, &Default::default());
         assert_eq!(unavailable.error, Some("ownership_unverified"));
         assert!(unavailable.reader.is_none());
         for (owner, replaced) in [
@@ -898,7 +1055,7 @@ mod tests {
                 ..Default::default()
             };
             let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
-            scan.read_verified(&binding, owner, file, false, false);
+            scan.read_verified(&binding, owner, file, false, false, &Default::default());
             assert_eq!(scan.replaced, replaced);
             assert_eq!(scan.error, (!replaced).then_some("source_changed"));
             assert!(scan.reader.is_none() && scan.file.is_none());

@@ -75,12 +75,6 @@ fn lock_requires_writable_exclusive_whole_file_and_exact_owner() {
 
 #[test]
 fn agy_path_checks_real_process_descriptor_and_lock() {
-    let home = Home::new();
-    let lock = home.path(".gemini/antigravity-cli/presence/main.lock");
-    fs::write(&lock, b"").unwrap();
-    let expected =
-        home.path(".gemini/antigravity-cli/brain/main/.system_generated/logs/transcript.jsonl");
-    fs::write(&expected, b"sample").unwrap();
     for mode in [
         "valid",
         "readonly",
@@ -90,6 +84,14 @@ fn agy_path_checks_real_process_descriptor_and_lock() {
         "other",
         "unsupported",
     ] {
+        // A simultaneous fork can briefly inherit the previous open file
+        // description. Give each scenario its own lock inode.
+        let home = Home::new();
+        let lock = home.path(".gemini/antigravity-cli/presence/main.lock");
+        fs::write(&lock, b"").unwrap();
+        let expected =
+            home.path(".gemini/antigravity-cli/brain/main/.system_generated/logs/transcript.jsonl");
+        fs::write(&expected, b"sample").unwrap();
         let file = File::options()
             .read(true)
             .write(mode != "readonly")
@@ -109,16 +111,7 @@ fn agy_path_checks_real_process_descriptor_and_lock() {
             } else {
                 libc::LOCK_EX
             };
-            // SAFETY: only flock on the child's inherited descriptor before exec.
-            unsafe {
-                command.pre_exec(move || {
-                    if libc::flock(libc::STDOUT_FILENO, op | libc::LOCK_NB) == 0 {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::last_os_error())
-                    }
-                });
-            }
+            lock_stdout(&mut command, op);
         }
         let mut child = command.spawn().unwrap();
         let pid = child.id();
@@ -240,4 +233,194 @@ fn descriptor_must_still_match_a_canonical_regular_file() {
     assert!(open_descriptor(&file, &other).is_none());
     assert!(open_descriptor(&link, &file).is_none());
     assert!(open_descriptor(&home.0, &home.0).is_none());
+}
+
+#[test]
+fn claude_conflict_needs_another_live_registration_for_same_session() {
+    let home = Home::new();
+    let pid = std::process::id();
+    let born = birth(pid).unwrap();
+    let owner = TranscriptOwner {
+        pid,
+        born,
+        since: 0,
+        device: 1,
+        inode: 1,
+    };
+    let root = home.path(".claude/sessions/placeholder");
+    assert_eq!(
+        WriterChecks::default().verify_in("claude", "main", owner, || None),
+        Err("writer_check_failed")
+    );
+    fs::write(
+        root.with_file_name(format!("{pid}.json")),
+        serde_json::json!({"pid":pid,"sessionId":"main","procStart":born.to_string()}).to_string(),
+    )
+    .unwrap();
+    let mut reused = owner;
+    reused.born += 1;
+    assert_eq!(other_claude_writer(&home.0, "main", reused), Some(true));
+    let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+    let other = child.id();
+    let start = birth(other).unwrap();
+    for (file_pid, reported, session, ticks, conflict) in [
+        (pid, pid, "main", born, false),
+        (other, other, "different", start, false),
+        (other, pid, "main", start, false),
+        (other, other, "main", start + 1, false),
+        (other, other, "main", start, true),
+    ] {
+        fs::write(
+            root.with_file_name(format!("{file_pid}.json")),
+            serde_json::json!({
+                "pid":reported,"procStart":ticks.to_string(),"sessionId":session
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            WriterChecks::default().verify_in("claude", "main", owner, || Some(home.0.clone())),
+            if conflict {
+                Err("writer_conflict")
+            } else {
+                Ok(())
+            }
+        );
+    }
+    assert!(child.wait().unwrap().success());
+    assert_eq!(other_claude_writer(&home.0, "main", owner), Some(false));
+}
+
+#[test]
+fn codex_conflict_uses_writable_inode_even_through_an_alias() {
+    let home = Home::new();
+    let path = home.path("main");
+    let file = File::create_new(&path).unwrap();
+    let meta = file.metadata().unwrap();
+    let pid = std::process::id();
+    let owner = TranscriptOwner {
+        pid,
+        born: birth(pid).unwrap(),
+        device: meta.dev(),
+        inode: meta.ino(),
+        since: 0,
+    };
+    let mut reused = owner;
+    reused.born += 1;
+    assert_eq!(
+        WriterChecks::default().verify("codex", "main", reused),
+        Err("writer_conflict")
+    );
+    let alias = home.path("alias");
+    fs::hard_link(&path, &alias).unwrap();
+    for (output, conflict) in [
+        (File::open(&alias).unwrap(), false),
+        (File::create_new(home.path("other")).unwrap(), false),
+        (File::options().write(true).open(&alias).unwrap(), true),
+    ] {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(output)
+            .spawn()
+            .unwrap();
+        let check = WriterChecks::default().verify("codex", "main", owner);
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            check,
+            if conflict {
+                Err("writer_conflict")
+            } else {
+                Ok(())
+            }
+        );
+        assert_eq!(
+            WriterChecks::default().verify("codex", "main", owner),
+            Ok(())
+        );
+    }
+}
+
+fn lock_stdout(command: &mut Command, op: i32) {
+    // SAFETY: only flock on the child's inherited descriptor before exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::flock(libc::STDOUT_FILENO, op | libc::LOCK_NB) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+}
+
+// Use real descriptors, locks, registry entries and process start times.
+// The synthetic writers have no controlling TTY. Observe their own PIDs.
+#[test]
+fn measure_transcript_owner_checks() {
+    for cli in ["agy", "claude", "codex"] {
+        let home = Home::new();
+        let mut writers = Vec::new();
+        for count in [1, 15] {
+            while writers.len() < count {
+                let id = format!("sample-{}", writers.len());
+                let mut command = Command::new("cat");
+                command.stdin(Stdio::piped());
+                match cli {
+                    "agy" => {
+                        let lock =
+                            home.path(&format!(".gemini/antigravity-cli/presence/{id}.lock"));
+                        command.stdout(File::create_new(lock).unwrap());
+                        lock_stdout(&mut command, libc::LOCK_EX);
+                        fs::write(home.path(&format!(".gemini/antigravity-cli/brain/{id}/.system_generated/logs/transcript.jsonl")), b"").unwrap();
+                    }
+                    "claude" => {
+                        fs::write(
+                            home.path(&format!(".claude/projects/-example/{id}.jsonl")),
+                            b"",
+                        )
+                        .unwrap();
+                    }
+                    _ => {
+                        let path = home.path(&format!(
+                            ".codex/sessions/2026/01/01/rollout-time-{id}.jsonl"
+                        ));
+                        command.stdout(File::create_new(path).unwrap());
+                    }
+                }
+                let child = command.spawn().unwrap();
+                let pid = child.id();
+                if cli == "claude" {
+                    fs::write(
+                        home.path(&format!(".claude/sessions/{pid}.json")),
+                        serde_json::json!({
+                            "pid":pid,"sessionId":id,"procStart":birth(pid).unwrap().to_string(),
+                            "cwd":"/example","kind":"interactive","entrypoint":"cli"
+                        })
+                        .to_string(),
+                    )
+                    .unwrap();
+                }
+                writers.push((child, id));
+            }
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                let checks = WriterChecks::default();
+                for (child, id) in &writers {
+                    let pid = child.id();
+                    let (owner, _file) =
+                        verify_owner(&home.0, cli, id, || Some((pid, birth(pid)?))).unwrap();
+                    checks
+                        .verify_in(cli, id, owner, || Some(home.0.clone()))
+                        .unwrap();
+                }
+            }
+            eprintln!(
+                "{cli} {count} writers: {:?} per sweep",
+                start.elapsed() / 100
+            );
+        }
+        for (mut child, _) in writers {
+            assert!(child.wait().unwrap().success());
+        }
+    }
 }

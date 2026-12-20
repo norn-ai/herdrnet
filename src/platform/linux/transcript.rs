@@ -228,6 +228,126 @@ fn open_descriptor(path: &Path, descriptor: &Path) -> Option<(File, fs::Metadata
     Some((file, actual))
 }
 
+// All workers in one poll share one lazy /proc walk. Cache descriptor
+// locations, never transcript contents. A new poll always starts fresh.
+type DescriptorIndex = std::collections::HashMap<(u64, u64), Vec<(u32, PathBuf)>>;
+
+#[derive(Default)]
+pub(crate) struct WriterChecks {
+    descriptors: std::sync::OnceLock<Option<DescriptorIndex>>,
+}
+
+impl WriterChecks {
+    pub(crate) fn verify(
+        &self,
+        cli: &str,
+        id: &str,
+        owner: TranscriptOwner,
+    ) -> Result<(), &'static str> {
+        self.verify_in(cli, id, owner, std::env::home_dir)
+    }
+
+    fn verify_in(
+        &self,
+        cli: &str,
+        id: &str,
+        owner: TranscriptOwner,
+        home: impl FnOnce() -> Option<PathBuf>,
+    ) -> Result<(), &'static str> {
+        let other = match cli {
+            "agy" => Some(false), // agy_path requires an exclusive write lock.
+            "claude" => home().and_then(|home| other_claude_writer(&home, id, owner)),
+            "codex" => self.other_codex_writer(owner),
+            _ => None,
+        };
+        match other {
+            Some(false) => Ok(()),
+            Some(true) => Err("writer_conflict"),
+            None => Err("writer_check_failed"),
+        }
+    }
+
+    fn other_codex_writer(&self, owner: TranscriptOwner) -> Option<bool> {
+        let index = self.descriptors.get_or_init(descriptor_index).as_ref()?;
+        for (pid, path) in index
+            .get(&(owner.device, owner.inode))
+            .into_iter()
+            .flatten()
+        {
+            if *pid == owner.pid && birth(*pid) == Some(owner.born) {
+                continue;
+            }
+            match fs::read_to_string(path) {
+                Ok(info) if writable(&info) => return Some(true),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            }
+        }
+        Some(false)
+    }
+}
+
+fn descriptor_index() -> Option<DescriptorIndex> {
+    let mut index = DescriptorIndex::new();
+    for proc in fs::read_dir("/proc").ok()?.flatten() {
+        let Ok(pid) = proc.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        // Other users' or non-dumpable processes can hide their descriptors.
+        let Ok(fds) = fs::read_dir(proc.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(meta) = fs::metadata(fd.path()) else {
+                continue;
+            };
+            if meta.is_file() {
+                index
+                    .entry((meta.dev(), meta.ino()))
+                    .or_default()
+                    .push((pid, proc.path().join("fdinfo").join(fd.file_name())));
+            }
+        }
+    }
+    Some(index)
+}
+
+fn other_claude_writer(home: &Path, id: &str, owner: TranscriptOwner) -> Option<bool> {
+    for entry in fs::read_dir(home.join(".claude/sessions")).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension() != Some(std::ffi::OsStr::new("json")) {
+            continue;
+        }
+        let Some(pid) = path
+            .file_stem()
+            .and_then(|v| v.to_str()?.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Some(start) = birth(pid) else { continue };
+        if pid == owner.pid && start == owner.born {
+            continue;
+        }
+        let Some((registry, _)) = open_regular(&path) else {
+            continue;
+        };
+        let Ok(row) = serde_json::from_reader::<_, serde_json::Value>(registry.take(65536)) else {
+            continue;
+        };
+        if row["pid"] == pid
+            && row["sessionId"] == id
+            && row["procStart"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                == Some(start)
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 #[cfg(test)]
 mod ownership_tests;
 
@@ -334,55 +454,4 @@ mod tests {
             assert!(!matches(&home.join("child").join(path), home, cli, "main"));
         }
     }
-}
-
-// Exercise the /proc scan with separate writers and the default session layout.
-// Report timing for manual comparisons, never impose a wall-clock CI threshold.
-#[cfg(test)]
-#[test]
-fn measure_transcript_owner_checks() {
-    use std::{
-        process::{Command, Stdio},
-        time::Instant,
-    };
-    let home = std::env::temp_dir()
-        .canonicalize()
-        .unwrap()
-        .join(crate::terminal::TerminalId::alloc().as_str());
-    let dir = home.join(".codex/sessions/2026/01/01");
-    fs::create_dir_all(&dir).unwrap();
-    let mut writers = Vec::new();
-    for count in [1, 15] {
-        while writers.len() < count {
-            let id = format!("sample-{}", writers.len());
-            let file = File::create_new(dir.join(format!("rollout-time-{id}.jsonl"))).unwrap();
-            // The open output descriptor is inherited across exec.
-            let child = Command::new("cat")
-                .stdin(Stdio::piped())
-                .stdout(file)
-                .spawn()
-                .unwrap();
-            writers.push((child, id));
-        }
-        let start = Instant::now();
-        for _ in 0..100 {
-            for (child, id) in &writers {
-                let pid = child.id();
-                let group = foreground_process_group_id(pid);
-                let born = birth(pid).unwrap();
-                assert!(writable_transcript(pid, &home, "codex", id).is_some());
-                assert_eq!(birth(pid), Some(born));
-                assert_eq!(foreground_process_group_id(pid), group);
-                assert!(fs::read_to_string("/proc/stat")
-                    .unwrap()
-                    .lines()
-                    .any(|l| l.starts_with("btime ")));
-            }
-        }
-        eprintln!("{count} writers: {:?} per sweep", start.elapsed() / 100);
-    }
-    for (mut child, _) in writers {
-        assert!(child.wait().unwrap().success());
-    }
-    fs::remove_dir_all(home).unwrap();
 }

@@ -367,7 +367,7 @@ fn rejected_source_stays_closed_after_rewrite_and_after_exit() {
     assert_eq!(r.paused, Some("invalid_record"));
 
     let mut ended = replay("codex", &rows[..3]);
-    ended.exit();
+    ended.exit(None);
     ended.poll(Cursor::new(lines(&rows)), false, false);
     assert_eq!(ended.events.len(), 1);
     assert_eq!(ended.events[0]["type"], "exited");

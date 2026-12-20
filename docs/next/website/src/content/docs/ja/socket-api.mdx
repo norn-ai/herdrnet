@@ -651,6 +651,8 @@ Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世�
 
 `journal.handoff_error` は引き継ぎ元の書き込みバリアのエラーを記録します。現在の状態は `journal.error` で確認します。状態更新中は一時的に `journal_busy` を返す場合があります。排他ロックの取得待ちは `writer_busy` です。競合が 10 秒続くと `writer_lock_stalled`、`action_required=true`、`elapsed_ms` を返します。理由は引き継ぎ時には `previous_writer_not_released`、通常起動時には `writer_lock_held` です。ロック保持プロセスとストレージを確認してください。同じジャーナルを使うストリームは一時的に利用できません。未確認ファイルを保持してください。バックグラウンドで再試行し、ロック取得後にジャーナルの検証に成功すると自動復旧します。
 
+ジャーナルを開けない場合、識別子の検証、ロールバックの事前検証、読み書き用の接続で再試行期限を共有します。待機時間は 250 ミリ秒から最大 8 秒まで倍増し、ロック競合が 10 秒に達する時点では期限を繰り上げて再確認します。`journal.retry_delay_ms` は直近に設定した待機時間をミリ秒で示します。待機中の要求には記録済みのエラーを返し、永続化機能は無効のままです。期限後の最初のポーリングで再試行し、検証に成功するとエラーと待機時間が消えます。
+
 起動時の `journal_checking` では永続化機能は無効です。ディレクトリがない場合の `journal_not_open` では最初の `agent.events.open` が可能です。既存のディレクトリにデータベースがなければ `journal_missing` を返します。50 ミリ秒以内の解放確認は `journal.release=confirmed`、要求がキューで処理待ちの場合は `pending` です。後者で記録がなくても排他ロック取得と ID 照合に成功すれば `journal.transfer=recovered` となり、手動対応は不要です。解放失敗は `failed`、通知の欠落は `unknown` です。
 
 進捗を確認してから `confirm=true` を指定してください。省略すると `invalid_request`、false では `confirmation_required` を返します。取り消しはできません。同じユーザーのローカルクライアントを引き続き信頼します。登録解除のたびにログを記録し、`journal.recent_retirements` に最新 32 件の接続元の `uid` と `pid`、Unix 時刻（ミリ秒）`at_ms`、`log_id`、`reader`、`through`、新しい下限 `floor`、回収イベント数 `reclaimed` を保持します。

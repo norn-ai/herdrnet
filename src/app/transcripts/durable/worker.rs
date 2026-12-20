@@ -511,6 +511,43 @@ impl WriterWait {
     }
 }
 
+// Share one opening budget across polls, API calls and handoff fences.
+// A retry never sleeps on the worker and never defers release or notice.
+#[derive(Default)]
+struct OpenRetry {
+    lock: WriterWait,
+    delay: Duration,
+    pending: Option<(Instant, &'static str)>,
+    logged: bool,
+}
+impl OpenRetry {
+    fn blocked(&self, now: Instant) -> Option<Failure> {
+        self.pending
+            .and_then(|(due, code)| (now < due).then_some(Failure(code)))
+    }
+    fn failure(&mut self, error: Failure, handoff: bool, now: Instant) -> (Failure, Value) {
+        const MAX: Duration = Duration::from_secs(8);
+        let (error, mut info) = self.lock.failure(error, handoff, now);
+        self.delay = (self.delay * 2).clamp(Duration::from_millis(250), MAX);
+        // Always probe at the escalation deadline even if backoff straddles it.
+        let mut due = now + self.delay;
+        if error.0 == "writer_busy" {
+            if let Some(since) = self.lock.since {
+                due = due.min(since + WRITER_STALL_LIMIT);
+            }
+        } else if error.0 != "writer_lock_stalled" && !self.logged {
+            tracing::warn!(
+                reason = error.0,
+                "journal open failed, retrying with backoff"
+            );
+            self.logged = true;
+        }
+        info["retry_delay_ms"] = json!(due.duration_since(now).as_millis());
+        self.pending = Some((due, error.0));
+        (error, info)
+    }
+}
+
 // One optional byte following the committed line. Never use the notice
 // itself as evidence of ownership. Only the locked reopen grants that.
 const RELEASED: u8 = b'R';
@@ -523,6 +560,17 @@ enum Work {
     Fence(mpsc::Sender<Result<Option<String>>>),
     Tick,
     Call(Box<Request>, Reply),
+}
+impl Work {
+    fn unavailable(self, error: Failure) {
+        match self {
+            Work::Call(req, reply) => respond(reply, req.id, Err(error)),
+            Work::Fence(tx) => {
+                let _ = tx.send(Err(error));
+            }
+            Work::Tick | Work::Release(_) | Work::Notice(_) => {}
+        }
+    }
 }
 #[derive(Default)]
 pub(in crate::app::transcripts) struct Journal {
@@ -636,6 +684,18 @@ impl Journal {
         })?
     }
     #[cfg(test)]
+    fn wait_for_open(&self) -> Result<Option<String>> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.fence(Duration::from_secs(5)) {
+                Err(Failure("writer_busy")) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                result => return result,
+            }
+        }
+    }
+    #[cfg(test)]
     fn close(&mut self) {
         self.tx.take();
         if let Some(handle) = self.handle.take() {
@@ -643,6 +703,9 @@ impl Journal {
         }
     }
     fn start(&mut self, root: PathBuf) {
+        self.start_with_clock(root, Instant::now);
+    }
+    fn start_with_clock(&mut self, root: PathBuf, now: impl Fn() -> Instant + Send + 'static) {
         let expected = self.expected.clone();
         let known = self.known.clone();
         let recovering = expected.is_some() || self.transfer_error.is_some();
@@ -654,7 +717,7 @@ impl Journal {
         let active = self.active.clone();
         let run = move || {
             let mut session = None;
-            let mut wait = WriterWait::default();
+            let mut retry = OpenRetry::default();
             let existing = recovering || root.symlink_metadata().is_ok();
             if !existing {
                 if let Ok(mut state) = status.lock() {
@@ -686,6 +749,12 @@ impl Journal {
                 }
                 if matches!(job, Work::Tick) {
                     scheduled.store(false, Ordering::Release)
+                }
+                if session.is_none() {
+                    if let Some(error) = retry.blocked(now()) {
+                        job.unavailable(error);
+                        continue;
+                    }
                 }
                 let Ok(mut snapshot) = panes.lock().map(|v| v.clone()) else {
                     break;
@@ -727,17 +796,11 @@ impl Journal {
                             active.store(true, Ordering::Release);
                         }
                         Err(e) => {
-                            let (e, info) = wait.failure(e, recovering, Instant::now());
+                            let (e, info) = retry.failure(e, recovering, now());
                             if let Ok(mut state) = status.lock() {
                                 *state = info;
                             }
-                            match job {
-                                Work::Call(req, reply) => respond(reply, req.id, Err(e)),
-                                Work::Fence(tx) => {
-                                    let _ = tx.send(Err(e));
-                                }
-                                Work::Tick | Work::Release(_) | Work::Notice(_) => {}
-                            }
+                            job.unavailable(e);
                             continue;
                         }
                     }
@@ -1469,7 +1532,7 @@ mod transfer {
         new.start(root.clone());
         assert_eq!(rpc(&new, read.clone())["error"]["code"], "writer_busy");
         old.close();
-        assert_eq!(new.fence(Duration::from_secs(5)).unwrap(), Some(id));
+        assert_eq!(new.wait_for_open().unwrap(), Some(id));
         let r = rpc(&new, read.clone());
         assert_eq!(r["result"]["stream"]["events"][0]["event"]["text"], "once");
         let ack =
@@ -1506,6 +1569,163 @@ mod transfer {
 #[cfg(test)]
 mod fault_tests {
     use super::*;
+    #[test]
+    fn preview_failure_throttles_ticks_calls_and_fences() {
+        use std::{fs, process::Command};
+        const CHILD: &str = "HERDR_TEST_RETRY_SPILL";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let conn = rusqlite::Connection::open(PathBuf::from(root).join("events.db")).unwrap();
+            conn.execute_batch("PRAGMA cache_size=2; BEGIN IMMEDIATE; UPDATE identity SET id='dirty'; CREATE TABLE spill(b BLOB); INSERT INTO spill VALUES(zeroblob(1000000));").unwrap();
+            std::process::exit(23);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("agent-events");
+        let good = dir.path().join("right");
+        let id = Store::open(&good).unwrap().id().unwrap();
+        drop(Store::open(&root).unwrap());
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, &root)
+            .status()
+            .unwrap();
+        assert_eq!(child.code(), Some(23));
+        assert_eq!(Store::inspect(&root), Err(Failure("rollback_required")));
+        let mut j = Journal {
+            expected: Some(id.clone()),
+            ..Default::default()
+        };
+        let base = Instant::now();
+        let clock = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks = clock.clone();
+        j.start_with_clock(root.clone(), move || {
+            base + Duration::from_millis(ticks.load(Ordering::Acquire) as u64)
+        });
+        let fence = |j: &Journal| j.fence(Duration::from_secs(5));
+        assert_eq!(fence(&j), Err(Failure("journal_changed")));
+        assert_eq!(j.info()["retry_delay_ms"], 250);
+        assert!(!j.supported(&j.info()));
+        fs::rename(&root, dir.path().join("foreign")).unwrap();
+        fs::rename(good, &root).unwrap();
+        j.submit(Work::Tick).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let request = Request {
+            id: "read".into(),
+            method: read(),
+        };
+        j.submit(Work::Call(Box::new(request), tx)).unwrap();
+        let reply: Value =
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+        assert_eq!(reply["error"]["code"], "journal_changed");
+        assert_eq!(fence(&j), Err(Failure("journal_changed")));
+        clock.store(250, Ordering::Release);
+        j.submit(Work::Tick).unwrap();
+        assert_eq!(fence(&j), Ok(Some(id)));
+        assert!(j.supported(&j.info()));
+        assert!(j.info()["retry_delay_ms"].is_null());
+        j.close();
+    }
+    #[test]
+    fn reserved_writer_backoff_preserves_the_ten_second_alarm_and_poll_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("agent-events");
+        let id = Store::open(&root).unwrap().id().unwrap();
+        let other = rusqlite::Connection::open(root.join("events.db")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut j = Journal::default();
+        let base = Instant::now();
+        let clock = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks = clock.clone();
+        j.start_with_clock(root, move || {
+            base + Duration::from_millis(ticks.load(Ordering::Acquire) as u64)
+        });
+        for (at, delay) in [
+            (0, 250),
+            (250, 500),
+            (750, 1000),
+            (1750, 2000),
+            (3750, 4000),
+            (7750, 2250),
+            (10000, 8000),
+            (18000, 8000),
+        ] {
+            let error = if at < 10000 {
+                "writer_busy"
+            } else {
+                "writer_lock_stalled"
+            };
+            clock.store(at, Ordering::Release);
+            assert_eq!(j.fence(Duration::from_secs(5)), Err(Failure(error)));
+            assert_eq!(j.info()["retry_delay_ms"], delay);
+            assert_eq!(j.info()["elapsed_ms"], at);
+            clock.store(at + delay - 1, Ordering::Release);
+            assert_eq!(j.fence(Duration::from_secs(5)), Err(Failure(error)));
+            assert_eq!(j.info()["elapsed_ms"], at);
+        }
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(
+            j.fence(Duration::from_secs(5)),
+            Err(Failure("writer_lock_stalled"))
+        );
+        clock.store(26000, Ordering::Release);
+        j.submit(Work::Tick).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !j.supported(&j.info()) {
+            assert!(Instant::now() < until, "{}", j.info());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(j.info()["journal_id"], id);
+        assert!(j.info()["action_required"].is_null());
+        assert!(j.info()["retry_delay_ms"].is_null());
+        j.close();
+    }
+    #[test]
+    fn opening_errors_log_one_reason_and_back_off_even_when_the_cause_changes() {
+        use tracing_subscriber::prelude::*;
+        #[derive(Clone, Default)]
+        struct Warnings(Arc<Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().level() == &tracing::Level::WARN {
+                    event.record(
+                        &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                            if field.name() == "reason" {
+                                self.0.lock().unwrap().push(format!("{value:?}"));
+                            }
+                        },
+                    );
+                }
+            }
+        }
+        let warnings = Warnings::default();
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(warnings.clone()),
+            || {
+                let mut now = Instant::now();
+                let mut retry = OpenRetry::default();
+                for (index, delay) in [250, 500, 1000, 2000, 4000, 8000, 8000, 8000]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let code = if index % 2 == 0 {
+                        "retry_storage"
+                    } else {
+                        "journal_changed"
+                    };
+                    let (e, info) = retry.failure(Failure(code), true, now);
+                    assert_eq!(info["error"], code);
+                    assert_eq!(info["retry_delay_ms"], delay);
+                    now += Duration::from_millis(delay);
+                    assert_eq!(retry.blocked(now - Duration::from_millis(1)), Some(e));
+                    assert_eq!(retry.blocked(now), None);
+                }
+                assert_eq!(*warnings.0.lock().unwrap(), [r#""retry_storage""#]);
+            },
+        );
+    }
     #[test]
     fn one_actual_alarm_per_lock_episode() {
         use std::sync::atomic::AtomicUsize;
@@ -1735,6 +1955,10 @@ mod fault_tests {
             assert!(status["journal"]["transfer"].is_null());
             assert_eq!(status["handoff"], false);
             drop(db);
+            assert_eq!(
+                app.transcripts.journal.wait_for_open().unwrap(),
+                Some(id.clone())
+            );
             assert_eq!(send(&app, read())["error"]["code"], "unknown_reader");
             let status = app.transcripts.info();
             assert_eq!(status["journal"]["transfer"], transfer);
@@ -1932,6 +2156,10 @@ mod fault_tests {
             .journal
             .supported(&replacement.transcripts.journal.info()));
         drop(db);
+        assert_eq!(
+            replacement.transcripts.journal.wait_for_open().unwrap(),
+            Some(identity.clone())
+        );
         assert_eq!(
             send(&replacement, read())["error"]["code"],
             "unknown_reader"

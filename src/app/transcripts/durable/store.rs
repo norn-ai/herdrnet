@@ -336,7 +336,7 @@ impl Store {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         // A stalled commit can hold SQLite's exclusive lock before we
-        // even reach try_lock. Let the next worker poll retry immediately.
+        // even reach try_lock. Let the worker schedule a bounded retry.
         conn.busy_timeout(std::time::Duration::ZERO)?;
         conn.query_row("SELECT id FROM identity", [], |r| r.get(0))
             .map_err(|e| match e {

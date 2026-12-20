@@ -1179,3 +1179,17 @@ A child spills a transaction with a dirty identity page. A second child receives
 | RV21 | Install the preview VFS as SQLite's default | `successor_recovers_hot_rollback_before_identity_check` |
 
 The first RV8 probe also mismatched the preceding read length. Removing the power-of-two test survived because the length check rejected the write. The corrected witness reads exactly 513 bytes before offering all 513 bytes for playback. RV20 uses aligned, all-zero extension pages so that an unrelated journal read cannot reject them.
+
+## Journal open retry scheduling
+
+Run `unset HERDR_SESSION` and `cargo nextest run --locked --bin herdr -E 'test(preview_failure_throttles) | test(reserved_writer_backoff) | test(opening_errors_log)'`. The tests use the worker's monotonic clock parameter to exercise exact deadlines without waiting for wall time. The first test spills a real transaction in a child and verifies that read-only inspection requests rollback. The second holds a SQLite write reservation without taking the writer file lock. The last captures tracing fields. Each mutation changes one production site on the full binary test target.
+
+| ID | Mutation | Witness |
+| --- | --- | --- |
+| OR1 | Let ticks, requests and fences bypass the retry deadline | `preview_failure_throttles_ticks_calls_and_fences` |
+| OR2 | Let the backoff skip the ten-second contention probe | `reserved_writer_backoff_preserves_the_ten_second_alarm_and_poll_recovery` |
+| OR3 | Block the first eligible attempt at the exact deadline | `reserved_writer_backoff_preserves_the_ten_second_alarm_and_poll_recovery` |
+| OR4 | Raise the delay cap to sixteen seconds | `opening_errors_log_one_reason_and_back_off_even_when_the_cause_changes` |
+| OR5 | Warn on every failed attempt | `opening_errors_log_one_reason_and_back_off_even_when_the_cause_changes` |
+| OR6 | Omit the structured reason field | `opening_errors_log_one_reason_and_back_off_even_when_the_cause_changes` |
+| OR7 | Keep the initial delay on repeated failures | `opening_errors_log_one_reason_and_back_off_even_when_the_cause_changes` |

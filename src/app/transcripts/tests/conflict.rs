@@ -193,6 +193,77 @@ fn append(path: &Path, text: &str) {
 }
 
 #[test]
+fn agy_exit_rechecks_presence_after_reading_a_new_tail() {
+    let Some(home) = isolated_home("agy_exit_rechecks_presence_after_reading_a_new_tail") else {
+        return;
+    };
+    let dir = home.join(".gemini/antigravity-cli/presence");
+    fs::create_dir_all(&dir).unwrap();
+    let path_lock = dir.join("main.lock");
+    fs::write(&path_lock, "").unwrap();
+    for conflict in [false, true] {
+        let feed = checking_feed("agy");
+        let (_, owner, file, path, _) = codex_snapshot();
+        let rows = candidate_rows("agy");
+        let prefix = lines(&rows[..1]);
+        fs::write(&path, &prefix).unwrap();
+        let mut scan = Scan::default();
+        scan.read_verified(
+            &feed.binding,
+            owner,
+            (file, prefix.len() as u64),
+            false,
+            false,
+            &Sweep::new(Instant::now()),
+        );
+        assert_eq!(scan.error, None);
+        let stale = platform::WriterChecks::default();
+        // Prime the shared descriptor index before the lock fd exists.
+        stale.verify("codex", "main", owner).unwrap();
+        let lock = OpenOptions::new().write(true).open(&path_lock).unwrap();
+        if conflict {
+            lock.lock().unwrap();
+            let fresh = platform::WriterChecks::default();
+            assert_eq!(fresh.verify("agy", "main", owner), Err("writer_conflict"));
+            let me = std::process::id();
+            let original = TranscriptOwner {
+                pid: me,
+                born: ticks(me),
+                ..owner
+            };
+            assert_eq!(fresh.verify("agy", "main", original), Ok(()));
+            assert_eq!(
+                fresh.verify(
+                    "agy",
+                    "main",
+                    TranscriptOwner {
+                        born: 0,
+                        ..original
+                    }
+                ),
+                Err("writer_conflict")
+            );
+        }
+        assert_eq!(stale.verify("agy", "main", owner), Ok(()));
+        append(&path, &lines(&rows[1..]));
+        fs::remove_file(path).unwrap();
+        scan.drain(&feed.binding, &stale).unwrap();
+        let events = scan.reader.unwrap().events;
+        let exit = events.back().unwrap();
+        assert_eq!(exit["drain_complete"], true);
+        if conflict {
+            assert_eq!(events.len(), 1);
+            assert_eq!(exit["writer_issue"], "writer_conflict");
+            assert_eq!(exit["tail_excluded"], true);
+            assert_eq!(exit["drain_limit_bytes"], prefix.len());
+        } else {
+            assert_eq!(events.len(), 5);
+            assert!(exit.get("writer_issue").is_none());
+        }
+    }
+}
+
+#[test]
 fn recovery_reads_the_unconsumed_verified_prefix_before_the_gap() {
     let (feed, owner, file, path, _) = codex_snapshot();
     let mut extra = start("second");

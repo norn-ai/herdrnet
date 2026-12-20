@@ -135,7 +135,7 @@ impl Scan {
         if issue.is_none() {
             issue = writers.verify(&binding.cli, &binding.session, owner).err();
         }
-        if issue.is_none() && self.verified_end != Some(end) && binding.cli != "agy" {
+        if issue.is_none() && self.verified_end != Some(end) {
             // Exit can race a writer absent from the shared pre-read index.
             let mut candidate = reader.clone();
             let result = candidate.drain_exit(file, end);
@@ -176,6 +176,11 @@ impl Scan {
         owner: TranscriptOwner,
         writers: &platform::WriterChecks,
     ) -> Result<(), &'static str> {
+        // Live agy ownership already requires the exclusive presence lock.
+        // At exit it can be held by a different process, so drain still verifies.
+        if b.cli == "agy" {
+            return Ok(());
+        }
         writers.verify(&b.cli, &b.session, owner).inspect_err(|_| {
             self.contested = true;
             if let Some(reader) = self.reader.as_mut().filter(|_| self.verified_end.is_none()) {

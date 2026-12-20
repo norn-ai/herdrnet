@@ -956,7 +956,7 @@ fn measure_transcript_owner_checks() {
                         verify_owner(&home.0, cli, id, &checks, || Some((pid, birth(pid)?)))
                             .unwrap();
                     local += t.elapsed();
-                    if round % interval != 0 {
+                    if *cli == "agy" || round % interval != 0 {
                         continue;
                     }
                     let t = Instant::now();

@@ -368,7 +368,21 @@ impl WriterChecks {
         home: impl FnOnce() -> Option<PathBuf>,
     ) -> Result<(), &'static str> {
         let other = match cli {
-            "agy" => Some(false), // agy_path requires an exclusive write lock.
+            "agy" => home().and_then(|home| {
+                let path = home
+                    .canonicalize()
+                    .ok()?
+                    .join(format!(".gemini/antigravity-cli/presence/{id}.lock"));
+                let (_lock, meta) = open_regular(&path)?;
+                self.other_writer(
+                    TranscriptOwner {
+                        device: meta.dev(),
+                        inode: meta.ino(),
+                        ..owner
+                    },
+                    true,
+                )
+            }),
             "claude" => self
                 .claude
                 .get_or_init(|| claude_index(&home()?))
@@ -395,7 +409,7 @@ impl WriterChecks {
                     }
                     Some(false)
                 }),
-            "codex" => self.other_codex_writer(owner),
+            "codex" => self.other_writer(owner, false),
             _ => None,
         };
         match other {
@@ -413,7 +427,7 @@ impl WriterChecks {
             .is_some_and(|names| !names.iter().any(|name| name.ends_with(&suffix)))
     }
 
-    fn other_codex_writer(&self, owner: TranscriptOwner) -> Option<bool> {
+    fn other_writer(&self, owner: TranscriptOwner, presence_lock: bool) -> Option<bool> {
         let index = self.descriptors.get_or_init(descriptor_index).as_ref()?;
         let Some(entries) = index.get(&(owner.device, owner.inode)) else {
             return Some(false);
@@ -433,7 +447,8 @@ impl WriterChecks {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => return None,
             };
-            if competing_descriptor(&info, fd, owner)? {
+            if competing_descriptor(&info, fd, owner)? && (!presence_lock || owns_lock(&info, *pid))
+            {
                 return Some(true);
             }
         }

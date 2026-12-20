@@ -1361,11 +1361,29 @@ fn repeated_conflicts_keep_disjoint_verified_turns_and_skip_split_records() {
     r.resume_after_conflict(clean, clean);
     r.poll(Cursor::new(lines(&rows)), false, false);
     assert!(r.events.is_empty());
-    for i in 0..100 {
-        r.resume_after_conflict(clean + 2 * i, clean + 2 * i + 1);
+    // Overflow with a syntactically valid reply in the oldest interval.
+    // A length and tail check alone also passes if that interval is evicted.
+    let mut data = lines(&rows);
+    let mut disputed = start("earliest");
+    disputed.push(message("earliest", "bad", "commentary", "disputed"));
+    data += &lines(&disputed);
+    let oldest = (clean, data.len() as u64);
+    r.resume_after_conflict(oldest.0, oldest.1);
+    for _ in 0..100 {
+        data += "{\"type\":\"ignored\"}\n";
+        let from = data.len() as u64;
+        data += "{\"type\":\"ignored\"}\n";
+        r.resume_after_conflict(from, data.len() as u64);
     }
     assert_eq!(r.gaps.len(), MAX_EVENTS);
-    assert_eq!(r.gaps.back().unwrap().1, clean + 199);
+    assert_eq!(r.gaps.front(), Some(&oldest));
+    assert_eq!(r.gaps.back().unwrap().1, data.len() as u64);
+    let mut next = start("after");
+    next.push(message("after", "ok", "commentary", "safe"));
+    data += &lines(&next);
+    r.poll(Cursor::new(data), false, false);
+    assert_eq!(r.events.len(), 1);
+    assert_eq!(r.events[0]["text"], "safe");
 }
 
 #[test]

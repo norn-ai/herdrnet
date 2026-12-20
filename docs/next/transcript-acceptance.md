@@ -48,6 +48,14 @@ In an isolated Claude Code 2.1.352 TUI, a single process kept its PID and start 
 
 A session can change after the shared index was built. Before reporting a Claude conflict, recheck the potential competitor's registration, process identity and current session ID. This targets only competing entries and keeps the single directory scan per poll. The regression test switches sessions twice without restarting the process and checks the result against an already populated snapshot and the next fresh snapshot.
 
+## Metadata readiness in preflight
+
+Query `agent.events.info` and inspect the target terminal in `integrations[cli].failures`. A static capability describes the parser, while readiness depends on the live stream. The server evaluates elapsed time at query time using a monotonic clock, even if a worker has returned no result. Repeated queries leave the timer unchanged.
+
+Allow 10 seconds for initial file discovery and metadata verification. This gives 40 nominal 250 ms polling intervals and tolerates short scheduling or file creation delays. A normal start can go from `checking` to `awaiting_metadata` once. Four direct transitions allow one full retry before reporting a second cycle. Both states share one deadline within the generation. Other errors remain immediately visible and cannot extend the grace period. A healthy read or a fresh generation clears the previous wait. No timeout discards data, moves the cursor or changes the CLI's static capability.
+
+Tests cover 9,999 ms and 10,000 ms, both stalled states, repeated observations of a single state, a loop at four transitions, an intervening read error and recovery. An idle CLI that has yet to produce a qualifying record can also time out. Treat the reported reason as a readiness failure without inferring a schema change.
+
 ## Lifecycle
 
 The lifecycle tests cover default isolation, opt-in, revocation with a pending worker, generation mismatch after rebinding, eviction by count and bytes, and exit while a read is pending. The exit cases unlink the source while holding its descriptor. Both a late completion and a held completion must yield an ordered final reply, turn end and process exit.

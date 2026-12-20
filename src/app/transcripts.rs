@@ -17,6 +17,10 @@ use std::{
 
 const CACHE_BYTES: usize = 1024 * 1024;
 const CLOSED_STREAMS: usize = 16;
+// Forty nominal polling intervals, or two full checking/metadata cycles.
+// These are reporting thresholds only. Never stop the worker or reset its cursor.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
+const METADATA_CHANGES: u32 = 4;
 
 fn generation() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -171,6 +175,8 @@ impl Scan {
 
 struct Feed {
     generation: String,
+    unready_since: Instant,
+    metadata_changes: u32,
     retry_at: Option<Instant>,
     draining: bool,
     bytes: usize,
@@ -191,6 +197,8 @@ impl Feed {
         Self {
             terminal,
             generation: generation(),
+            unready_since: Instant::now(),
+            metadata_changes: 0,
             retry_at: None,
             draining: false,
             bytes: 0,
@@ -209,6 +217,17 @@ impl Feed {
         if self.paused == reason {
             return;
         }
+        // A different pause reason is not evidence of a successful read.
+        if self.paused.is_none() {
+            self.unready_since = Instant::now();
+            self.metadata_changes = 0;
+        } else if matches!(
+            (self.paused, reason),
+            (Some("checking"), Some("awaiting_metadata"))
+                | (Some("awaiting_metadata"), Some("checking"))
+        ) {
+            self.metadata_changes = self.metadata_changes.saturating_add(1);
+        }
         if let Some(reason) = reason {
             tracing::warn!(terminal = %self.terminal, cli = %self.binding.cli, reason, recovery = recovery(reason), "transcript paused");
         } else if self.paused.is_some_and(|r| r != "checking") {
@@ -219,6 +238,31 @@ impl Feed {
             .map(|_| Instant::now() + Duration::from_secs(2));
         self.paused = reason;
     }
+
+    fn failure(&self, now: Instant) -> Option<Value> {
+        let paused = self.paused?;
+        if !matches!(paused, "checking" | "awaiting_metadata") {
+            return Some(json!({
+                "terminal_id":self.terminal, "reason":paused, "recovery":recovery(paused)
+            }));
+        }
+        let elapsed = now.saturating_duration_since(self.unready_since);
+        let reason = if self.metadata_changes >= METADATA_CHANGES {
+            "metadata_wait_loop"
+        } else if elapsed < METADATA_TIMEOUT {
+            return None;
+        } else if paused == "checking" {
+            "checking_timeout"
+        } else {
+            "awaiting_metadata_timeout"
+        };
+        Some(json!({
+            "terminal_id":self.terminal, "generation":self.generation,
+            "reason":reason, "paused":paused, "recovery":recovery(paused),
+            "elapsed_ms":elapsed.as_millis(), "state_changes":self.metadata_changes
+        }))
+    }
+
     fn accept(&mut self, mut scan: Scan, held: bool) {
         self.transition(scan.error);
         if let Some(owner) = scan.owner {
@@ -430,19 +474,12 @@ impl Feeds {
         });
         let linux = platform::TRANSCRIPT_OWNERSHIP;
         let active: Vec<_> = self.live.iter().map(|(id, f)| f.status(id)).collect();
+        let now = Instant::now();
         let failures = |cli: &str| {
             self.live
                 .values()
                 .filter(|feed| feed.binding.cli == cli)
-                .filter_map(|feed| {
-                    let reason = feed.paused?;
-                    if matches!(reason, "checking" | "awaiting_metadata") {
-                        return None;
-                    }
-                    Some(json!({
-                        "terminal_id":feed.terminal, "reason":reason, "recovery":recovery(reason)
-                    }))
-                })
+                .filter_map(|feed| feed.failure(now))
                 .collect::<Vec<_>>()
         };
         json!({
@@ -619,6 +656,95 @@ mod tests {
         assert_eq!(active["isolated_turns"], 1);
         assert_eq!(active["last_turn_issue"], "final_mismatch");
         assert_eq!(active["last_turn_issue_offset"], 42);
+    }
+
+    fn checking_feed(cli: &str) -> Feed {
+        Feed::new(
+            TerminalId::alloc(),
+            Binding {
+                child: 1,
+                epoch: 1,
+                cli: cli.into(),
+                session: "main".into(),
+            },
+        )
+    }
+
+    #[test]
+    fn metadata_deadline_is_shared_and_visible_without_another_worker_result() {
+        for cli in ["claude", "agy", "codex"] {
+            for (state, reason) in [
+                ("checking", "checking_timeout"),
+                ("awaiting_metadata", "awaiting_metadata_timeout"),
+            ] {
+                let mut feed = checking_feed(cli);
+                let start = feed.unready_since;
+                feed.transition(Some(state));
+                assert!(feed.failure(start + Duration::from_millis(9999)).is_none());
+                let failure = feed.failure(start + Duration::from_secs(10)).unwrap();
+                assert_eq!(failure["elapsed_ms"], 10000);
+                assert_eq!(failure["reason"], reason);
+                assert_eq!(failure["paused"], state);
+                assert_eq!(failure["recovery"], "retry");
+                assert_eq!(failure["generation"], feed.generation);
+                assert_eq!(failure["terminal_id"], json!(feed.terminal));
+
+                // A stuck worker may never produce a transition. Polling info
+                // alone must still reveal the failure and must not reset it.
+                feed.unready_since -= Duration::from_secs(12);
+                let mut feeds = Feeds::default();
+                let id = feed.terminal.clone();
+                feeds.live.insert(id.clone(), feed);
+                for _ in 0..2 {
+                    let info = feeds.info();
+                    let failures = &info["integrations"][cli]["failures"];
+                    assert_eq!(failures.as_array().unwrap().len(), 1);
+                    assert_eq!(failures[0]["reason"], reason);
+                    assert!(failures[0]["elapsed_ms"].as_u64().unwrap() >= 12000);
+                    assert_eq!(info["active"][0]["paused"], state);
+                }
+                feeds.live.get_mut(&id).unwrap().transition(None);
+                assert_eq!(feeds.info()["integrations"][cli]["failures"], json!([]));
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_loop_counts_only_changes_and_resets_after_success() {
+        let mut feed = checking_feed("claude");
+        let now = feed.unready_since + Duration::from_secs(1);
+        for state in ["awaiting_metadata", "checking", "awaiting_metadata"] {
+            for _ in 0..10 {
+                feed.transition(Some(state));
+                assert!(feed.failure(now).is_none());
+            }
+        }
+        feed.transition(Some("checking"));
+        let failure = feed.failure(now).unwrap();
+        assert_eq!(failure["reason"], "metadata_wait_loop");
+        assert_eq!(failure["elapsed_ms"], 1000);
+        assert_eq!(failure["state_changes"], 4);
+        feed.transition(Some("awaiting_metadata"));
+        assert_eq!(feed.failure(now).unwrap()["state_changes"], 5);
+        feed.unready_since -= Duration::from_secs(15);
+        feed.transition(None);
+        assert!(feed.failure(now).is_none());
+        feed.transition(Some("checking"));
+        assert!(feed.failure(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn retry_errors_are_immediate_and_do_not_renew_metadata_grace() {
+        let mut feed = checking_feed("claude");
+        let start = feed.unready_since;
+        feed.transition(Some("awaiting_metadata"));
+        feed.transition(Some("read_failed"));
+        assert_eq!(feed.failure(start).unwrap()["reason"], "read_failed");
+        feed.transition(Some("awaiting_metadata"));
+        let failure = feed.failure(start + Duration::from_secs(11)).unwrap();
+        assert_eq!(failure["elapsed_ms"], 11000);
+        assert_eq!(failure["state_changes"], 1);
+        assert_eq!(failure["reason"], "awaiting_metadata_timeout");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Transcript privacy and ownership mutation audit
 
-The Linux audit covered 246 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
+The Linux audit covered 262 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
 
 Run the baseline with inherited HERDR_* variables unset.
 
@@ -16,7 +16,7 @@ The ownership fixtures use a real foreground PTY, real descriptors and Linux loc
 
 A skipped internal block must leave the reader usable. The tests check pause reasons as well as event contents. C24–C26 distinguish an intentional skip from a parser error. C41 additionally tests accidental publication. C06 and C07 use a well-formed interruption between pending text and matching tool evidence.
 
-## Application binding, publication and cached history
+## Application binding, publication, cached history and readiness
 
 | Case | Check removed or change made | Failing test |
 | --- | --- | --- |
@@ -54,6 +54,22 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | A32 | Report exit even without a reader | `failed_worker_still_reports_exit_once` |
 | A33 | Set the recovery boundary on the first clean snapshot | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
 | A34 | Clear conflict status after setting that boundary | `writer_conflict_blocks_live_and_exit_reads_and_clears_staged_events` |
+| A35 | Suppress expiration of a continuous metadata wait | `retry_errors_are_immediate_and_do_not_renew_metadata_grace` |
+| A36 | Remove the initial waiting grace period | `metadata_loop_counts_only_changes_and_resets_after_success` |
+| A37 | Delay timeout beyond the 10,000 ms boundary | `metadata_deadline_is_shared_and_visible_without_another_worker_result` |
+| A38 | Ignore repeated checking and metadata wait cycles | `metadata_loop_counts_only_changes_and_resets_after_success` |
+| A39 | Stop counting transitions between the two wait states | `retry_errors_are_immediate_and_do_not_renew_metadata_grace` |
+| A40 | Keep the old deadline after successful recovery | `metadata_loop_counts_only_changes_and_resets_after_success` |
+| A41 | Keep the old loop count after successful recovery | `metadata_loop_counts_only_changes_and_resets_after_success` |
+| A42 | Restart grace on every state change | `metadata_loop_counts_only_changes_and_resets_after_success` |
+| A43 | Omit elapsed milliseconds from readiness failures | `metadata_loop_counts_only_changes_and_resets_after_success` |
+| A44 | Replace the state change count with zero | `retry_errors_are_immediate_and_do_not_renew_metadata_grace` |
+| A45 | Confuse a stuck check with missing metadata | `metadata_deadline_is_shared_and_visible_without_another_worker_result` |
+| A46 | Filter both waiting states out of capability failures | `metadata_deadline_is_shared_and_visible_without_another_worker_result` |
+| A47 | Report the metadata wait as an immediate error | `metadata_loop_counts_only_changes_and_resets_after_success` |
+| A48 | Report the initial check as an immediate error | `metadata_loop_counts_only_changes_and_resets_after_success` |
+| A49 | Omit the affected generation from the failure | `metadata_deadline_is_shared_and_visible_without_another_worker_result` |
+| A50 | Omit the current wait state from the failure | `metadata_deadline_is_shared_and_visible_without_another_worker_result` |
 
 ## Linux process and file ownership
 

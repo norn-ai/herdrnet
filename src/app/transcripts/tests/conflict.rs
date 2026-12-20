@@ -574,6 +574,39 @@ fn invalid_event_sequence_only_pauses_its_generation() {
 }
 
 #[test]
+fn held_final_cannot_clear_an_invalid_sequence_failure_on_a_clean_scan() {
+    let mut feed = checking_feed("codex");
+    let mut reader = Reader::new("codex", "main", 0);
+    reader.events.extend([
+        json!({"seq":1,"type":"reply"}),
+        json!({"type":"reply","phase":"final"}),
+    ]);
+    feed.accept(
+        Scan {
+            reader: Some(reader),
+            ..Default::default()
+        },
+        false,
+    );
+    assert_eq!(feed.paused, Some("invalid_event_sequence"));
+
+    // Holding the final prevents cache() from detecting its missing sequence again.
+    let scan = feed.scan.take().unwrap();
+    assert!(scan.error.is_none());
+    feed.accept(scan, true);
+    let mut feeds = Feeds::default();
+    feeds.live.insert(feed.terminal.clone(), feed);
+    let info = feeds.info();
+    let active = &info["active"][0];
+    assert_eq!(active["paused"], "invalid_event_sequence");
+    assert_eq!(active["backpressured"], false);
+    assert_eq!(active["last_seq"], 1);
+    let failure = &info["integrations"]["codex"]["failures"][0];
+    assert_eq!(failure["reason"], "invalid_event_sequence");
+    assert_eq!(failure["recovery"], "new_binding");
+}
+
+#[test]
 fn invalid_exit_sequence_cannot_rewind_the_cache_or_hide_exit() {
     for seq in [json!(null), json!(1), json!(2)] {
         let mut feed = checking_feed("codex");
@@ -812,10 +845,15 @@ fn synthetic_exit_does_not_fill_an_oversized_trailing_gap() {
     assert!(feed
         .cache(json!({"seq":2,"text":"x".repeat(CACHE_BYTES)}))
         .is_none());
+    assert_eq!(feed.paused, Some("event_too_large"));
+    assert_eq!(feed.through, 2);
+    assert_eq!(feed.events.back().unwrap().seq, 1);
     feed.ensure_exit();
     assert_eq!(feed.events.len(), 2);
     assert_eq!(feed.events[1]["seq"], 3);
     assert_eq!(feed.events[1]["type"], "exited");
+    assert_eq!(feed.events[1]["drain_error"], "event_too_large");
+    assert_eq!(feed.events[1]["drain_complete"], false);
     assert_eq!(feed.gaps(1), vec![json!({"first_seq":2,"last_seq":2})]);
 }
 

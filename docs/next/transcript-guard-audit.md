@@ -610,3 +610,12 @@ All 11 individual changes below failed in isolated Linux tests. The unchanged fo
 | P8–P9 | Remove the count check before stamping, forget the previous byte-budget rejection on each tick | `pinned_cache_does_not_restamp_or_reserialize_pending_events` |
 | P10 | Number the synthetic exit from the last cached event after an oversized event | `synthetic_exit_does_not_fill_an_oversized_trailing_gap` |
 | P11 | Continue parsing while the cache is full | `held_burst_survives_both_queues_or_reports_the_exit_gap` |
+
+## Sequence failures during a hold and on exit
+
+Both focused tests passed with the production code. Run them with `cargo nextest run --locked --bin herdr -E 'test(held_final_cannot_clear) | test(synthetic_exit_does)'`. Apply each change separately and restore it before the next run.
+
+| ID | Change | Observed failure |
+| --- | --- | --- |
+| S15 | Remove the early return for an invalid sequence in `Feed::accept` | `held_final_cannot_clear_an_invalid_sequence_failure_on_a_clean_scan` saw a null pause in the capability response while the malformed final was held. |
+| P10 (repeat) | Use the last cached sequence plus one for the fallback exit | `synthetic_exit_does_not_fill_an_oversized_trailing_gap` retained only event 1. Oversized event 2 had advanced the sequence, so reusing 2 lost the exit. The test requires exit 3, an incomplete drain with `event_too_large` and the gap [2, 2]. |

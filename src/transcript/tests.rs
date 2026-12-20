@@ -964,10 +964,12 @@ fn exit_requires_an_intact_tail_and_never_invents_completion() {
         std::fs::remove_file(path).unwrap();
         if partial {
             assert_eq!(result, Err("incomplete_exit"));
-            assert_eq!(reader.events.len(), 1);
-            assert_eq!(reader.events[0]["type"], "exited");
-            assert_eq!(reader.events[0]["drain_complete"], false);
-            assert_eq!(reader.events[0]["drain_error"], "incomplete_exit");
+            assert_eq!(reader.events.len(), 2);
+            assert_eq!(reader.events[0]["phase"], "progress");
+            assert_eq!(reader.events[0]["text"], "ready");
+            assert_eq!(reader.events[1]["type"], "exited");
+            assert_eq!(reader.events[1]["drain_complete"], false);
+            assert_eq!(reader.events[1]["drain_error"], "incomplete_exit");
         } else {
             assert_eq!(result, Ok(()));
             assert_eq!(reader.events.len(), 2);
@@ -1554,6 +1556,51 @@ fn claude_single_tool_record_can_release_more_than_one_page() {
         );
     }
     assert_eq!(indices, (0..40).collect::<Vec<_>>());
+}
+
+#[test]
+fn split_exit_and_live_conflict_release_the_same_verified_content() {
+    for completed in [false, true] {
+        let mut rows = codex();
+        rows.push(message("one", "verified", "final_answer", "sample"));
+        if completed {
+            rows.push(complete("one", "sample"));
+        }
+        let mut data = lines(&rows);
+        let limit = data.len() as u64 + 1;
+        data += &lines(&[complete("one", "sample")]);
+        let mut live = Reader::new("codex", "main", 0);
+        live.poll(Cursor::new(&data.as_bytes()[..limit as usize]), true, false);
+        let mut exiting = live.clone();
+        live.resume_after_conflict(limit, data.len() as u64);
+        live.poll(Cursor::new(&data), false, false);
+        let path = std::env::temp_dir().join(format!(
+            "split-{}-{}",
+            std::process::id(),
+            crate::terminal::TerminalId::alloc()
+        ));
+        std::fs::write(&path, &data).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(exiting.drain_exit(&mut file, limit), Err("incomplete_exit"));
+        let exit = exiting.events.pop_back().unwrap();
+        assert_eq!(exit["type"], "exited");
+        assert_eq!(exit["drain_complete"], false);
+        assert_eq!(exit["drain_error"], "incomplete_exit");
+        assert_eq!(exiting.events.len(), if completed { 2 } else { 1 });
+        assert_eq!(exiting.events.len(), live.events.len());
+        for (a, b) in exiting.events.iter().zip(&live.events) {
+            for key in [
+                "type", "phase", "text", "id", "turn_id", "seq", "reason", "evidence",
+            ] {
+                assert_eq!(a[key], b[key], "{key}");
+            }
+        }
+        assert_eq!(
+            exiting.events[0]["phase"],
+            if completed { "final" } else { "progress" }
+        );
+    }
 }
 
 #[test]

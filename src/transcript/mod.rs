@@ -177,10 +177,14 @@ impl Reader {
         self.skip_before = self.gaps.pop_front().expect("known conflict interval").1;
         // Neither an untrusted completion nor a later clean turn can settle
         // an incomplete turn. Use the same progress rule as a bounded exit.
-        self.finish();
-        self.publish_pending_progress();
+        self.release_verified_prefix();
         self.isolate_turn("waiting_for_clean_turn");
         true
+    }
+
+    fn release_verified_prefix(&mut self) {
+        self.finish();
+        self.publish_pending_progress();
     }
 
     fn isolate_turn(&mut self, reason: &'static str) {
@@ -400,10 +404,13 @@ impl Reader {
                     return Err("missing_metadata");
                 }
                 // Without completion evidence this public item can only be progress.
-                self.publish_pending_progress();
+                self.release_verified_prefix();
                 return Ok(());
             }
             if self.offset > end || self.offset == before {
+                // The partial record cannot settle the turn. Only events
+                // from complete records before the boundary are eligible.
+                self.release_verified_prefix();
                 return Err("incomplete_exit");
             }
         }

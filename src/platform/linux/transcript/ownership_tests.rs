@@ -229,10 +229,20 @@ fn descriptor_must_still_match_a_canonical_regular_file() {
     fs::write(&file, b"first").unwrap();
     fs::write(&other, b"second").unwrap();
     symlink(&file, &link).unwrap();
-    assert!(open_descriptor(&file, &file).is_some());
-    assert!(open_descriptor(&file, &other).is_none());
-    assert!(open_descriptor(&link, &file).is_none());
-    assert!(open_descriptor(&home.0, &home.0).is_none());
+    let ino = fs::metadata(&file).unwrap().ino();
+    let info = format!("ino:\t{ino}\n");
+    assert!(open_descriptor(&file, &file, &info).is_some());
+    assert!(open_descriptor(&file, &file, "ino: 0").is_none());
+    assert!(open_descriptor(&file, &file, "").is_none());
+    let other_info = format!("ino: {}", fs::metadata(&other).unwrap().ino());
+    assert!(open_descriptor(&file, &other, &other_info).is_none());
+    assert!(open_descriptor(&link, &file, &info).is_none());
+    assert!(open_descriptor(
+        &home.0,
+        &home.0,
+        &format!("ino: {}", fs::metadata(&home.0).unwrap().ino())
+    )
+    .is_none());
 }
 
 #[test]
@@ -401,6 +411,185 @@ fn codex_conflict_uses_writable_inode_even_through_an_alias() {
             Ok(())
         );
     }
+}
+
+#[test]
+fn claude_switch_releases_old_session_even_with_an_existing_snapshot() {
+    let home = Home::new();
+    let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+    let pid = child.id();
+    let start = birth(pid).unwrap();
+    let owner_pid = std::process::id();
+    let owner = TranscriptOwner {
+        pid: owner_pid,
+        born: birth(owner_pid).unwrap(),
+        since: 0,
+        device: 1,
+        inode: 1,
+    };
+    let register = |pid, start: u64, id: &str| {
+        fs::write(home.path(&format!(".claude/sessions/{pid}.json")),serde_json::json!({
+            "pid":pid,"procStart":start.to_string(),"sessionId":id,"entrypoint":"cli","kind":"interactive","cwd":"/sample"
+        }).to_string()).unwrap();
+    };
+    let check =
+        |checks: &WriterChecks, id| checks.verify_in("claude", id, owner, || Some(home.0.clone()));
+    register(pid, start, "original");
+    let first = WriterChecks::default();
+    assert_eq!(check(&first, "original"), Err("writer_conflict"));
+    // /clear, then /resume in the same process. Another pane resumes
+    // the released session before this poll's snapshot expires.
+    register(pid, start, "second");
+    assert_eq!(check(&first, "original"), Ok(()));
+    let second = WriterChecks::default();
+    assert_eq!(check(&second, "second"), Err("writer_conflict"));
+    register(pid, start, "original");
+    register(owner_pid, owner.born, "second");
+    assert_eq!(check(&second, "second"), Ok(()));
+    let third = WriterChecks::default();
+    assert_eq!(check(&third, "second"), Ok(()));
+    assert_eq!(check(&third, "original"), Err("writer_conflict"));
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn codex_reused_descriptor_must_match_flags_inode_and_current_file() {
+    use std::os::fd::AsRawFd;
+    let home = Home::new();
+    let slot = File::create_new(home.path("rollout")).unwrap();
+    let other = File::create_new(home.path("other")).unwrap();
+    let fd = slot.as_raw_fd();
+    let path = PathBuf::from(format!("/proc/self/fd/{fd}"));
+    let read_info = || fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+    let meta = slot.metadata().unwrap();
+    let owner = TranscriptOwner {
+        pid: 0,
+        born: 0,
+        since: 0,
+        device: meta.dev(),
+        inode: meta.ino(),
+    };
+    let old = read_info();
+    assert_eq!(competing_descriptor(&old, &path, owner), Some(true));
+    assert_eq!(competing_descriptor("flags: 0100002", &path, owner), None);
+    let checks = WriterChecks::default();
+    assert_eq!(
+        checks.verify("codex", "main", owner),
+        Err("writer_conflict")
+    );
+    // Replace the writable slot between indexing and reading fdinfo.
+    // SAFETY: both descriptors are live and private to this test.
+    assert_eq!(
+        unsafe { libc::dup3(other.as_raw_fd(), fd, libc::O_CLOEXEC) },
+        fd
+    );
+    let new = read_info();
+    assert_eq!(competing_descriptor(&old, &path, owner), Some(false));
+    assert_eq!(checks.verify("codex", "main", owner), Ok(()));
+    // A second swap can restore the original inode after reading fdinfo.
+    let original = home.0.join("rollout");
+    assert_eq!(competing_descriptor(&new, &original, owner), Some(false));
+    assert_eq!(
+        competing_descriptor(
+            &old,
+            &original,
+            TranscriptOwner {
+                device: owner.device ^ 1,
+                ..owner
+            }
+        ),
+        Some(false)
+    );
+}
+
+#[test]
+fn codex_fork_window_ends_at_exec_even_for_the_same_child_and_slot() {
+    use std::{
+        io::{Read, Write},
+        os::{fd::AsRawFd, unix::net::UnixStream},
+    };
+    let home = Home::new();
+    let writer = File::create_new(home.path("rollout")).unwrap();
+    let meta = writer.metadata().unwrap();
+    let pid = std::process::id();
+    let owner = TranscriptOwner {
+        pid,
+        born: birth(pid).unwrap(),
+        since: 0,
+        device: meta.dev(),
+        inode: meta.ino(),
+    };
+    let fd = writer.as_raw_fd();
+    let (mut control, child_end) = UnixStream::pair().unwrap();
+    control
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    child_end
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    let mut cmd = Command::new("cat");
+    cmd.stdin(Stdio::piped());
+    // SAFETY: only async-signal-safe syscalls run between fork and exec.
+    // The child waits for the test, then deliberately retains the slot
+    // across exec to exercise a genuine second writer with the same PID.
+    unsafe {
+        cmd.pre_exec(move || {
+            let socket = child_end.as_raw_fd();
+            let bytes = libc::getpid().to_ne_bytes();
+            let mut ack = 0u8;
+            if libc::write(socket, bytes.as_ptr().cast(), bytes.len()) != bytes.len() as isize
+                || libc::read(socket, (&mut ack as *mut u8).cast(), 1) != 1
+                || libc::fcntl(fd, libc::F_SETFD, 0) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let spawn = std::thread::spawn(move || cmd.spawn().unwrap());
+    let mut bytes = [0; 4];
+    control.read_exact(&mut bytes).unwrap();
+    let child = u32::from_ne_bytes(bytes);
+    let path = PathBuf::from(format!("/proc/{child}/fd/{fd}"));
+    let entries = [(pid, PathBuf::from(format!("/proc/{pid}/fd/{fd}")))];
+    // Release and reap before asserting so a failed guard cannot strand a child.
+    let inherited = inherited_before_exec(child, &path, owner, &entries);
+    let wrong_start = inherited_before_exec(
+        child,
+        &path,
+        TranscriptOwner {
+            born: owner.born + 1,
+            ..owner
+        },
+        &entries,
+    );
+    let different = [(child, path.clone())];
+    let wrong_slot_owner = inherited_before_exec(child, &path, owner, &different);
+    let wrong_slot = inherited_before_exec(child, &path.with_file_name("0"), owner, &entries);
+    let wrong_parent = inherited_before_exec(
+        child,
+        &path,
+        TranscriptOwner {
+            pid: child,
+            born: birth(child).unwrap(),
+            ..owner
+        },
+        &different,
+    );
+    let checks = WriterChecks::default();
+    let before = checks.verify("codex", "main", owner);
+    control.write_all(b"x").unwrap();
+    let mut running = spawn.join().unwrap();
+    let after = checks.verify("codex", "main", owner);
+    assert!(running.wait().unwrap().success());
+    assert_eq!(running.id(), child);
+    assert!(inherited);
+    assert!(!wrong_start);
+    assert!(!wrong_slot_owner);
+    assert!(!wrong_slot);
+    assert!(!wrong_parent);
+    assert_eq!(before, Ok(()));
+    assert_eq!(after, Err("writer_conflict"));
 }
 
 fn lock_stdout(command: &mut Command, op: i32) {

@@ -38,6 +38,16 @@ The first Claude worker builds the index lazily. Live reads and exit drains laun
 
 Codex shares a lazy index of visible regular file descriptors within each sweep. Cost depends on host process and descriptor counts. Linux permissions can hide descriptors. A writer active entirely between samples can escape detection. On detected contention, discard staged output and skip the disputed range through the first clean snapshot. Require a new explicit input or verified task start before resuming.
 
+## Checking apparent writer conflicts
+
+The descriptor index is a candidate list. An fd number may have changed owners since the directory walk. For Codex, require write access and a matching `ino:` from the same `fdinfo` read. Check the current device and inode again through `/proc/PID/fd/N`. The foreground writer also needs an inode match between `fdinfo` and the opened transcript. Missing inode evidence cannot authorize a read.
+
+Linux exposes the [parent PID and task flags](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html) in fields 4 and 9 of `/proc/PID/stat`. While [PF_FORKNOEXEC](https://github.com/torvalds/linux/blob/v5.15/include/linux/sched.h) is set, exclude a direct child only when its verified parent has the same descriptor number on the same device and inode, and the parent's start ticks still match. This assumes the command launcher leaves the inherited transcript untouched before exec. An independently opened slot and a writer after exec are still eligible for conflict detection. The test holds a real child at a socket barrier before exec, then deliberately keeps the descriptor open across exec. The same PID, slot and inode must change from exempt to conflicting without a timer.
+
+In an isolated Claude Code 2.1.352 TUI, a single process kept its PID and start ticks through `/clear` (A to B) and `/resume` (B to A). The live registration followed both changes. A second TUI resumed B while the first remained on A. Both registrations matched the sessions displayed in their respective panes. The test used temporary configuration and fictional prompts with no remote model connection. Both panes exited and their registrations disappeared.
+
+A session can change after the shared index was built. Before reporting a Claude conflict, recheck the potential competitor's registration, process identity and current session ID. This targets only competing entries and keeps the single directory scan per poll. The regression test switches sessions twice without restarting the process and checks the result against an already populated snapshot and the next fresh snapshot.
+
 ## Lifecycle
 
 The lifecycle tests cover default isolation, opt-in, revocation with a pending worker, generation mismatch after rebinding, eviction by count and bytes, and exit while a read is pending. The exit cases unlink the source while holding its descriptor. Both a late completion and a held completion must yield an ordered final reply, turn end and process exit.

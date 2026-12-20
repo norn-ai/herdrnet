@@ -1,6 +1,6 @@
 # Transcript privacy and ownership mutation audit
 
-The Linux audit covered 234 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
+The Linux audit covered 246 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
 
 Run the baseline with inherited HERDR_* variables unset.
 
@@ -119,6 +119,18 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | L58 | Keep a claimant with the same start ticks and different PID | `claude_conflict_needs_another_live_registration_for_same_session` |
 | L59 | Check only the first claimant for a shared session | `claude_snapshot_is_shared_across_workers_and_refreshed_next_poll` |
 | L60 | Rebuild the Claude registration index on every lookup | `claude_snapshot_is_shared_across_workers_and_refreshed_next_poll` |
+| L61 | Match the opened Codex transcript to the foreground fdinfo inode | `descriptor_must_still_match_a_canonical_regular_file` |
+| L62 | Match the competing writable fdinfo inode to the rollout | `codex_reused_descriptor_must_match_flags_inode_and_current_file` |
+| L63 | Recheck device and inode after reading competing fdinfo | `codex_reused_descriptor_must_match_flags_inode_and_current_file` |
+| L64 | Recognize a descriptor inherited before exec | `codex_fork_window_ends_at_exec_even_for_the_same_child_and_slot` |
+| L65 | Require PF_FORKNOEXEC for the child exemption | `codex_fork_window_ends_at_exec_even_for_the_same_child_and_slot` |
+| L66 | Require the actual parent PID to match the owner | `codex_fork_window_ends_at_exec_even_for_the_same_child_and_slot` |
+| L67 | Recheck the parent start ticks | `codex_fork_window_ends_at_exec_even_for_the_same_child_and_slot` |
+| L68 | Require the matching slot to belong to the owner | `codex_fork_window_ends_at_exec_even_for_the_same_child_and_slot` |
+| L69 | Require matching descriptor numbers on the indexed inode | `codex_fork_window_ends_at_exec_even_for_the_same_child_and_slot` |
+| L70 | Reopen a competing Claude registration after indexing | `claude_switch_releases_old_session_even_with_an_existing_snapshot` |
+| L71 | Compare the refreshed session ID after a TUI switch | `claude_switch_releases_old_session_even_with_an_existing_snapshot` |
+| L72 | Replace the complete competing descriptor check with write access alone | `codex_reused_descriptor_must_match_flags_inode_and_current_file` |
 
 ## Claude and shared explicit input handling
 

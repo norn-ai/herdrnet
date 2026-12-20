@@ -87,6 +87,14 @@ fn open_checked(path: &Path, uid: u32) -> Option<(File, fs::Metadata)> {
     Some((file, meta))
 }
 
+fn descriptor_inode(info: &str) -> Option<u64> {
+    info.lines()
+        .find_map(|line| line.strip_prefix("ino:"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
 fn writable(info: &str) -> bool {
     info.lines()
         .find_map(|s| s.strip_prefix("flags:"))
@@ -212,19 +220,21 @@ fn writable_transcript(pid: u32, home: &Path, cli: &str, id: &str) -> Option<(Fi
         if !writable(&info) {
             continue;
         }
-        return open_descriptor(&path, &entry.path());
+        return open_descriptor(&path, &entry.path(), &info);
     }
     None
 }
 
-fn open_descriptor(path: &Path, descriptor: &Path) -> Option<(File, fs::Metadata)> {
+fn open_descriptor(path: &Path, descriptor: &Path, info: &str) -> Option<(File, fs::Metadata)> {
     let target = fs::metadata(path).ok()?;
     if !target.is_file() || path.canonicalize().ok()? != path {
         return None;
     }
     let file = File::open(descriptor).ok()?;
     let actual = file.metadata().ok()?;
-    if !same_file((actual.dev(), actual.ino()), (target.dev(), target.ino())) {
+    if descriptor_inode(info)? != actual.ino()
+        || !same_file((actual.dev(), actual.ino()), (target.dev(), target.ino()))
+    {
         return None;
     }
     Some((file, actual))
@@ -234,7 +244,7 @@ fn open_descriptor(path: &Path, descriptor: &Path) -> Option<(File, fs::Metadata
 // Keep all claimants, including the first caller, so every pane can exclude
 // only its own process instance. Pane-specific ownership is checked separately.
 type DescriptorIndex = HashMap<(u64, u64), Vec<(u32, PathBuf)>>;
-type ClaudeIndex = HashMap<String, Vec<(u32, u64)>>;
+type ClaudeIndex = HashMap<String, Vec<(u32, u64, PathBuf)>>;
 
 #[derive(Default)]
 pub(crate) struct WriterChecks {
@@ -267,9 +277,13 @@ impl WriterChecks {
                 .as_ref()
                 .map(|sessions| {
                     sessions.get(id).is_some_and(|claims| {
-                        claims
-                            .iter()
-                            .any(|&process| process != (owner.pid, owner.born))
+                        claims.iter().any(|(pid, start, path)| {
+                            // A TUI can switch sessions between indexing and lookup.
+                            // Reopen only competing registrations before discarding a turn.
+                            (*pid, *start) != (owner.pid, owner.born)
+                                && claude_registration(path, *pid)
+                                    .is_some_and(|(_, current)| current == id)
+                        })
                     })
                 }),
             "codex" => self.other_codex_writer(owner),
@@ -284,23 +298,74 @@ impl WriterChecks {
 
     fn other_codex_writer(&self, owner: TranscriptOwner) -> Option<bool> {
         let index = self.descriptors.get_or_init(descriptor_index).as_ref()?;
-        for (pid, path) in index
-            .get(&(owner.device, owner.inode))
-            .into_iter()
-            .flatten()
-        {
+        let Some(entries) = index.get(&(owner.device, owner.inode)) else {
+            return Some(false);
+        };
+        for (pid, fd) in entries {
             if *pid == owner.pid && birth(*pid) == Some(owner.born) {
                 continue;
             }
-            match fs::read_to_string(path) {
-                Ok(info) if writable(&info) => return Some(true),
-                Ok(_) => {}
+            // Check fork state before reading fdinfo. If exec already ran,
+            // the inherited close-on-exec descriptors will have disappeared.
+            if inherited_before_exec(*pid, fd, owner, entries) {
+                continue;
+            }
+            let info_path = PathBuf::from(format!("/proc/{pid}/fdinfo")).join(fd.file_name()?);
+            let info = match fs::read_to_string(info_path) {
+                Ok(info) => info,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => return None,
+            };
+            if competing_descriptor(&info, fd, owner)? {
+                return Some(true);
             }
         }
         Some(false)
     }
+}
+
+// fdinfo ties the access flags to the inode in the same observation.
+// Check the device and inode again in case the slot changed since then.
+fn competing_descriptor(info: &str, fd: &Path, owner: TranscriptOwner) -> Option<bool> {
+    if !writable(info) || descriptor_inode(info)? != owner.inode {
+        return Some(false);
+    }
+    match fs::metadata(fd) {
+        Ok(meta) => Some(same_file(
+            (meta.dev(), meta.ino()),
+            (owner.device, owner.inode),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+// Linux include/linux/sched.h. /proc/PID/stat fields 4 and 9 follow
+// the parenthesized comm and the state. A child that execs loses this flag.
+fn fork_parent(stat: &str) -> Option<u32> {
+    const PF_FORKNOEXEC: u32 = 0x40;
+    let mut fields = stat.rsplit_once(") ")?.1.split_whitespace();
+    let parent = fields.nth(1)?.parse().ok()?;
+    let flags = fields.nth(4)?.parse::<u32>().ok()?;
+    (flags & PF_FORKNOEXEC != 0).then_some(parent)
+}
+
+fn inherited_before_exec(
+    pid: u32,
+    fd: &Path,
+    owner: TranscriptOwner,
+    entries: &[(u32, PathBuf)],
+) -> bool {
+    // Only the same slot on this inode in the verified parent qualifies.
+    entries
+        .iter()
+        .any(|(p, path)| *p == owner.pid && path.file_name() == fd.file_name())
+        && fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .as_deref()
+            .and_then(fork_parent)
+            == Some(owner.pid)
+        && birth(owner.pid) == Some(owner.born)
 }
 
 fn descriptor_index() -> Option<DescriptorIndex> {
@@ -321,7 +386,7 @@ fn descriptor_index() -> Option<DescriptorIndex> {
                 index
                     .entry((meta.dev(), meta.ino()))
                     .or_default()
-                    .push((pid, proc.path().join("fdinfo").join(fd.file_name())));
+                    .push((pid, fd.path()));
             }
         }
     }
@@ -341,28 +406,21 @@ fn claude_index(home: &Path) -> Option<ClaudeIndex> {
         else {
             continue;
         };
-        let Some(start) = birth(pid) else { continue };
-        let Some((registry, _)) = open_regular(&path) else {
-            continue;
-        };
-        let Ok(row) = serde_json::from_reader::<_, serde_json::Value>(registry.take(65536)) else {
-            continue;
-        };
-        if row["pid"] == pid
-            && row["procStart"]
-                .as_str()
-                .and_then(|s| s.parse::<u64>().ok())
-                == Some(start)
-        {
-            if let Some(id) = row["sessionId"].as_str() {
-                sessions
-                    .entry(id.to_owned())
-                    .or_default()
-                    .push((pid, start));
-            }
+        if let Some((start, id)) = claude_registration(&path, pid) {
+            sessions.entry(id).or_default().push((pid, start, path));
         }
     }
     Some(sessions)
+}
+
+fn claude_registration(path: &Path, pid: u32) -> Option<(u64, String)> {
+    let start = birth(pid)?;
+    let (registry, _) = open_regular(path)?;
+    let row: serde_json::Value = serde_json::from_reader(registry.take(65536)).ok()?;
+    if row["pid"] != pid || row["procStart"].as_str()?.parse::<u64>().ok()? != start {
+        return None;
+    }
+    Some((start, row["sessionId"].as_str()?.to_owned()))
 }
 
 #[cfg(test)]

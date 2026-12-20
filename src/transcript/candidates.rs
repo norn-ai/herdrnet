@@ -81,8 +81,8 @@ impl Reader {
         }
         let at = timestamp(&row["timestamp"]);
         let historical = at.is_some_and(|t| t / 1000 < self.since);
-        // Older CLI records may have no promptSource. They can establish
-        // idleness, never an input, a verified format or a publishable turn.
+        // Historical user-role rows include tool results and local commands.
+        // Without promptSource they can establish idleness only.
         if !historical {
             self.evidence.history = ClaudeHistory::CurrentOrUndated;
         }

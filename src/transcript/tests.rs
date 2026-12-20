@@ -1441,3 +1441,52 @@ fn markerless_idle_requires_valid_history_and_no_current_evidence() {
         }
     }
 }
+
+#[test]
+fn historical_claude_rows_require_uuid_and_all_exclusions() {
+    for source in [Some("typed"), Some("queued"), None] {
+        let mut row = candidate_rows("claude").remove(0);
+        if let Some(source) = source {
+            row["promptSource"] = json!(source);
+        } else {
+            row.as_object_mut().unwrap().remove("promptSource");
+        }
+        let read = |row: Value| {
+            let mut reader = Reader::new("claude", "main", 1767225601);
+            reader.poll(Cursor::new(lines(&[row])), false, false);
+            assert_eq!(
+                reader.version, None,
+                "history entered the live path: {source:?}"
+            );
+            assert!(reader.turn.is_none() && reader.events.is_empty() && reader.seen.is_empty());
+            reader
+        };
+        let valid = read(row.clone());
+        assert_eq!(valid.format_verified, source.is_some());
+        assert_eq!(valid.idle_claude_history(), source.is_none());
+        for key in [
+            "uuid",
+            "isMeta",
+            "isCompactSummary",
+            "isAbortedMidStream",
+            "isApiErrorMessage",
+            "interruptedMessageId",
+        ] {
+            let mut excluded = row.clone();
+            match key {
+                "uuid" => {
+                    excluded.as_object_mut().unwrap().remove(key);
+                }
+                "interruptedMessageId" => excluded[key] = json!("other"),
+                _ => excluded[key] = json!(true),
+            }
+            let reader = read(excluded);
+            assert!(!reader.format_verified, "{source:?} {key}");
+            assert_eq!(
+                reader.readiness(),
+                Some("awaiting_metadata"),
+                "{source:?} {key}"
+            );
+        }
+    }
+}

@@ -14,12 +14,16 @@ import tempfile
 import time
 
 
-def request(address, params):
+HOOK_SECONDS = 0.25
+DRAIN_SECONDS = 5.0
+
+
+def request(address, params, timeout=HOOK_SECONDS):
     key = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
     packet = {"id": key, "method": "agent.ingest", "params": params}
     with socket.socket(socket.AF_UNIX) as client:
         # A partial response must not restart the socket budget.
-        deadline = time.monotonic() + 0.25
+        deadline = time.monotonic() + timeout
 
         def remaining():
             budget = deadline - time.monotonic()
@@ -39,7 +43,7 @@ def request(address, params):
                 return {}
             line.extend(chunk)
         response = json.loads(line.partition(b"\n")[0])
-    if response.get("id") != key:
+    if not isinstance(response, dict) or response.get("id") != key:
         raise ValueError("wrong receipt")
     return response
 
@@ -149,9 +153,10 @@ class Outbox:
             except BlockingIOError:
                 return 0  # The current sender owns the queue.
             failures = 0
+            deferred = set()
             while True:
                 try:
-                    complete = self.flush()
+                    complete = self.flush(timeout=DRAIN_SECONDS if resume else HOOK_SECONDS, deferred=deferred)
                 except InvalidPending as error:
                     # Hooks that published during this pass relied on us to
                     # deliver their new files before releasing the sender lock.
@@ -169,18 +174,30 @@ class Outbox:
                             return 0
                     # A concurrently enqueued fact is new work, not a retry.
                     continue
+                if deferred:
+                    # A malformed receipt concerns only one operation. Finish
+                    # concurrent publications before releasing the sender lock.
+                    with self.publishing():
+                        if any(path not in deferred for path in self.root.glob("*.json")):
+                            continue
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                        return 75
                 failures += 1
                 if not resume or failures >= 3:
                     return 75
                 time.sleep(2 ** (failures - 1))
 
-    def flush(self):
+    def flush(self, *, timeout=HOOK_SECONDS, deferred=None):
         # A newly linked file is eligible only after its publisher finishes
         # syncing. Release the short publication lock before any socket I/O.
         with self.publishing():
             pending = sorted(self.root.glob("*.json"), key=lambda p: p.lstat().st_mtime_ns)
         invalid = set()
+        if deferred is None:
+            deferred = set()
         for path in pending:
+            if path in deferred:
+                continue
             try:
                 event = json.loads(self.pending_bytes(path))
                 validate(event)
@@ -188,17 +205,29 @@ class Outbox:
                 invalid.add(path)
                 continue
             try:
-                response = request(self.address, dict(event, version=1))
-            except (OSError, json.JSONDecodeError):
+                response = request(self.address, dict(event, version=1), timeout)
+            except (ValueError, RecursionError):
+                deferred.add(path)
+                continue
+            except OSError:
+                deferred.clear()
                 return False
+            if not isinstance(response, dict) or ("error" in response and "result" in response):
+                deferred.add(path)
+                continue
             if "error" in response:
                 error = response["error"]
-                disposition = error.get("message")
-                if disposition not in ("rejected", "review", "register"):
+                disposition = error.get("message") if isinstance(error, dict) else None
+                if disposition in ("retry", "unavailable"):
+                    deferred.clear()
                     return False
+                if disposition not in ("rejected", "review", "register"):
+                    deferred.add(path)
+                    continue
                 reason = error.get("code")
                 if not isinstance(reason, str) or not re.fullmatch(r"[a-z_]{1,64}", reason):
-                    raise ValueError("invalid rejection reason")
+                    deferred.add(path)
+                    continue
                 # Rename in place. Both the original event and the reason
                 # survive interruption, without a separate metadata file.
                 dest = self.root / f"{path.stem}.{disposition}.{reason}.quarantine"
@@ -206,16 +235,21 @@ class Outbox:
                 self.sync(self.root)
                 print(f"agent.ingest: {disposition} ({reason}), retained for review", file=sys.stderr)
                 continue
-            receipt = response.get("result", {}).get("stream", {})
+            result = response.get("result")
+            receipt = result.get("stream") if isinstance(result, dict) else None
             actions = {event["action"]}
             if event["action"] == "request_open":
                 actions.add("request_withdraw")
-            if not (receipt.get("status") == "saved" and receipt.get("log_id") == event["log_id"]
-                    and receipt.get("action") in actions and type(receipt.get("seq")) is int
-                    and receipt["seq"] > 0):
-                return False
+            if not (isinstance(receipt, dict) and receipt.get("status") == "saved" and receipt.get("log_id") == event["log_id"]
+                    and isinstance(receipt.get("action"), str) and receipt["action"] in actions and type(receipt.get("seq")) is int
+                    and 0 < receipt["seq"] < 2**64):
+                deferred.add(path)
+                continue
             path.unlink()
             self.sync(self.root)
+        if deferred:
+            deferred.update(invalid)
+            return False
         if invalid:
             raise InvalidPending(invalid)
         return True
@@ -238,7 +272,14 @@ if __name__ == "__main__":
     if not args.socket:
         parser.error("--socket is required for delivery")
     os.umask(0o077)
-    outbox = Outbox(args.outbox, args.socket)
-    if not args.resume:
-        outbox.put(json.load(sys.stdin))
-    sys.exit(outbox.deliver(resume=args.resume))
+    try:
+        outbox = Outbox(args.outbox, args.socket)
+        if not args.resume:
+            outbox.put(json.load(sys.stdin))
+        sys.exit(outbox.deliver(resume=args.resume))
+    except (ValueError, RecursionError):
+        print("agent.ingest: invalid input or damaged outbox, review required", file=sys.stderr)
+        sys.exit(65)
+    except OSError:
+        print("agent.ingest: storage failure, verify enqueue before retry", file=sys.stderr)
+        sys.exit(75)

@@ -46,8 +46,7 @@ class Sender(unittest.TestCase):
                     self.assertFalse(queue.flush())
                     self.assertEqual(len(list(Path(d).glob("*.json"))), 1)
             with patch.object(sender, "request", return_value={"error": {"message": "rejected"}}):
-                with self.assertRaises(ValueError):
-                    queue.flush()
+                self.assertFalse(queue.flush())
                 self.assertEqual(len(list(Path(d).glob("*.json"))), 1)
 
     def test_private_spool_and_metadata_are_checked_on_reopen(self):
@@ -114,9 +113,8 @@ class Sender(unittest.TestCase):
                 self.assertGreaterEqual(sync.call_count, 3)
             with patch.object(sender.socket, "socket") as connection:
                 client = connection.return_value.__enter__.return_value
-                client.recv.return_value = b'{"id":"journal"}\n'
-                with self.assertRaises(ValueError):
-                    queue.flush()
+                client.recv.return_value = b'{"id":"journal","result":{"stream":{"status":"saved","action":"tool_start","log_id":"a","seq":1}}}\n'
+                self.assertFalse(queue.flush())
                 self.assertTrue(list(queue.root.glob("*.json")))
 
     def test_permanent_errors_are_isolated_with_reason_and_do_not_block_followers(self):
@@ -132,7 +130,7 @@ class Sender(unittest.TestCase):
                     n = int(json.loads(path.read_text())["id"])
                     os.utime(path, (n+1, n+1))
                 seen = []
-                def send(_, params):
+                def send(_, params, timeout):
                     seen.append(params["id"])
                     if params["id"] == "0":
                         return {"error": {"message": action, "code": code}}
@@ -215,8 +213,8 @@ class Sender(unittest.TestCase):
                 locked()
                 return glob(*args)
             flush = box.flush
-            def enqueue():
-                result = flush()
+            def enqueue(**kwargs):
+                result = flush(**kwargs)
                 if not sent:
                     box.put(dict(event, id="next"))
                     sent.append(True)
@@ -234,8 +232,7 @@ class Sender(unittest.TestCase):
             box.put(dict(log_id="a", turn_id="b", id="c", session_id="s", action="completed"))
             for bad in ("untrusted text", 1, "../private"):
                 with patch.object(sender, "request", return_value={"error":{"message":"review","code":bad}}):
-                    with self.assertRaises(ValueError):
-                        box.flush()
+                    self.assertFalse(box.flush())
             with patch.object(sender, "request", return_value={"error":{"message":"review","code":"source_conflict"}}), patch.object(box, "sync", wraps=box.sync) as sync:
                 self.assertTrue(box.flush())
                 sync.assert_called_with(box.root)
@@ -317,7 +314,7 @@ class Sender(unittest.TestCase):
             box.put(event)
             seen = []
 
-            def send(_, params):
+            def send(_, params, timeout):
                 seen.append(params["id"])
                 if len(seen) < 6:
                     box.put(dict(event, id=str(len(seen))))
@@ -349,7 +346,7 @@ class Sender(unittest.TestCase):
                 box.put(event)
                 seen = []
 
-                def send(_, params):
+                def send(_, params, timeout):
                     seen.append(params["id"])
                     if len(seen) == 1:
                         box.put(dict(event, id="next"))
@@ -393,3 +390,71 @@ class Sender(unittest.TestCase):
                 box.put(event)
             self.assertTrue(original.is_file())
             self.assertEqual(json.loads(original.read_bytes()), event)
+
+    def test_resume_allows_slow_complete_receipt(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(sender.socket,"socket") as connection:
+            box = sender.Outbox(d,"/synthetic")
+            event = dict(log_id="a",turn_id="b",id="c",session_id="s",action="completed")
+            box.put(event)
+            key = sender.hashlib.sha256(json.dumps(dict(event, version=1),sort_keys=True).encode()).hexdigest()
+            sock = connection.return_value.__enter__.return_value
+            sock.recv.return_value = json.dumps({"id":key,"result":{"stream":dict(status="saved",log_id="a",action="completed",seq=1)}}).encode()+b"\n"
+            self.assertEqual(box.deliver(resume=True),0)
+            self.assertTrue(4.5 < sock.settimeout.call_args.args[0] <= 5)
+
+    def test_bad_wire_receipt_is_retained_without_blocking_the_next_fact(self):
+        for bad in [ValueError("wrong receipt"), [], {"error":[]}, {"result":None},
+                    {"error":{"message":"review","code":"bad text"}},
+                    {"result":{"stream":{"status":"saved","seq":0}}}]:
+            with tempfile.TemporaryDirectory() as d:
+                box = sender.Outbox(d,"/synthetic")
+                for n in ("old","new"):
+                    box.put(dict(log_id="a",turn_id="b",id=n,session_id="s",action="completed"))
+                for file in box.root.glob("*.json"):
+                    t = 1 if json.loads(file.read_text())["id"] == "old" else 2
+                    os.utime(file, (t,t))
+                good = {"result":{"stream":dict(status="saved",log_id="a",action="completed",seq=1)}}
+                with patch.object(sender,"request",side_effect=[bad,good]):
+                    self.assertEqual(box.deliver(),75)
+                remaining, = Path(d).glob("*.json")
+                self.assertEqual(json.loads(remaining.read_text())["id"],"old")
+
+    def test_damaged_hook_reports_review_without_traceback(self):
+        import subprocess,sys
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d)/"broken.json").write_text("{")
+            result = subprocess.run([sys.executable,sender.__file__,"--socket","/absent","--resume","--outbox",d],capture_output=True)
+            self.assertEqual(result.returncode,65)
+            self.assertNotIn(b"Traceback",result.stderr)
+            self.assertTrue((Path(d)/"broken.json").exists())
+
+    def test_wrong_receipt_does_not_strand_a_concurrent_hook(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = sender.Outbox(d, "/synthetic")
+            event = dict(log_id="a", turn_id="b", id="old", session_id="s", action="completed")
+            box.put(event)
+            seen = []
+            def send(_, params, timeout):
+                seen.append(params["id"])
+                if params["id"] == "old":
+                    box.put(dict(event, id="new"))
+                    self.assertEqual(box.deliver(), 0)
+                    raise ValueError("wrong receipt")
+                return {"result":{"stream":dict(status="saved",log_id="a",action="completed",seq=1)}}
+            with patch.object(sender, "request", side_effect=send):
+                self.assertEqual(box.deliver(), 75)
+            self.assertEqual(seen, ["old","new"])
+            remaining, = box.root.glob("*.json")
+            self.assertEqual(json.loads(remaining.read_text()), event)
+
+    def test_ambiguous_and_out_of_range_receipts_cannot_consume_pending(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = sender.Outbox(d, "/synthetic")
+            box.put(dict(log_id="a",turn_id="b",id="c",session_id="s",action="completed"))
+            valid = dict(status="saved",log_id="a",action="completed",seq=1)
+            for reply in [{"result":{"stream":valid},"error":{"message":"review","code":"conflict"}},
+                          {"result":{"stream":dict(valid,seq=2**64)}},
+                          {"result":{"stream":dict(valid,action=[])}}]:
+                with patch.object(sender, "request", return_value=reply):
+                    self.assertEqual(box.deliver(), 75)
+                    self.assertEqual(len(list(box.root.glob("*.json"))),1)

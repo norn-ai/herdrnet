@@ -661,7 +661,7 @@ Claude 和 Codex 读取新记录后会再次检查写者，通过后才发布。
 
 正文有两个独立的截断标记。`source_truncated` 表示 agy 在 `truncated_fields` 中列出了 `content`，文件只保留了正文前缀。`display_truncated` 表示 Herdr 按 64 KiB 展示上限在 UTF-8 字符边界截断。消费方应分别显示适用的原因。任一标记为真时，`truncated` 为真。
 
-同一会话出现另一个存活的 Claude 登记，或可见的另一进程持有 Codex 文件的可写描述符时，读取暂停并报告 `writer_conflict`。冲突消失后，读取器跳过首次确认无冲突时文件末尾之前的内容，等待新轮次（`waiting_for_clean_turn`）。无法识别的 Claude 助手记录仅隔离当前轮次，原因保留在 `last_turn_issue` 中。
+同一会话出现另一个存活的 Claude 登记，或可见的另一进程持有 Codex 文件的可写描述符时，读取暂停并报告 `writer_conflict`。冲突消失后，已验证的回复和轮末事件会在暂扣条件解除后发出。读取器跳过从上次验证的文件长度到首次确认无冲突时文件末尾之间的记录，包括跨越边界的记录，等待新轮次（`waiting_for_clean_turn`）。无法识别的 Claude 助手记录仅隔离当前轮次，原因保留在 `last_turn_issue` 中。
 
 在 Linux 上，Codex TUI 的前台进程须以可写方式打开用户线程的记录文件。完整的 commentary 和异步通知属于进展，最终回复需要同轮完成记录核对，取消需要同轮中止记录。命令时间可为空，输入标识来自文件。
 

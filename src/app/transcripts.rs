@@ -254,7 +254,7 @@ impl Scan {
             .reader
             .get_or_insert_with(|| Reader::new(&b.cli, &b.session, owner.since));
         if self.contested {
-            reader.resume_after_conflict(end);
+            reader.resume_after_conflict(self.verified_end.unwrap_or(0), end);
             self.contested = false;
         }
         reader.poll_snapshot(&file, end, waiting, background);
@@ -729,6 +729,8 @@ impl App {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[cfg(target_os = "linux")]
+    mod conflict;
     use super::*;
     use crate::{
         agent_resume::AgentSessionRef,

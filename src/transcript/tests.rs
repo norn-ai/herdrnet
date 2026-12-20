@@ -10,13 +10,13 @@ pub(super) fn item(turn: &str, body: Value) -> Value {
         json!({"type":"item_completed","thread_id":"main","turn_id":turn,"completed_at_ms":1100,"item":body}),
     )
 }
-pub(super) fn message(turn: &str, id: &str, phase: &str, text: &str) -> Value {
+pub(crate) fn message(turn: &str, id: &str, phase: &str, text: &str) -> Value {
     item(
         turn,
         json!({"type":"AgentMessage","id":id,"phase":phase,"content":[{"type":"Text","text":text}]}),
     )
 }
-pub(super) fn start(turn: &str) -> Vec<Value> {
+pub(crate) fn start(turn: &str) -> Vec<Value> {
     vec![
         event(json!({"type":"task_started","turn_id":turn,"started_at":1})),
         item(
@@ -25,17 +25,17 @@ pub(super) fn start(turn: &str) -> Vec<Value> {
         ),
     ]
 }
-pub(super) fn codex() -> Vec<Value> {
+pub(crate) fn codex() -> Vec<Value> {
     let mut rows = vec![
         json!({"type":"session_meta","payload":{"id":"main","session_id":"main","source":"cli","thread_source":"user","originator":"codex-tui","cli_version":"0.177.4"}}),
     ];
     rows.extend(start("one"));
     rows
 }
-pub(super) fn complete(turn: &str, text: &str) -> Value {
+pub(crate) fn complete(turn: &str, text: &str) -> Value {
     event(json!({"type":"task_complete","turn_id":turn,"last_agent_message":text}))
 }
-pub(super) fn lines(rows: &[Value]) -> String {
+pub(crate) fn lines(rows: &[Value]) -> String {
     rows.iter().map(|r| format!("{r}\n")).collect()
 }
 pub(super) fn replay(cli: &str, rows: &[Value]) -> Reader {
@@ -174,7 +174,7 @@ fn partial_line_wrong_thread_and_child_do_not_publish() {
     }
 }
 
-pub(super) fn candidate_rows(cli: &str) -> Vec<Value> {
+pub(crate) fn candidate_rows(cli: &str) -> Vec<Value> {
     let mut rows = vec![if cli == "claude" {
         json!({"type":"user","sessionId":"main","uuid":"input","isSidechain":false,"promptSource":"typed","message":{"role":"user","content":"sample"}})
     } else {
@@ -1118,7 +1118,7 @@ fn overlapping_writes_are_not_replayed_when_ownership_recovers() {
             (old, vec![input, answer])
         };
         let mut r = Reader::new(cli, "main", 0);
-        r.resume_after_conflict(lines(&rows).len() as u64 - 1);
+        r.resume_after_conflict(0, lines(&rows).len() as u64 - 1);
         r.poll(Cursor::new(lines(&rows)), false, false);
         assert!(r.events.is_empty());
         assert_eq!(r.paused, Some("waiting_for_clean_turn"));
@@ -1135,20 +1135,22 @@ fn conflict_does_not_bypass_codex_metadata_or_preserve_an_open_turn() {
     let mut rows = codex();
     rows[0]["payload"]["session_id"] = json!("other");
     let mut r = Reader::new("codex", "main", 0);
-    r.resume_after_conflict(lines(&rows).len() as u64);
+    r.resume_after_conflict(0, lines(&rows).len() as u64);
     r.poll(Cursor::new(lines(&rows)), false, false);
     assert_eq!(r.paused, Some("unverified_thread"));
 
     let mut rows = codex();
-    rows.push(message("one", "a", "final_answer", "private"));
+    rows.push(message("one", "a", "final_answer", "trusted"));
     let mut r = replay("codex", &rows);
     assert!(r.pending.is_some());
-    r.resume_after_conflict(lines(&rows).len() as u64);
+    r.resume_after_conflict(r.offset, lines(&rows).len() as u64);
     rows.push(event(
-        json!({"type":"task_complete","turn_id":"one","last_agent_message":"private"}),
+        json!({"type":"task_complete","turn_id":"one","last_agent_message":"trusted"}),
     ));
     r.poll(Cursor::new(lines(&rows)), false, false);
-    assert!(r.events.is_empty());
+    assert_eq!(r.events.len(), 1);
+    assert_eq!(r.events[0]["phase"], "progress");
+    assert_eq!(r.events[0]["text"], "trusted");
     assert!(r.pending.is_none());
     assert_eq!(r.paused, Some("waiting_for_clean_turn"));
 }
@@ -1280,4 +1282,86 @@ fn resumed_claude_verifies_history_without_starting_or_replaying_a_turn() {
         assert!(!reader.format_verified, "{key}");
         assert!(reader.readiness().is_some(), "{key}");
     }
+}
+
+#[test]
+fn split_row_at_the_verified_boundary_cannot_hide_a_complete_final() {
+    let mut rows = codex();
+    rows.extend([
+        message("one", "trusted", "final_answer", "verified"),
+        complete("one", "verified"),
+    ]);
+    let first = lines(&rows);
+    let mut other = start("other");
+    other.push(message("other", "bad", "commentary", "private"));
+    for tail in [lines(&other), "malformed split row\n".to_owned()] {
+        for growth in [0, tail.len() - 3] {
+            let mut r = Reader::new("codex", "main", 0);
+            let prefix = format!("{first}{}", &tail[..3]);
+            r.poll(Cursor::new(&prefix), true, false);
+            let bound = prefix.len() as u64;
+            r.resume_after_conflict(bound, bound + growth as u64);
+            r.poll(
+                Cursor::new(format!("{first}{}", &tail[..3 + growth])),
+                false,
+                false,
+            );
+            assert_eq!(r.events.len(), 2);
+            assert_eq!(r.events[0]["text"], "verified");
+            assert_eq!(r.events[1]["type"], "turn.ended");
+            let mut next = start("fresh");
+            next.push(message("fresh", "new", "commentary", "clean"));
+            r.poll(
+                Cursor::new(format!("{first}{tail}{}", lines(&next))),
+                false,
+                false,
+            );
+            assert_eq!(r.events.len(), 3);
+            assert_eq!(r.events[2]["text"], "clean");
+        }
+    }
+}
+
+#[test]
+fn repeated_conflicts_keep_disjoint_verified_turns_and_skip_split_records() {
+    let mut r = Reader::new("codex", "main", 0);
+    let mut rows = codex();
+    rows.push(message("one", "a", "final_answer", "first"));
+    rows.push(complete("one", "first"));
+    r.poll(Cursor::new(lines(&rows)), true, false);
+    for (bad, good) in [("other1", "second"), ("other2", "third")] {
+        let bound = lines(&rows).len() as u64;
+        rows.extend(start(bad));
+        rows.push(message(bad, "bad", "commentary", "private"));
+        r.resume_after_conflict(bound, lines(&rows).len() as u64);
+        rows.extend(start(good));
+        rows.push(message(good, "ok", "final_answer", good));
+        rows.push(complete(good, good));
+        r.poll(Cursor::new(lines(&rows)), true, false);
+        assert!(r.events.is_empty());
+    }
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert_eq!(r.events.len(), 6);
+    assert_eq!(r.events[0]["text"], "first");
+    assert_eq!(r.events[2]["text"], "second");
+    assert_eq!(r.events[4]["text"], "third");
+
+    let mut r = Reader::new("codex", "main", 0);
+    let mut rows = codex();
+    let prefix = lines(&rows);
+    r.poll(Cursor::new(&prefix), false, false);
+    let bound = prefix.len() as u64;
+    r.resume_after_conflict(bound, bound + 2);
+    r.poll(Cursor::new(format!("{prefix}{{\"")), false, false);
+    rows.extend(start("shared"));
+    rows.push(message("shared", "bad", "commentary", "private"));
+    let clean = lines(&rows).len() as u64;
+    r.resume_after_conflict(clean, clean);
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert!(r.events.is_empty());
+    for i in 0..100 {
+        r.resume_after_conflict(clean + 2 * i, clean + 2 * i + 1);
+    }
+    assert_eq!(r.gaps.len(), MAX_EVENTS);
+    assert_eq!(r.gaps.back().unwrap().1, clean + 199);
 }

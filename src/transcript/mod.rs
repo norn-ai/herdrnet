@@ -10,7 +10,7 @@ mod codex;
 #[cfg(test)]
 mod privacy_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 const MAX_LINE: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_EVENTS: usize = 32;
@@ -54,6 +54,7 @@ pub(crate) fn recovery(reason: &str) -> &'static str {
 }
 
 #[derive(Default, Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct TurnIssues {
     pub count: u64,
     pub last_reason: Option<&'static str>,
@@ -61,6 +62,7 @@ pub(crate) struct TurnIssues {
 }
 
 #[derive(Clone, Default)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Reader {
     cli: String,
     session: String,
@@ -81,6 +83,7 @@ pub(crate) struct Reader {
     pending: Option<Value>,
     end: Option<Value>,
     exit_limit: Option<u64>,
+    gaps: VecDeque<(u64, u64)>,
     skip_before: u64,
     exited: bool,
     stuck: bool,
@@ -143,13 +146,34 @@ impl Reader {
         }
     }
 
-    // No record from a shared interval can be attributed to this pane.
-    // Keep the original cursor and sequence, but require a fresh turn after
-    // the first uncontested EOF. This also excludes a split record.
-    pub(crate) fn resume_after_conflict(&mut self, end: u64) {
-        self.skip_before = end;
-        self.events.clear();
+    // A held task end or scan budget may leave the cursor behind the
+    // verified length. Consume that prefix before isolating the disputed tail.
+    pub(crate) fn resume_after_conflict(&mut self, verified_end: u64, end: u64) {
+        // Keep a previous split-line exclusion in force even if another
+        // writer arrives before the reader has caught up. Bound the backlog
+        // like the event queue and quarantine excess intervals together.
+        let full = self.gaps.len() == MAX_EVENTS;
+        if let Some((_, until)) = self.gaps.back_mut() {
+            if full || *until >= verified_end {
+                *until = (*until).max(end);
+                return;
+            }
+        }
+        self.gaps.push_back((verified_end, end));
+    }
+
+    // Return false when the caller must keep the verified end on hold.
+    fn enter_gap(&mut self, held: bool) -> bool {
+        if held && self.end.is_some() {
+            return false;
+        }
+        self.skip_before = self.gaps.pop_front().expect("known conflict interval").1;
+        // Neither an untrusted completion nor a later clean turn can settle
+        // an incomplete turn. Use the same progress rule as a bounded exit.
+        self.finish();
+        self.publish_pending_progress();
         self.isolate_turn("waiting_for_clean_turn");
+        true
     }
 
     fn isolate_turn(&mut self, reason: &'static str) {
@@ -204,7 +228,20 @@ impl Reader {
             .map_err(|_| "read_failed")?;
         let mut buf = Vec::new();
         let begin = self.offset;
-        while self.offset < len {
+        loop {
+            if self
+                .gaps
+                .front()
+                .is_some_and(|&(limit, _)| self.offset >= limit)
+            {
+                if !self.enter_gap(waiting || background) {
+                    return Ok(());
+                }
+                continue;
+            }
+            if self.offset == len {
+                break;
+            }
             if self.offset - begin >= MAX_LINE {
                 return Ok(());
             }
@@ -214,6 +251,14 @@ impl Reader {
                 .take(MAX_LINE.min(len - self.offset))
                 .read_until(b'\n', &mut buf)
                 .map_err(|_| "read_failed")?;
+            // A line straddling the boundary belongs to the gap in full.
+            while self.gaps.front().is_some_and(|&(limit, _)| {
+                self.offset + n as u64 > limit || buf.last() != Some(&b'\n')
+            }) {
+                if !self.enter_gap(waiting || background) {
+                    return Ok(());
+                }
+            }
             if n as u64 >= MAX_LINE {
                 return Err("oversized_record");
             }

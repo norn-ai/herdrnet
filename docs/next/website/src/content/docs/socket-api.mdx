@@ -1011,7 +1011,7 @@ Claude and Codex stage new records until a fresh post-read writer check passes. 
 
 Reply text has two independent flags. `source_truncated` means agy listed `content` in `truncated_fields`. Only the stored prefix is available. `display_truncated` means Herdr limited the text to 64 KiB at a UTF-8 character boundary. Show each applicable reason. `truncated` is true if either flag is true.
 
-Another live Claude registration for the same session or another visible process holding the Codex file open for writing causes `writer_conflict`. After the conflict clears, the reader skips through the first uncontested file end and waits for a new turn (`waiting_for_clean_turn`). Unknown Claude assistant formats isolate the current turn and are reported in `last_turn_issue`.
+Another live Claude registration for the same session or another visible process holding the Codex file open for writing causes `writer_conflict`. After the conflict clears, verified replies and turn ends remain eligible for delivery once holds clear. The reader skips records overlapping the interval from the last verified length to the first uncontested file end and waits for a new turn (`waiting_for_clean_turn`). Unknown Claude assistant formats isolate the current turn and are reported in `last_turn_issue`.
 
 On Linux, Codex TUI requires a writable transcript descriptor for the user thread. Complete commentary and async notifications are progress. A final needs a matching task completion. Cancellation requires a same-turn abort. Command times can be null. Input IDs come from the file.
 

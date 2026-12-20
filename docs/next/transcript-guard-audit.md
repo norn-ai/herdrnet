@@ -649,9 +649,15 @@ python3 -B -m unittest -v scripts.test_agent_event_sender
 
 Use the commands above on clean sources before and after each batch. For each Rust mutation replace the three filters with the witness name. For W22 run both `typed_ingress_rejects_free_text` and `managed_pty_recovers_offline`. Each Python mutation runs all four sender tests. The unmodified suite and the targeted mutation runs are separate checks.
 
-All 108 Rust mutations and 23 Python mutations were detected. Each of nine independent Rust copies passed 29 clean tests before and after the batch. The four sender tests also passed before and after mutation. Five additional probes for D19, D21, D22, D30 and N3 selected more direct witnesses and count only once per row. In D22 replace `AND reader=?` in the cursor lookup with `AND ? IS NOT NULL`. In D30 replace `WHERE e.log=?` in the event query with `WHERE ? IS NOT NULL`. Keeping the parameter bound makes both mutations reach the read. D22 allows an unknown reader and D30 returns foreign events in an otherwise empty log.
+All 108 Rust mutations and 23 Python mutations were detected. Each of nine independent Rust copies passed 29 clean tests before and after the batch. The four sender tests also passed before and after mutation.
+
+For each of the six disputed rows, run both candidate witnesses in the same full test binary with one mutation. All nine distinct tests passed on unmodified sources before and after this repeat. The table retains the original detecting tests for D19, D21 and N3. Only W22, D22 and D30 needed replacement witnesses. Additional detections below count once per mutation.
+
+In D22 replace `AND reader=?` in the cursor lookup with `AND ? IS NOT NULL`. In D30 replace `WHERE e.log=?` in the event query with `WHERE ? IS NOT NULL`. Keeping the parameter bound makes both mutations reach the read. D22 allows an unknown reader and D30 returns foreign events in an otherwise empty log. The old tests (`out_of_order_and_cross_log_cursors_never_allow_reclamation` for D22 and `only_whole_segments_can_be_reclaimed` for D30) pass with these omissions. Earlier probes used inequality in place of equality. Those substitutions instead rejected the current reader with `unknown_reader` or hid the current log with `journal_gap`. They do not demonstrate detection of a missing isolation check.
 
 Both original witnesses also detected D19 and D21 on the full target. The two runs for each ID used byte-identical production changes at `10501bd0`. The additional tests localize the cause. In D19 replace the final `tx.commit()?;` in `Store::commit` with `drop(tx);`. The original tamper test updates zero rows and fails at `store_tests.rs:244` because the empty stream produces no gap. The replay test fails earlier in the logical sequence at line 53 with checkpoint `(0, null)` instead of revision 1 and offset 999. In D21 change only `WHERE log=?` to `WHERE log!=?` in the high-water update. The original abort test fails at line 125 after deleting sequence 2 because the high-water mark stayed zero. The replay test observes 0 instead of 600 at line 55. Both original failures follow from the respective mutation. Neither is an unrelated SQL execution error.
+
+For N3 replace only the native item ID in the file key with JSON null. The original `checkpoint_detects_rewrite_truncation_and_foreign_owners` fails on its first valid agy batch at `tests.rs:252`. Distinct facts now share a key and yield `source_conflict`. The additional `file_keys_follow_native_identity_and_reject_reattribution` fails directly on equal keys at line 584. Both detect the same omission.
 
 W22 illustrates a separate mutation error. The original probe substituted a row-returning `SELECT` in `execute`. This produced `journal_invalid` during request creation and failed the typed ingress test for an unrelated reason. For W22 remove the complete `tx.execute("INSERT INTO pending VALUES(?,?,?)", params![log, id, body])?;` statement. Leave the event, receipt and withdrawal paths unchanged. The typed ingress test supplies the disconnect explicitly. The PTY test requires the worker to discover the pending request after reopening and append its withdrawal. With the insertion removed, the typed test passed and the PTY test read 601 instead of 602 at `worker.rs:764`.
 
@@ -677,9 +683,9 @@ A detection identifies a test that distinguishes a mutation. Its failure mode ma
 | D16 | Allow acknowledgment regression | `out_of_order_and_cross_log_cursors_never_allow_reclamation` |
 | D17 | Use fastest reader for reclamation | `replay_after_disconnect_is_exact_even_after_ack_loss` |
 | D18 | Permit future checkpoint revision | `wrong_future_revision_cannot_skip_a_page` |
-| D19 | Drop transaction instead of committing | `missing_database_or_a_modified_record_is_never_served`, `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| D19 | Drop transaction instead of committing | `missing_database_or_a_modified_record_is_never_served` |
 | D20 | Forget delivered high water | `only_whole_segments_can_be_reclaimed` |
-| D21 | Update the wrong stream head | `transaction_abort_never_advances_checkpoint_or_receipt`, `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| D21 | Update the wrong stream head | `transaction_abort_never_advances_checkpoint_or_receipt` |
 | D22 | Remove reader isolation in the cursor lookup | `replay_after_disconnect_is_exact_even_after_ack_loss` |
 | D23 | Replace existing binding | `replay_after_disconnect_is_exact_even_after_ack_loss` |
 | D25 | Ignore effective uid | `foreign_owner_is_rejected_even_with_private_modes` |
@@ -755,7 +761,7 @@ A detection identifies a test that distinguishes a mutation. Its failure mode ma
 | X12 | Consume before takeover baseline | `managed_pty_recovers_offline_and_reopens_exclusively` |
 | N1 | Add mutable turn to non-Codex source identity | `file_keys_follow_native_identity_and_reject_reattribution` |
 | N2 | Drop Codex turn ID | `file_keys_follow_native_identity_and_reject_reattribution` |
-| N3 | Drop native item ID | `file_keys_follow_native_identity_and_reject_reattribution` |
+| N3 | Drop native item ID | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
 | N4 | Drop Claude block index | `file_keys_follow_native_identity_and_reject_reattribution` |
 | N5 | Keep volatile fields in the canonical record | `file_keys_follow_native_identity_and_reject_reattribution` |
 | S1 | Accept unsupported action | `test_private_spool_and_metadata_are_checked_on_reopen` |

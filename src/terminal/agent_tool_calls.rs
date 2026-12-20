@@ -36,10 +36,22 @@ pub struct AgentToolCallReport {
     pub failed: bool,
 }
 
+/// Receipt time is not a tool execution timestamp. Keep hook evidence
+/// separate so the legacy buffer can still synthesize starts for old clients.
+#[derive(Debug, Clone)]
+struct Observation {
+    session: String,
+    id: String,
+    phase: AgentToolCallPhase,
+    observed_at_ms: i64,
+    failed: bool,
+}
+
 /// The most recent tool call events of one agent terminal, oldest first.
 #[derive(Debug, Clone, Default)]
 pub struct AgentToolCalls {
     events: VecDeque<AgentToolCallEvent>,
+    observations: VecDeque<Observation>,
 }
 
 impl AgentToolCalls {
@@ -51,6 +63,23 @@ impl AgentToolCalls {
     /// it, so every retained end follows a start of its call; the returned seq
     /// is then the end's. Each recorded event consumes one seq.
     pub fn record(&mut self, report: AgentToolCallReport, next_seq: &mut u64) -> Option<u64> {
+        if !report.tool_call_id.is_empty()
+            && !report.tool_name.is_empty()
+            && report.tool_call_id.len() <= MAX_AGENT_TOOL_CALL_TEXT_CHARS
+        {
+            if let Some(session) = &report.agent_session_id {
+                if self.observations.len() == MAX_AGENT_TOOL_CALL_EVENTS {
+                    self.observations.pop_front();
+                }
+                self.observations.push_back(Observation {
+                    session: session.clone(),
+                    id: report.tool_call_id.clone(),
+                    phase: report.phase,
+                    observed_at_ms: crate::wall_clock::now_unix_ms(),
+                    failed: report.failed && report.phase == AgentToolCallPhase::End,
+                });
+            }
+        }
         let tool_call_id = capped(report.tool_call_id);
         let tool_name = capped(report.tool_name);
         if tool_call_id.is_empty() || tool_name.is_empty() {
@@ -119,7 +148,30 @@ impl AgentToolCalls {
             .filter(move |event| after_seq.is_none_or(|after_seq| event.seq > after_seq))
     }
 
+    pub(crate) fn evidence(&self, session: &str, id: &str) -> serde_json::Value {
+        let mut start = None;
+        let mut end = None;
+        let mut failed = false;
+        for obs in self
+            .observations
+            .iter()
+            .filter(|o| o.session == session && o.id == id)
+        {
+            match obs.phase {
+                AgentToolCallPhase::Start => {
+                    start.get_or_insert(obs.observed_at_ms);
+                }
+                AgentToolCallPhase::End => {
+                    end.get_or_insert(obs.observed_at_ms);
+                    failed |= obs.failed;
+                }
+            }
+        }
+        serde_json::json!({"start_observed_at_ms":start,"end_observed_at_ms":end,"result":if failed{"failed"}else{"unknown"}})
+    }
+
     pub fn clear(&mut self) {
+        self.observations.clear();
         self.events.clear();
     }
 }
@@ -146,6 +198,31 @@ mod tests {
             title: Some(format!("run {tool_call_id}")),
             failed: false,
         }
+    }
+
+    #[test]
+    fn transcript_hook_evidence_excludes_synthetic_starts_and_unrelated_ids() {
+        let mut calls = AgentToolCalls::default();
+        let mut seq = 0;
+        for cli in ["agy", "codex", "claude"] {
+            let mut e = end(cli);
+            e.agent_session_id = Some("main".into());
+            e.failed = cli == "claude";
+            calls.record(e, &mut seq);
+            let facts = calls.evidence("main", cli);
+            assert!(facts["start_observed_at_ms"].is_null());
+            assert!(facts["end_observed_at_ms"].is_number());
+            assert_eq!(
+                facts["result"],
+                if cli == "claude" { "failed" } else { "unknown" }
+            );
+            assert!(calls.evidence("other", cli)["end_observed_at_ms"].is_null());
+            let mut late = start(cli);
+            late.agent_session_id = Some("main".into());
+            assert_eq!(calls.record(late, &mut seq), None);
+            assert!(calls.evidence("main", cli)["start_observed_at_ms"].is_number());
+        }
+        assert_eq!(seq, 6);
     }
 
     fn start(tool_call_id: &str) -> AgentToolCallReport {

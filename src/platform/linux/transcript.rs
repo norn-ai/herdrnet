@@ -714,6 +714,39 @@ mod tests {
     }
 
     #[test]
+    fn agy_ambiguous_values_cannot_hide_launch_modes() {
+        let interactive =
+            |args: &str| interactive_agy(format!("agy\0{}\0", args.replace(' ', "\0")).as_bytes());
+        for prefix in ["-", "--"] {
+            for value in ["0", "f", "F", "false", "False", "FALSE"] {
+                // Go boolean flags only consume a value after '='.
+                for mode in ["hub", "remote-agent"] {
+                    let arg = format!("{prefix}{mode} {value}");
+                    assert!(!interactive(&arg), "{arg}");
+                }
+                // Print aliases take a string, even when it looks boolean.
+                for mode in ["p", "print", "prompt"] {
+                    let arg = format!("{prefix}{mode}={value}");
+                    assert!(!interactive(&arg), "{arg}");
+                }
+            }
+        }
+        // An option value can itself look like a flag. Never consume or
+        // skip the next word on that basis, even for interactive prompts.
+        for arg in [
+            "--model --conversation acp",
+            "-i -p",
+            "--future -x agentview",
+        ] {
+            assert!(!interactive(arg), "{arg}");
+        }
+        assert!(interactive("-i -ordinary"));
+        assert!(interactive("--remote-control"));
+        assert!(interactive("--remote-control=true"));
+        assert!(!interactive("remote-control"));
+    }
+
+    #[test]
     fn agy_mode_must_be_a_verified_interactive_launch() {
         for argv in [
             b"agy\0".as_slice(),

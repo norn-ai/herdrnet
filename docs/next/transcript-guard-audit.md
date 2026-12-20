@@ -504,3 +504,16 @@ All 67 changes below failed a regression test. Run the unchanged tests first, th
 | A37–A55 | Omit each of the 19 initial names individually in R10–R28 order | `agy_go_flags_distinguish_modes_values_and_subcommands` |
 
 The first oversized example also cut off a line, so the newline check masked a missing size check. A valid list padded with blank lines isolates A15.
+
+### agy flag value boundaries
+
+All 11 additional mutations failed `agy_ambiguous_values_cannot_hide_launch_modes`. The unchanged reader passed. B11 reintroduced the earlier parser in an isolated build to reproduce the original condition after removal of the value table.
+
+| Local IDs | Independent changes in order |
+| --- | --- |
+| B1–B2 | Treat a separate false word as disabling hub or remote-agent |
+| B3–B5 | Accept boolean false spellings as disabling p, print or prompt |
+| B6 | Reinterpret a dash-prefixed model value as a conversation flag and consume the following acp |
+| B7 | Consume the ambiguous -p after -i without checking it |
+| B8–B10 | Reject --remote-control, allow the standalone remote-control command, reject --remote-control=true |
+| B11 | Restore the old arity parser and refuse dash-prefixed values. The assertion for `--model --conversation acp` fails |

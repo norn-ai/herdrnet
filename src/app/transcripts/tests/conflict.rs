@@ -201,7 +201,7 @@ fn agy_exit_rechecks_presence_after_reading_a_new_tail() {
     fs::create_dir_all(&dir).unwrap();
     let path_lock = dir.join("main.lock");
     fs::write(&path_lock, "").unwrap();
-    for conflict in [false, true] {
+    for (conflict, grow) in [(false, true), (true, true), (true, false)] {
         let feed = checking_feed("agy");
         let (_, owner, file, path, _) = codex_snapshot();
         let rows = candidate_rows("agy");
@@ -245,16 +245,22 @@ fn agy_exit_rechecks_presence_after_reading_a_new_tail() {
             );
         }
         assert_eq!(stale.verify("agy", "main", owner), Ok(()));
-        append(&path, &lines(&rows[1..]));
+        // With no growth there is no post-read check to mask a missing
+        // precheck. The competing lock must still appear on exited.
+        let current = platform::WriterChecks::default();
+        if grow {
+            append(&path, &lines(&rows[1..]));
+        }
         fs::remove_file(path).unwrap();
-        scan.drain(&feed.binding, &stale).unwrap();
+        scan.drain(&feed.binding, if grow { &stale } else { &current })
+            .unwrap();
         let events = scan.reader.unwrap().events;
         let exit = events.back().unwrap();
         assert_eq!(exit["drain_complete"], true);
         if conflict {
             assert_eq!(events.len(), 1);
             assert_eq!(exit["writer_issue"], "writer_conflict");
-            assert_eq!(exit["tail_excluded"], true);
+            assert_eq!(exit["tail_excluded"], grow);
             assert_eq!(exit["drain_limit_bytes"], prefix.len());
         } else {
             assert_eq!(events.len(), 5);

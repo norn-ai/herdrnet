@@ -490,6 +490,8 @@ All 67 changes below failed a regression test. Run the unchanged tests first, th
 
 ### agy command detection and refresh
 
+A5 records a former expectation. The double-dash checks below supersede it because a value-taking flag can consume `--`.
+
 | Local IDs | Independent changes in order | Failing test |
 | --- | --- | --- |
 | A1–A5 | Skip bare names, skip inline values, stop at the terminator, stop on a positional word, treat literal flags after the terminator as modes | `agy_go_flags_distinguish_modes_values_and_subcommands` |
@@ -533,3 +535,16 @@ All 22 single changes below compiled and failed assertions. H1–H18 bypassed ju
 Production workers share both caches. Unit tests scope both to the test thread. The second thread starts with the original capability list and probes the same launcher independently. The registration test still compares the entire capability response before registration and after removal.
 
 The prior same-process parallel run failed five times in six attempts when the agy fixture changed the registration response. After isolation, all six runs passed all 142 selected tests. A separate 12-thread stress run of 11 tests covering agy help, path checks, registration and concurrent forks passed 30 consecutive times. The nextest commands above also passed.
+
+### agy double dash, help timeout and exit precheck
+
+The original parser failed both the corrected literal `-- --print` assertion and the new `--log-file -- --print hello` case. The updated baseline passed. Each mutation below compiled and failed a test assertion.
+
+| Local IDs | Independent changes | Failing test |
+| --- | --- | --- |
+| D1 | Skip the agy precheck on retirement. With a competing presence lock and unchanged length, the exit loses `writer_issue` | `agy_exit_rechecks_presence_after_reading_a_new_tail` |
+| D2 | Remove `kill_on_drop`. A timed-out launcher keeps its exclusive lock | `agy_help_timeout_kills_the_stalled_launcher` |
+| D3 | Remove the two-second timeout. The stalled launcher eventually returns valid help | `agy_help_timeout_kills_the_stalled_launcher` |
+| D4–D8 | Ignore a following --p, --print, --prompt, --hub or --remote-agent after a literal double dash, one at a time | `agy_double_dash_cannot_hide_noninteractive_modes` |
+
+The Linux timeout fixture uses `flock` on a private file and replaces the launcher with a six-second sleep after emitting valid help. Verify the timeout and then allow one second for the killed process to release the lock. A successful early return, a stalled probe without cancellation and a surviving child have separate observable outcomes.

@@ -1164,3 +1164,37 @@ fn agy_help_rejects_failed_or_oversized_probes() {
         fs::rename(&path, path.with_extension(i.to_string())).unwrap();
     }
 }
+
+#[test]
+fn agy_help_timeout_kills_the_stalled_launcher() {
+    use std::time::{Duration, Instant};
+    let home = Home::new();
+    // Emit valid help first. Without the timeout this would succeed after
+    // six seconds. The launcher itself holds the lock, even after exec.
+    home.install_agy_script(
+        "",
+        r#"exec 9>"$0.lock"
+flock -x 9 || exit 1
+echo ready > "$0.ready"
+exec sleep 6"#,
+    );
+    let start = Instant::now();
+    let result = agy_help::refresh(&home.0, std::process::id());
+    let elapsed = start.elapsed();
+    assert!(home.path(".local/bin/agy.ready").exists());
+    assert_eq!(result, None);
+    assert!(
+        (Duration::from_secs(2)..Duration::from_secs(5)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+    // Sending SIGKILL and releasing the lock need not be synchronous.
+    let lock = File::open(home.path(".local/bin/agy.lock")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while let Err(err) = lock.try_lock() {
+        assert!(
+            Instant::now() < deadline,
+            "launcher survived timeout: {err}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

@@ -103,7 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | 窗格 | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_agent_reply`、`pane.report_agent_tool_call`、`pane.report_agent_request`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.set_remote_answers`、`pane.close`、`pane.wait_for_output` |
 | 弹窗 | `popup.close` |
 | 布局 | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| 智能体 | `agent.list`、`agent.list_network`、`agent.get`、`agent.events.info`、`agent.events.register`、`agent.events.unregister`、`agent.events.read`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
+| 智能体 | `agent.list`、`agent.list_network`、`agent.get`、`agent.events.info`、`agent.events.open`、`agent.events`、`agent.ack`、`agent.ingest`、`agent.events.register`、`agent.events.unregister`、`agent.events.read`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
 | 事件 | `events.subscribe`、`events.wait` |
 | 集成 | `integration.install`、`integration.uninstall` |
 | 插件 | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -634,6 +634,31 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 短期元数据用 `ttl_ms`。取值必须在 `1` 到 `86400000` 毫秒之间。想让元数据保留到被替换、清除或窗格或工作区关闭时,省略 `ttl_ms`。展示字段继续按来源过期;该次调用更新的每个令牌都有独立期限。令牌元数据不会在服务器重启后恢复。
 
 钩子可能乱序发送更新时,使用 `seq`。对同一 `source`,序号小于等于最后接受序号的上报会被 API 接受,但被窗格状态忽略。每个窗格或工作区在其生命周期内最多接受来自 32 个不同来源的带序号令牌上报;清除或过期不会释放这些来源名额。
+
+### 持久智能体事件
+
+在 Linux 本地服务上查询 `agent.events.info`，核对第 2 代的 `durable_accept`、`continuous_replay`、`ack`、`handoff`。恢复前检查 `journal.error` 和 `journal.streams` 中对应的实例。上述能力仅覆盖显式登记的持久日志。下方实时缓存仍在内存中。端到端集成完成前 `ready` 保持 false。
+
+```json
+{"id":"start","method":"agent.events.open","params":{"target":"w1:p1","instance":"run-7","session_id":"session-7","reader":"adapter","start":"process"}}
+```
+
+```json
+{"id":"next","method":"agent.events","params":{"log_id":"log-from-open","reader":"adapter","after_seq":0}}
+```
+
+```json
+{"id":"commit","method":"agent.ack","params":{"log_id":"log-from-open","reader":"adapter","through":12}}
+```
+
+```json
+{"id":"phase","method":"agent.ingest","params":{"version":1,"log_id":"log-from-open","session_id":"session-7","turn_id":"turn-1","id":"call-1","action":"tool_start"}}
+```
+
+1. 用稳定的实例名、读者名和预期原生会话 ID 调用 `agent.events.open`。首条输入前用 `process`，接管时用 `takeover` 排除已有字节并等待新轮次。在途工作另行登记。`result.stream` 原子快照包含 `binding`、`log_id`、`ack`、`floor`、`last_seq`。重开须保持绑定一致。用这里的实例日志 ID 替换示例占位值。能力查询中的 ID 标识整个数据库。
+2. 用本地最后提交的位置调用 `agent.events`，省略 `after_seq` 时从服务端确认位置开始。核对 `log_id`、前驱位置和 `events` 中连续的 `seq`。每项带 `source_id` 和 `event`。读到快照边界后沿同一日志继续，每页最多 64 条。遇到 `cursor_expired`、`cursor_not_delivered`、`journal_gap` 或身份改变，停止推进并核对。来源缺口用 `gap_from_byte` 标明起点，上界未知。
+3. 在本地一次提交事件和游标，再用 `agent.ack` 确认该页的 `through`。确认丢失可重发。读者不能超过已提供的连续位置。全部登记读者确认后才可回收每 256 条组成的完整日志段。新读者从保留下界开始。
+4. 仅在支持 `ingest.version` 1 且有私有持久发件箱时使用 `agent.ingest`。发送前先保存稳定标识和动作阶段。超时或收到 `retry` 时按原值重试，收到 `rejected` 则保留待查。须核对 `result.stream.status` 为 `saved`、日志与动作匹配且 `seq` 为正数。旧 hook 的成功响应不能充当回执。可用阶段为 `tool_start`、`tool_success`、`tool_failure`、`completed`、`cancelled`、`request_open`、`request_withdraw`。请求两阶段都要原始数字 `request_id`，等待连接消失后重报打开只会得到撤回。完成记录仅作证据，公开正文一律来自已核验的文件。
 
 ### 实时记录事件
 

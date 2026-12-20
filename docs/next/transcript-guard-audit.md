@@ -628,3 +628,134 @@ The Linux baseline passed. Apply each mutation alone and run `cargo nextest run 
 | --- | --- | --- |
 | K1 | Drop the contested alternative when the verified length is unchanged | `pressure_recovers_unchanged_boundary_before_clean_growth` |
 | K2 | Bypass the live agy exemption and use exit verification on growth | `agy_pressure_uses_the_live_lock_without_an_exit_scan` |
+
+## Durable journal and sender
+
+The Linux baseline passed. The following 122 independent changes each failed at least one named test. Including K1 and K2 above gives 124 checks for this round. Numbers with no row are omitted deliberately. Duplicate probes and a redundant SQL conflict policy after exact receipt lookup do not count.
+
+Apply one change at a time to a disposable copy. Run `cargo nextest run --locked --bin herdr -E 'test(transcripts::durable)'` and `python3 -m unittest scripts.test_agent_event_sender` for the sender. The mutation runs used isolated test builds of the affected Rust modules with synthetic platform fixtures, and fresh Python modules. Transport stubs in the isolated builds exercise journal behavior. The unmodified repository suite covers real response encoding and the local method dispatch contracts.
+
+| ID | Mutation | Witness |
+| --- | --- | --- |
+| D1 | Allow group or other permissions | `private_files_and_missing_or_changed_databases_fail_closed` |
+| D2 | Accept multiple hard links | `private_files_and_missing_or_changed_databases_fail_closed` |
+| D3 | Skip directory type | `private_files_and_missing_or_changed_databases_fail_closed` |
+| D4 | Remove exclusive writer lock | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| D5 | Accept foreign schema | `private_files_and_missing_or_changed_databases_fail_closed` |
+| D6 | Ignore changed instance binding | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| D7 | Allow empty identity | `out_of_order_and_cross_log_cursors_never_allow_reclamation` |
+| D8 | Write through a source conflict | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| D9 | Ignore digest mismatch | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| D10 | Return high water instead of original sequence | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| D11 | Read below floor | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| D12 | Read past offered position | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| D13 | Accept a sequence jump | `out_of_order_and_cross_log_cursors_never_allow_reclamation` |
+| D14 | Accept missing tail | `transaction_abort_never_advances_checkpoint_or_receipt` |
+| D15 | Acknowledge unseen events | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| D16 | Allow acknowledgment regression | `out_of_order_and_cross_log_cursors_never_allow_reclamation` |
+| D17 | Use fastest reader for reclamation | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| D18 | Permit future checkpoint revision | `wrong_future_revision_cannot_skip_a_page` |
+| D19 | Drop transaction instead of committing | `missing_database_or_a_modified_record_is_never_served` |
+| D20 | Forget delivered high water | `only_whole_segments_can_be_reclaimed` |
+| D21 | Update the wrong stream head | `transaction_abort_never_advances_checkpoint_or_receipt` |
+| D22 | Use another reader's cursor | `out_of_order_and_cross_log_cursors_never_allow_reclamation` |
+| D23 | Replace existing binding | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| D25 | Ignore effective uid | `foreign_owner_is_rejected_even_with_private_modes` |
+| D26 | Allow a non-regular database | `only_whole_segments_can_be_reclaimed` |
+| D27 | Allow stale checkpoint revision | `transaction_abort_never_advances_checkpoint_or_receipt` |
+| D28 | Return success on conflicting source | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| D29 | Reclaim partial segments | `only_whole_segments_can_be_reclaimed` |
+| D30 | Read another log's events | `only_whole_segments_can_be_reclaimed` |
+| D31 | Skip body versus receipt digest | `missing_database_or_a_modified_record_is_never_served` |
+| D32 | Ignore pinned device and inode | `home_alias_works_but_a_replaced_database_does_not` |
+| D33 | Skip database check on registration | `home_alias_works_but_a_replaced_database_does_not` |
+| D34 | Skip database check on append | `home_alias_works_but_a_replaced_database_does_not` |
+| D35 | Skip database check on replay | `home_alias_works_but_a_replaced_database_does_not` |
+| D36 | Skip database check on acknowledgment | `home_alias_works_but_a_replaced_database_does_not` |
+| D37 | Pass an unresolved home alias to SQLite | `home_alias_works_but_a_replaced_database_does_not` |
+| L1 | Publish before native confirmation | `restored_first_turn_survives_two_missing_reports_and_every_commit_boundary` |
+| L2 | Ignore open descriptor device and inode | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
+| L3 | Allow replacement owner | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
+| L4 | Permit shrink below verified end | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
+| L5 | Allow limit past EOF | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
+| L6 | Skip anchor comparison | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
+| L7 | Skip unresolved Claude rewind | `claude_rewind_after_conflict_never_replays_the_disputed_range` |
+| L8 | Replace first unconfirmed boundary | `restored_first_turn_survives_two_missing_reports_and_every_commit_boundary` |
+| L9 | Accept another session | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
+| L10 | Accept another ingress version | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
+| L11 | Ignore disconnected waiter | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
+| L12 | Omit request ID | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
+| L13 | Refreeze retirement on every page | `retirement_pages_a_frozen_tail_before_exit_and_never_appends_later_bytes` |
+| L14 | Discard held verified prefix after descriptor loss | `deferred_growth_never_commits_and_reopen_retains_a_verified_codex_answer` |
+| L15 | Ignore saved parser boundary | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
+| L16 | Read conflicted tail past verified end | `durable_exit_rechecks_stale_writers_and_preserves_the_verified_half_line` |
+| L17 | Skip post-read writer verification | `durable_exit_rechecks_stale_writers_and_preserves_the_verified_half_line` |
+| L18 | Commit growth in deferred sweep | `deferred_growth_never_commits_and_reopen_retains_a_verified_codex_answer` |
+| L19 | Report a partial drain as complete | `durable_exit_rechecks_stale_writers_and_preserves_the_verified_half_line` |
+| L20 | Drop verified pending answer at exit | `durable_exit_rechecks_stale_writers_and_preserves_the_verified_half_line` |
+| L21 | Hide conflicting writer at exit | `durable_exit_rechecks_stale_writers_and_preserves_the_verified_half_line` |
+| L23 | Allow unrestricted identifier bytes | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
+| L24 | Reopen withdrawn request | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
+| L25 | Allow empty or oversized IDs | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
+| L26 | Forget parser on reopen | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
+| L27 | Rewind a verified Codex answer as unclassified | `deferred_growth_never_commits_and_reopen_retains_a_verified_codex_answer` |
+| L28 | Drop ready Claude blocks on descriptor loss | `restored_exit_preserves_verified_claude_overflow_without_a_descriptor` |
+| W1 | Register exited pane | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W2 | Register unsupported CLI | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W3 | Allow empty session | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W4 | Allow unsafe session characters | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W5 | Allow a known different session | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W6 | Ignore child on match | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W7 | Ignore conversation epoch on match | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W8 | Ignore agent kind on match | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W9 | Ignore known native session on match | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W10 | Ignore clear during poll | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W11 | Ignore session change during poll | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W12 | Ignore boot change | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W13 | Ignore child birth | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W14 | Ignore foreground birth | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W15 | Skip pre-transfer journal identity | `replacement_reopens_the_checked_log_and_replays_an_unacknowledged_event` |
+| W16 | Skip journal identity after lock acquisition | `replacement_reopens_the_checked_log_and_replays_an_unacknowledged_event` |
+| W17 | Ignore takeover owner | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W18 | Include history before takeover | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W19 | Ignore waiter liveness | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W20 | Bypass open reconciliation | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
+| W21 | Skip automatic withdrawal | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| W22 | Omit pending-request insertion | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
+| W23 | Authorize files on missing session report | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| X3 | Lose a full verified block page on retirement | `restored_exit_preserves_verified_claude_overflow_without_a_descriptor` |
+| X4 | Skip rotation reconciliation | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| X5 | Forget durable source gap | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| X8 | Forget pause on reopen | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| X9 | Reuse in-memory progress on uncertain storage result | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| X10 | Suppress metadata timeout | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| X11 | Ignore resolved foreground identity | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| X12 | Consume before takeover baseline | `managed_pty_recovers_offline_and_reopens_exclusively` |
+| N1 | Add mutable turn to non-Codex source identity | `file_keys_follow_native_identity_and_reject_reattribution` |
+| N2 | Drop Codex turn ID | `file_keys_follow_native_identity_and_reject_reattribution` |
+| N3 | Drop native item ID | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
+| N4 | Drop Claude block index | `file_keys_follow_native_identity_and_reject_reattribution` |
+| N5 | Keep volatile fields in the canonical record | `file_keys_follow_native_identity_and_reject_reattribution` |
+| S1 | Accept unsupported action | `test_private_spool_and_metadata_are_checked_on_reopen` |
+| S2 | Allow nonpositive request ID | `test_private_spool_and_metadata_are_checked_on_reopen` |
+| S3 | Allow extra fields | `test_lost_response_legacy_ok_and_replay` |
+| S4 | Allow unbounded free text in IDs | `test_private_spool_and_metadata_are_checked_on_reopen` |
+| S5 | Skip directory type | `test_private_spool_and_metadata_are_checked_on_reopen` |
+| S6 | Ignore directory owner | `test_private_spool_and_metadata_are_checked_on_reopen` |
+| S7 | Ignore directory mode | `test_private_spool_and_metadata_are_checked_on_reopen` |
+| S8 | Skip file type | `test_private_spool_and_metadata_are_checked_on_reopen` |
+| S9 | Ignore file owner | `test_private_spool_and_metadata_are_checked_on_reopen` |
+| S10 | Ignore file mode | `test_private_spool_and_metadata_are_checked_on_reopen` |
+| S11 | Skip spool content check | `test_private_spool_and_metadata_are_checked_on_reopen` |
+| S12 | Treat rejection as retry | `test_only_a_matching_positive_commit_receipt_releases_the_event` |
+| S13 | Accept legacy status | `test_only_a_matching_positive_commit_receipt_releases_the_event` |
+| S14 | Accept other log | `test_only_a_matching_positive_commit_receipt_releases_the_event` |
+| S15 | Accept other phase | `test_only_a_matching_positive_commit_receipt_releases_the_event` |
+| S16 | Accept boolean position | `test_only_a_matching_positive_commit_receipt_releases_the_event` |
+| S17 | Accept zero position | `test_only_a_matching_positive_commit_receipt_releases_the_event` |
+| S18 | Ignore RPC correlation | `test_receipt_cannot_cross_calls_and_spool_is_synced_first` |
+| S19 | Omit parent directory sync | `test_receipt_cannot_cross_calls_and_spool_is_synced_first` |
+| S20 | Omit file sync | `test_receipt_cannot_cross_calls_and_spool_is_synced_first` |
+| S21 | Omit publication directory sync | `test_receipt_cannot_cross_calls_and_spool_is_synced_first` |
+| S22 | Trust pending bytes without revalidation | `test_private_spool_and_metadata_are_checked_on_reopen` |
+| S23 | Spool before field validation | `test_lost_response_legacy_ok_and_replay` |

@@ -107,7 +107,7 @@ Raw socket method names use dot notation:
 | Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.graphics.info`, `pane.graphics.set`, `pane.graphics.clear`, `pane.graphics.stream`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_agent_reply`, `pane.report_agent_tool_call`, `pane.report_agent_request`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.set_remote_answers`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
-| Agent | `agent.list`, `agent.list_network`, `agent.get`, `agent.events.info`, `agent.events.register`, `agent.events.unregister`, `agent.events.read`, `agent.replies`, `agent.history`, `agent.tool_calls`, `agent.requests`, `agent.answer`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.call`, `agent.deliver_call_notice`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.hide`, `agent.show`, `agent.start`, `agent.start_in_new_workspace`, `agent.view.set`, `agent.view.clear` |
+| Agent | `agent.list`, `agent.list_network`, `agent.get`, `agent.events.info`, `agent.events.open`, `agent.events`, `agent.ack`, `agent.ingest`, `agent.events.register`, `agent.events.unregister`, `agent.events.read`, `agent.replies`, `agent.history`, `agent.tool_calls`, `agent.requests`, `agent.answer`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.call`, `agent.deliver_call_notice`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.hide`, `agent.show`, `agent.start`, `agent.start_in_new_workspace`, `agent.view.set`, `agent.view.clear` |
 | Events | `events.subscribe`, `events.wait` |
 | Integrations | `integration.install`, `integration.uninstall` |
 | Plugins | `plugin.link`, `plugin.list`, `plugin.unlink`, `plugin.enable`, `plugin.disable`, `plugin.action.list`, `plugin.action.invoke`, `plugin.log.list`, `plugin.pane.open`, `plugin.pane.focus`, `plugin.pane.close` |
@@ -984,6 +984,31 @@ Presentation text is normalized before storage. Herdr trims surrounding whitespa
 Use `ttl_ms` for short-lived metadata. It must be between `1` and `86400000` milliseconds. Omit `ttl_ms` for metadata that should stay until replaced, cleared, or the pane/workspace closes. Presentation fields retain their existing source-scoped expiry behavior; each token updated by the call receives its own deadline. Token metadata is not restored after a server restart.
 
 Use `seq` when a hook may send updates out of order. For the same `source`, reports with a sequence number less than or equal to the last accepted sequence are accepted by the API but ignored by the pane state. A pane or workspace accepts sequenced token reports from at most 32 distinct sources during its lifetime; clearing or expiry does not release those source slots.
+
+### Durable agent events
+
+On a local Linux server, check `agent.events.info` for generation 2, `durable_accept`, `continuous_replay`, `ack` and `handoff`. Check `journal.error` and the matching `journal.streams` entry before resuming. These flags cover explicitly managed journals. The live cache below remains volatile. `ready` stays false until end-to-end integration is available.
+
+```json
+{"id":"start","method":"agent.events.open","params":{"target":"w1:p1","instance":"run-7","session_id":"session-7","reader":"adapter","start":"process"}}
+```
+
+```json
+{"id":"next","method":"agent.events","params":{"log_id":"log-from-open","reader":"adapter","after_seq":0}}
+```
+
+```json
+{"id":"commit","method":"agent.ack","params":{"log_id":"log-from-open","reader":"adapter","through":12}}
+```
+
+```json
+{"id":"phase","method":"agent.ingest","params":{"version":1,"log_id":"log-from-open","session_id":"session-7","turn_id":"turn-1","id":"call-1","action":"tool_start"}}
+```
+
+1. Call `agent.events.open` with a stable instance, reader and expected native session. Use `process` before first input or `takeover` to exclude existing bytes and wait for a fresh turn. Register in-flight work separately. The atomic snapshot in `result.stream` contains `binding`, `log_id`, `ack`, `floor` and `last_seq`. Reopening requires the same binding. Use this per-instance log ID in place of the examples' placeholder. The ID in server info identifies the whole database.
+2. Call `agent.events` from your last committed position. Omitting `after_seq` starts at the server acknowledgment. Verify `log_id`, predecessor and consecutive `seq` values in `events`. Each entry carries `source_id` and `event`. Read through the snapshot boundary and continue on the same log. Pages contain up to 64 events. Stop and reconcile on `cursor_expired`, `cursor_not_delivered`, `journal_gap` or a changed identity. A source gap reports `gap_from_byte` with an unknown upper bound.
+3. Commit the page and cursor together locally, then send its `through` via `agent.ack`. Repeat lost acknowledgments. A reader cannot advance past its offered prefix. Complete segments of 256 entries become reclaimable after every registered reader acknowledges them. A new reader starts at the retained floor.
+4. Use `agent.ingest` only with `ingest.version` 1 and a private durable outbox. Persist stable identifiers and the phase before sending. Retry the identical operation on timeout or `retry`. Retain `rejected` operations for review. Require `result.stream.status` equal to `saved`, matching log and action, and a positive `seq`. Legacy hook success gives no receipt. The allowed phases are `tool_start`, `tool_success`, `tool_failure`, `completed`, `cancelled`, `request_open` and `request_withdraw`. Both request phases require the original numeric `request_id`. An open without a live waiter returns a withdrawal. Completion is evidence only. All public text comes from verified files.
 
 ### Live transcript events
 

@@ -103,7 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | ペイン | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_agent_reply`、`pane.report_agent_tool_call`、`pane.report_agent_request`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.set_remote_answers`、`pane.close`、`pane.wait_for_output` |
 | ポップアップ | `popup.close` |
 | レイアウト | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| エージェント | `agent.list`、`agent.list_network`、`agent.get`、`agent.events.info`、`agent.events.register`、`agent.events.unregister`、`agent.events.read`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
+| エージェント | `agent.list`、`agent.list_network`、`agent.get`、`agent.events.info`、`agent.events.open`、`agent.events`、`agent.ack`、`agent.ingest`、`agent.events.register`、`agent.events.unregister`、`agent.events.read`、`agent.replies`、`agent.history`、`agent.tool_calls`、`agent.requests`、`agent.answer`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.call`、`agent.deliver_call_notice`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.hide`、`agent.show`、`agent.start`、`agent.start_in_new_workspace` |
 | イベント | `events.subscribe`、`events.wait` |
 | インテグレーション | `integration.install`、`integration.uninstall` |
 | プラグイン | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -638,6 +638,31 @@ workspace の get/list 応答は結果の `tokens` マップを公開し、ス�
 短寿命のメタデータには `ttl_ms` を使ってください。`1` から `86400000` ミリ秒の間でなければなりません。置き換え・クリア・ペインまたはワークスペースのクローズまで残るべきメタデータでは省略します。表示フィールドは従来どおりソース単位で失効し、呼び出しで更新した各トークンには個別の期限が設定されます。トークンメタデータはサーバー再起動後に復元されません。
 
 フックが順不同で更新を送る可能性がある場合は `seq` を使ってください。同じ `source` について、最後に受理されたシーケンス以下のシーケンス番号を持つ報告は、API には受理されますがペイン状態には無視されます。ペインまたはワークスペースが存続する間、シーケンス付きトークン報告を送れる異なるソースは最大 32 個です。クリアや失効でもそのソース枠は解放されません。
+
+### エージェントイベントの永続化
+
+Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世代の `durable_accept`、`continuous_replay`、`ack`、`handoff` を確認します。再開前に `journal.error` と `journal.streams` の該当項目を確認します。対象は明示的に登録した永続ログに限ります。下記のライブキャッシュは揮発性です。統合が完了するまで `ready` は false です。
+
+```json
+{"id":"start","method":"agent.events.open","params":{"target":"w1:p1","instance":"run-7","session_id":"session-7","reader":"adapter","start":"process"}}
+```
+
+```json
+{"id":"next","method":"agent.events","params":{"log_id":"log-from-open","reader":"adapter","after_seq":0}}
+```
+
+```json
+{"id":"commit","method":"agent.ack","params":{"log_id":"log-from-open","reader":"adapter","through":12}}
+```
+
+```json
+{"id":"phase","method":"agent.ingest","params":{"version":1,"log_id":"log-from-open","session_id":"session-7","turn_id":"turn-1","id":"call-1","action":"tool_start"}}
+```
+
+1. 固定のインスタンス名、読者名、想定するネイティブセッション ID で `agent.events.open` を呼びます。最初の入力前は `process`、既存のバイト列を除外して次のターンを待つ場合は `takeover` を指定します。進行中の作業は別途登録します。`result.stream` の同一時点のスナップショットには `binding`、`log_id`、`ack`、`floor`、`last_seq` が含まれます。再登録には同じバインドが必要です。例の仮の値をこのインスタンスのログ ID に置き換えます。サーバー情報の ID はデータベース全体を識別します。
+2. ローカルで最後にコミットした位置から `agent.events` を呼びます。`after_seq` を省略するとサーバー側の確認位置から始まります。`log_id`、直前の位置、`events` の `seq` の連続性を確認します。各項目には `source_id` と `event` が入ります。スナップショットの境界を越えて同じログを読み続けます。1 ページは最大 64 件です。`cursor_expired`、`cursor_not_delivered`、`journal_gap`、識別子変更時は停止して照合します。ソース欠落の開始位置は `gap_from_byte` で、上限は不明です。
+3. イベントとカーソルをローカルで同時にコミットしてから、`agent.ack` でページの `through` を確認します。応答消失時は再送できます。提供済みの連続位置を越える確認はできません。全登録読者の確認後に 256 件単位で完全な区間を回収できます。新規読者は保持範囲の下限から開始します。
+4. `ingest.version` 1 と非公開の永続送信キューを利用できる場合にのみ `agent.ingest` を使います。送信前に固定 ID と段階を保存します。タイムアウトや `retry` では同じ内容を再送し、`rejected` は調査用に保持します。`result.stream.status` が `saved`、ログと段階が一致し、`seq` が正数であることを確認します。旧フックの成功応答では確認できません。段階は `tool_start`、`tool_success`、`tool_failure`、`completed`、`cancelled`、`request_open`、`request_withdraw` です。要求の両段階には元の数値の `request_id` が必要です。待機接続が切れた場合、開始の再送は取り下げとして記録されます。完了は証拠に限り、公開本文は検証済みファイルからのみ取得します。
 
 ### ライブ記録イベント
 

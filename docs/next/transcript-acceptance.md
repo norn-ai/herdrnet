@@ -216,3 +216,43 @@ The focused test filter above includes `agent_replies_clear_when_the_session_cha
 ## Ownership and privacy regression checks
 
 For each guard that selects a process, session or file, or excludes internal content, start with an accepted control and change one fact. Test the result and the expected pause or skip behavior. Remove the guard in isolation and verify that the named regression test fails. Restore the guard and repeat the test. Record new or changed cases in the [guard audit](transcript-guard-audit.md).
+
+## Generation 2 on Linux
+
+The four live methods above retain their generation 1 semantics. The local journal uses a separate registration and cursor. A successful capability check covers the journal protocol, including writer transfer between compatible servers. Check the selected log, current ownership failures and sender support individually. Legacy hook success and the old volatile feed provide no replay guarantee. Global `ready` stays false.
+
+### Storage and boundaries
+
+Each session uses `agent-events/events.db` under its session data directory. The directory is private (0700), the database is a regular file (0600), and a single worker holds the writer lock. A SQLite transaction with full synchronization appends facts and source receipts, updates the parser checkpoint, records byte ranges and advances the high-water mark. An integration transaction also updates outstanding requests. Replaying an identical source returns the original sequence. A different body under the same source pauses ingestion. File keys include the CLI, native session and event type. Codex uses the native turn and item, Claude uses the UUID and block index, and agy uses the step index. Local observation times and volatile queue numbers are excluded.
+
+Register before the first managed input. The process mode uses the verified process start and native session. It requires a known expected session even if the official report has yet to arrive. A missing report holds the first boundary and discloses no text. Takeover pins the existing length and waits for a fresh turn. It does not reconstruct previously active work. The adapter must retain its instance identifier and register that work separately. Persist the stream ID and event cursor atomically with downstream effects before acknowledging.
+
+The stored continuous position stops at an unresolved candidate. A classified Codex answer may wait for completion in the private checkpoint. Unverified Claude tool candidates are reparsed from a prior safe point. Raw excluded lines never enter the journal. The recorded classification for ordinary control and excluded rows is `control_or_excluded`. Disputed ranges and parser errors carry separate codes. A pinned device and inode plus the last 4096 bytes' digest guard reopening. This assumes append-only sources and cannot detect every in-place rewrite. When the name rotates, reconcile the pinned tail if available, then report `source_changed` with the uncertain lower bound. Without proof of continuity a new inode cannot inherit the cursor. A missing original descriptor after restart leaves exit incomplete even if verified queued events were recoverable. A writer active entirely between checks can escape sampling.
+
+The local sender is opt-in. A cooperating Linux integration runs `python3 scripts/agent_event_sender.py --socket PATH --outbox DIRECTORY` with the minimal ingestion fields on stdin, omitting the version supplied by the sender. Give each integration a private spool under a trusted existing parent. Run with `--resume` on startup. The sender synchronizes before sending, retries with a delay doubling from one to 30 seconds, and retains rejected entries for review. A request needs the original numeric waiter ID. A missing waiter yields a withdrawal. An integration completion does not advance the file cursor or by itself establish that a turn is drained. No installed hooks are changed. The protocol does not promise recovery of ephemeral actions lacking stable IDs and a durable sender.
+
+### Reproduction
+
+Use isolated synthetic fixtures. These tests need no installed agents or running server.
+
+```sh
+cargo nextest run --locked --bin herdr -E 'test(transcripts::durable)'
+python3 -m unittest scripts.test_agent_event_sender
+cargo nextest run --locked --bin herdr --no-capture journal_cost_with_one_and_fifteen_owned_rollouts
+```
+
+- A foreground PTY with a synthetic agy presence lock produces 300 replies, 300 tool starts and a request. Disconnect the waiter and reopen the journal. The withdrawal is event 602. Paging from zero checks consecutive positions, step numbers, text, call IDs and actions. Replaying the open returns withdrawal 602. Repeating acknowledgment 602 after restart leaves no unread events.
+- A separate 600-entry fixture compares every source key and entire body. Two readers pin retained payloads at the lesser acknowledgment rounded down to a complete 256-entry segment. After reclamation, receipts still resolve retries. Unknown readers, expired positions and forward jumps fail.
+- Seven reopen points bracket two missing reports, candidate capture, first identification, read, acknowledgment and subsequent growth. The original reply appears once, followed by a distinct reply with identical text. A separate abort probe verifies rollback of events, receipts and checkpoint. Polling rereads file growth without a notification.
+- A 96-block verified Claude group survives descriptor loss after 32 entries. Exit is event 97 and reports an incomplete drain. A held Codex answer survives the same failure as progress. Unclassified tool text is absent from the database until proven.
+- A pair of worker threads exercises the transfer fence, read-only identity check, exclusive writer lock, reopening and replay before and after acknowledgment. Wrong journal IDs fail before and after lock acquisition. This test does not perform a service handoff. Conversation epochs travel with imported runtimes. Boot and process birth identities prevent a reused PID from inheriting a live binding.
+- Payload reclamation leaves receipts and classification history. An inactive reader can pin unbounded data. Monitor available disk space. Storage errors suspend progress and transient failures retry after two seconds. A deleted source before collection, a lost database or absence of durable sender evidence cannot be reconstructed from the screen.
+
+### Journal cost
+
+Three debug runs with synthetic Codex PTYs on one Linux host produced the following wall times. Each idle average covers 40 worker polls with a conflict sweep every eight polls. The first poll includes ownership, parsing one reply per pane, rechecking and a fully synchronized transaction per log. This excludes PTY setup, registration, client callbacks and rendering. These numbers describe worker latency and cannot be converted directly to CPU utilization.
+
+| PTYs | First poll in ms | Mean idle poll in ms |
+| --- | --- | --- |
+| 1 | 15.41, 17.09, 18.88 | 0.744, 0.733, 0.722 |
+| 15 | 143.27, 148.01, 144.57 | 3.222, 3.131, 3.164 |

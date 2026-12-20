@@ -1,11 +1,13 @@
 use super::foreground_process_group_id;
 use crate::platform::TranscriptOwner;
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::Read,
     os::unix::fs::MetadataExt,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 fn birth(pid: u32) -> Option<u64> {
@@ -228,13 +230,16 @@ fn open_descriptor(path: &Path, descriptor: &Path) -> Option<(File, fs::Metadata
     Some((file, actual))
 }
 
-// All workers in one poll share one lazy /proc walk. Cache descriptor
-// locations, never transcript contents. A new poll always starts fresh.
-type DescriptorIndex = std::collections::HashMap<(u64, u64), Vec<(u32, PathBuf)>>;
+// One lazy snapshot per source per poll, shared by live and retiring workers.
+// Keep all claimants, including the first caller, so every pane can exclude
+// only its own process instance. Pane-specific ownership is checked separately.
+type DescriptorIndex = HashMap<(u64, u64), Vec<(u32, PathBuf)>>;
+type ClaudeIndex = HashMap<String, Vec<(u32, u64)>>;
 
 #[derive(Default)]
 pub(crate) struct WriterChecks {
-    descriptors: std::sync::OnceLock<Option<DescriptorIndex>>,
+    descriptors: OnceLock<Option<DescriptorIndex>>,
+    claude: OnceLock<Option<ClaudeIndex>>,
 }
 
 impl WriterChecks {
@@ -256,7 +261,17 @@ impl WriterChecks {
     ) -> Result<(), &'static str> {
         let other = match cli {
             "agy" => Some(false), // agy_path requires an exclusive write lock.
-            "claude" => home().and_then(|home| other_claude_writer(&home, id, owner)),
+            "claude" => self
+                .claude
+                .get_or_init(|| claude_index(&home()?))
+                .as_ref()
+                .map(|sessions| {
+                    sessions.get(id).is_some_and(|claims| {
+                        claims
+                            .iter()
+                            .any(|&process| process != (owner.pid, owner.born))
+                    })
+                }),
             "codex" => self.other_codex_writer(owner),
             _ => None,
         };
@@ -313,7 +328,8 @@ fn descriptor_index() -> Option<DescriptorIndex> {
     Some(index)
 }
 
-fn other_claude_writer(home: &Path, id: &str, owner: TranscriptOwner) -> Option<bool> {
+fn claude_index(home: &Path) -> Option<ClaudeIndex> {
+    let mut sessions = ClaudeIndex::new();
     for entry in fs::read_dir(home.join(".claude/sessions")).ok()?.flatten() {
         let path = entry.path();
         if path.extension() != Some(std::ffi::OsStr::new("json")) {
@@ -326,9 +342,6 @@ fn other_claude_writer(home: &Path, id: &str, owner: TranscriptOwner) -> Option<
             continue;
         };
         let Some(start) = birth(pid) else { continue };
-        if pid == owner.pid && start == owner.born {
-            continue;
-        }
         let Some((registry, _)) = open_regular(&path) else {
             continue;
         };
@@ -336,16 +349,20 @@ fn other_claude_writer(home: &Path, id: &str, owner: TranscriptOwner) -> Option<
             continue;
         };
         if row["pid"] == pid
-            && row["sessionId"] == id
             && row["procStart"]
                 .as_str()
                 .and_then(|s| s.parse::<u64>().ok())
                 == Some(start)
         {
-            return Some(true);
+            if let Some(id) = row["sessionId"].as_str() {
+                sessions
+                    .entry(id.to_owned())
+                    .or_default()
+                    .push((pid, start));
+            }
         }
     }
-    Some(false)
+    Some(sessions)
 }
 
 #[cfg(test)]

@@ -80,7 +80,11 @@ struct Scan {
 }
 
 impl Scan {
-    fn drain(&mut self, binding: &Binding) -> Result<(), &'static str> {
+    fn drain(
+        &mut self,
+        binding: &Binding,
+        writers: &platform::WriterChecks,
+    ) -> Result<(), &'static str> {
         let owner = self.owner.ok_or("ownership_unverified")?;
         if self.contested {
             return Err("writer_conflict");
@@ -88,7 +92,7 @@ impl Scan {
         if self.replaced {
             return Err("source_changed");
         }
-        self.check_writer(binding, owner, &platform::WriterChecks::default())?;
+        self.check_writer(binding, owner, writers)?;
         let reader = self.reader.as_mut().ok_or("ownership_unverified")?;
         let file = self.file.as_mut().ok_or("ownership_unverified")?;
         reader.drain_exit(file)
@@ -330,7 +334,7 @@ impl Feed {
     }
     // Wait for any outstanding ownership check without blocking the UI.
     // Only the worker touches the pinned file, never a newly resolved path.
-    fn retire(&mut self) -> bool {
+    fn retire(&mut self, writers: &Arc<platform::WriterChecks>) -> bool {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(scan) => self.scan = Some(scan),
@@ -351,8 +355,9 @@ impl Feed {
         let binding = self.binding.clone();
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
+        let writers = Arc::clone(writers);
         tokio::task::spawn_blocking(move || {
-            scan.error = scan.drain(&binding).err();
+            scan.error = scan.drain(&binding, &writers).err();
             let _ = tx.send(scan);
         });
         false
@@ -394,10 +399,10 @@ impl Feeds {
         Some(status)
     }
 
-    fn reap(&mut self) {
+    fn reap(&mut self, writers: &Arc<platform::WriterChecks>) {
         let mut i = 0;
         while i < self.retiring.len() {
-            if !self.retiring[i].retire() {
+            if !self.retiring[i].retire(writers) {
                 i += 1;
                 continue;
             }
@@ -486,7 +491,8 @@ impl App {
         }
         self.transcripts.next = Some(now + Duration::from_millis(250));
         let feeds = &mut self.transcripts;
-        feeds.reap();
+        let writers = Arc::new(platform::WriterChecks::default());
+        feeds.reap(&writers);
         feeds
             .registered
             .retain(|id| self.state.terminals.contains_key(id));
@@ -512,7 +518,6 @@ impl App {
                 }
             }
         }
-        let writers = Arc::new(platform::WriterChecks::default());
         for id in &feeds.registered {
             let Some(t) = self.state.terminals.get(id) else {
                 continue;
@@ -802,7 +807,7 @@ mod tests {
             app.transcripts.live.insert(id.clone(), feed);
             app.terminal_runtimes.remove(&id);
             app.poll_transcripts(Instant::now());
-            app.transcripts.reap();
+            app.transcripts.reap(&Arc::default());
             assert_eq!(app.transcripts.retiring.len(), 1);
             assert!(app.transcripts.exited.is_empty());
             if !held {
@@ -824,7 +829,7 @@ mod tests {
                 .is_ok());
             tokio::time::timeout(Duration::from_secs(5), async {
                 while app.transcripts.exited.is_empty() {
-                    app.transcripts.reap();
+                    app.transcripts.reap(&Arc::default());
                     tokio::task::yield_now().await;
                 }
             })
@@ -868,7 +873,7 @@ mod tests {
         assert!(!app.transcripts.live.contains_key(&id));
         tokio::time::timeout(Duration::from_secs(5), async {
             while app.transcripts.exited.is_empty() {
-                app.transcripts.reap();
+                app.transcripts.reap(&Arc::default());
                 tokio::task::yield_now().await;
             }
         })
@@ -894,8 +899,8 @@ mod tests {
         feed.scan = None;
         feed.pending = Some(mpsc::channel().1);
         app.transcripts.retiring.push(feed);
-        app.transcripts.reap();
-        app.transcripts.reap();
+        app.transcripts.reap(&Arc::default());
+        app.transcripts.reap(&Arc::default());
         let events = &app.transcripts.exited[0].events;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["type"], "exited");
@@ -941,7 +946,10 @@ mod tests {
                 );
                 assert_eq!(scan.error, Some("writer_conflict"));
             } else {
-                assert_eq!(scan.drain(&b), Err("writer_conflict"));
+                assert_eq!(
+                    scan.drain(&b, &platform::WriterChecks::default()),
+                    Err("writer_conflict")
+                );
             }
             assert!(scan.contested);
             assert!(scan.reader.as_ref().unwrap().events.is_empty());
@@ -952,7 +960,10 @@ mod tests {
             contested: true,
             ..Default::default()
         };
-        assert_eq!(scan.drain(&b), Err("writer_conflict"));
+        assert_eq!(
+            scan.drain(&b, &platform::WriterChecks::default()),
+            Err("writer_conflict")
+        );
         scan.read_verified(
             &b,
             owner,
@@ -964,7 +975,10 @@ mod tests {
         assert_eq!(scan.error, Some("waiting_for_clean_turn"));
         assert!(!scan.contested);
         scan.replaced = true;
-        assert_eq!(scan.drain(&b), Err("source_changed"));
+        assert_eq!(
+            scan.drain(&b, &platform::WriterChecks::default()),
+            Err("source_changed")
+        );
     }
 
     #[tokio::test]

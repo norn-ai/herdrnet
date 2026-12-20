@@ -1,6 +1,6 @@
 # Transcript privacy and ownership mutation audit
 
-The Linux audit covered 231 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
+The Linux audit covered 234 single changes. Each row names one change and one test that failed with that change. All listed tests passed on the unchanged implementation. Multiple changes probe some of the same checks, so this is a count of experiments.
 
 Run the baseline with inherited HERDR_* variables unset.
 
@@ -106,7 +106,7 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | L45 | Match registry PID to filename | `claude_conflict_needs_another_live_registration_for_same_session` |
 | L46 | Match concurrent Claude session ID | `claude_conflict_needs_another_live_registration_for_same_session` |
 | L47 | Validate start ticks in concurrent registry | `claude_conflict_needs_another_live_registration_for_same_session` |
-| L48 | Exclude only the same Claude process instance | `claude_conflict_needs_another_live_registration_for_same_session` |
+| L48 | Keep a claimant with the same PID and different start ticks | `claude_conflict_needs_another_live_registration_for_same_session` |
 | L49 | Bypass Codex concurrent writer check | `codex_conflict_uses_writable_inode_even_through_an_alias` |
 | L50 | Exclude only the same Codex process instance | `codex_conflict_uses_writable_inode_even_through_an_alias` |
 | L51 | Ignore writable descriptors | `codex_conflict_uses_writable_inode_even_through_an_alias` |
@@ -116,6 +116,9 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | L55 | Accept a detected conflict | `claude_conflict_needs_another_live_registration_for_same_session` |
 | L56 | Accept unavailable writer evidence | `claude_conflict_needs_another_live_registration_for_same_session` |
 | L57 | Omit regular files from the descriptor index | `codex_conflict_uses_writable_inode_even_through_an_alias` |
+| L58 | Keep a claimant with the same start ticks and different PID | `claude_conflict_needs_another_live_registration_for_same_session` |
+| L59 | Check only the first claimant for a shared session | `claude_snapshot_is_shared_across_workers_and_refreshed_next_poll` |
+| L60 | Rebuild the Claude registration index on every lookup | `claude_snapshot_is_shared_across_workers_and_refreshed_next_poll` |
 
 ## Claude and shared explicit input handling
 

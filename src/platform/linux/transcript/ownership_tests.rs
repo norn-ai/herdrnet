@@ -257,9 +257,18 @@ fn claude_conflict_needs_another_live_registration_for_same_session() {
         serde_json::json!({"pid":pid,"sessionId":"main","procStart":born.to_string()}).to_string(),
     )
     .unwrap();
+    let mut other_pid = owner;
+    other_pid.pid = 0;
+    assert_eq!(
+        WriterChecks::default().verify_in("claude", "main", other_pid, || Some(home.0.clone())),
+        Err("writer_conflict")
+    );
     let mut reused = owner;
     reused.born += 1;
-    assert_eq!(other_claude_writer(&home.0, "main", reused), Some(true));
+    assert_eq!(
+        WriterChecks::default().verify_in("claude", "main", reused, || Some(home.0.clone())),
+        Err("writer_conflict")
+    );
     let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
     let other = child.id();
     let start = birth(other).unwrap();
@@ -288,7 +297,61 @@ fn claude_conflict_needs_another_live_registration_for_same_session() {
         );
     }
     assert!(child.wait().unwrap().success());
-    assert_eq!(other_claude_writer(&home.0, "main", owner), Some(false));
+    assert_eq!(
+        WriterChecks::default().verify_in("claude", "main", owner, || Some(home.0.clone())),
+        Ok(())
+    );
+}
+
+#[test]
+fn claude_snapshot_is_shared_across_workers_and_refreshed_next_poll() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let home = Home::new();
+    let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+    let owners = [std::process::id(), child.id()].map(|pid| TranscriptOwner {
+        pid,
+        born: birth(pid).unwrap(),
+        since: 0,
+        device: 1,
+        inode: 1,
+    });
+    for owner in owners {
+        fs::write(
+            home.path(&format!(".claude/sessions/{}.json", owner.pid)),
+            serde_json::json!({
+                "pid":owner.pid,"procStart":owner.born.to_string(),"sessionId":"shared"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let scans = AtomicUsize::new(0);
+    let resolve = || {
+        scans.fetch_add(1, Ordering::Relaxed);
+        Some(home.0.clone())
+    };
+    let checks = WriterChecks::default();
+    std::thread::scope(|scope| {
+        for owner in &owners {
+            scope.spawn(|| {
+                assert_eq!(
+                    checks.verify_in("claude", "shared", *owner, resolve),
+                    Err("writer_conflict")
+                );
+                assert_eq!(
+                    checks.verify_in("claude", "unrelated", *owner, resolve),
+                    Ok(())
+                );
+            });
+        }
+    });
+    assert_eq!(scans.load(Ordering::Relaxed), 1);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        WriterChecks::default().verify_in("claude", "shared", owners[0], resolve),
+        Ok(())
+    );
+    assert_eq!(scans.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -357,10 +420,23 @@ fn lock_stdout(command: &mut Command, op: i32) {
 // The synthetic writers have no controlling TTY. Observe their own PIDs.
 #[test]
 fn measure_transcript_owner_checks() {
+    use std::time::{Duration, Instant};
+    fn thread_cpu() -> Duration {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: ts is a valid, writable timespec for this call.
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) },
+            0
+        );
+        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
     for cli in ["agy", "claude", "codex"] {
         let home = Home::new();
         let mut writers = Vec::new();
-        for count in [1, 15] {
+        for count in [1, 15, 40] {
             while writers.len() < count {
                 let id = format!("sample-{}", writers.len());
                 let mut command = Command::new("cat");
@@ -402,21 +478,28 @@ fn measure_transcript_owner_checks() {
                 }
                 writers.push((child, id));
             }
-            let start = std::time::Instant::now();
+            let mut local = Duration::ZERO;
+            let mut conflicts = Duration::ZERO;
+            let cpu = thread_cpu();
+            let start = Instant::now();
             for _ in 0..100 {
                 let checks = WriterChecks::default();
                 for (child, id) in &writers {
                     let pid = child.id();
+                    let t = Instant::now();
                     let (owner, _file) =
                         verify_owner(&home.0, cli, id, || Some((pid, birth(pid)?))).unwrap();
+                    local += t.elapsed();
+                    let t = Instant::now();
                     checks
                         .verify_in(cli, id, owner, || Some(home.0.clone()))
                         .unwrap();
+                    conflicts += t.elapsed();
                 }
             }
             eprintln!(
-                "{cli} {count} writers: {:?} per sweep",
-                start.elapsed() / 100
+                "{cli} {count} writers: {:?} per sweep, local {:?}, conflicts {:?}, thread CPU {:?}",
+                start.elapsed() / 100, local / 100, conflicts / 100, (thread_cpu()-cpu)/100
             );
         }
         for (mut child, _) in writers {

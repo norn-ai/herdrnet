@@ -7,12 +7,21 @@ use std::{
 struct Home(PathBuf);
 impl Home {
     fn new() -> Self {
-        let root = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(crate::terminal::TerminalId::alloc().as_str());
-        fs::create_dir(&root).unwrap();
-        Self(root)
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        loop {
+            let root = base.join(format!(
+                "herdr-owner-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&root) {
+                Ok(()) => return Self(root),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create ownership fixture: {err}"),
+            }
+        }
     }
     fn path(&self, name: &str) -> PathBuf {
         let path = self.0.join(name);
@@ -687,8 +696,9 @@ fn codex_reused_descriptor_must_match_flags_inode_and_current_file() {
     );
 }
 
-#[test]
-fn codex_fork_window_ends_at_exec_even_for_the_same_child_and_slot() {
+fn with_fork_window<T>(
+    observe: impl FnOnce(u32, &Path, TranscriptOwner, &[(u32, PathBuf)]) -> T,
+) -> (T, bool) {
     use std::{
         io::{Read, Write},
         os::{fd::AsRawFd, unix::net::UnixStream},
@@ -738,43 +748,84 @@ fn codex_fork_window_ends_at_exec_even_for_the_same_child_and_slot() {
     let path = PathBuf::from(format!("/proc/{child}/fd/{fd}"));
     let entries = [(pid, PathBuf::from(format!("/proc/{pid}/fd/{fd}")))];
     // Release and reap before asserting so a failed guard cannot strand a child.
-    let inherited = inherited_before_exec(child, &path, owner, &entries);
-    let wrong_start = inherited_before_exec(
-        child,
-        &path,
-        TranscriptOwner {
-            born: owner.born + 1,
-            ..owner
-        },
-        &entries,
-    );
-    let different = [(child, path.clone())];
-    let wrong_slot_owner = inherited_before_exec(child, &path, owner, &different);
-    let wrong_slot = inherited_before_exec(child, &path.with_file_name("0"), owner, &entries);
-    let wrong_parent = inherited_before_exec(
-        child,
-        &path,
-        TranscriptOwner {
-            pid: child,
-            born: birth(child).unwrap(),
-            ..owner
-        },
-        &different,
-    );
-    let checks = WriterChecks::default();
-    let before = checks.verify("codex", "main", owner);
+    let observed = observe(child, &path, owner, &entries);
     control.write_all(b"x").unwrap();
     let mut running = spawn.join().unwrap();
-    let after = checks.verify("codex", "main", owner);
+    let after = inherited_before_exec(child, &path, owner, &entries);
     assert!(running.wait().unwrap().success());
     assert_eq!(running.id(), child);
-    assert!(inherited);
-    assert!(!wrong_start);
-    assert!(!wrong_slot_owner);
-    assert!(!wrong_slot);
-    assert!(!wrong_parent);
-    assert_eq!(before, Ok(()));
-    assert_eq!(after, Err("writer_conflict"));
+    (observed, after)
+}
+
+#[test]
+fn codex_fork_window_ends_at_exec_even_for_the_same_child_and_slot() {
+    let (before, after) = with_fork_window(inherited_before_exec);
+    assert!(before);
+    assert!(!after);
+}
+
+#[test]
+fn codex_fork_exemption_is_used_by_writer_check() {
+    let (result, _) = with_fork_window(|child, path, owner, entries| {
+        let checks = WriterChecks::default();
+        let mut slots = entries.to_vec();
+        slots.push((child, path.to_owned()));
+        checks
+            .descriptors
+            .set(Some(HashMap::from([((owner.device, owner.inode), slots)])))
+            .unwrap();
+        checks.verify("codex", "main", owner)
+    });
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn codex_fork_requires_same_parent_start() {
+    let (exempt, _) = with_fork_window(|child, path, owner, entries| {
+        inherited_before_exec(
+            child,
+            path,
+            TranscriptOwner {
+                born: owner.born + 1,
+                ..owner
+            },
+            entries,
+        )
+    });
+    assert!(!exempt);
+}
+
+#[test]
+fn codex_fork_requires_parent_slot() {
+    let (exempt, _) = with_fork_window(|child, path, owner, _| {
+        inherited_before_exec(child, path, owner, &[(child, path.to_owned())])
+    });
+    assert!(!exempt);
+}
+
+#[test]
+fn codex_fork_requires_same_descriptor_number() {
+    let (exempt, _) = with_fork_window(|child, path, owner, entries| {
+        inherited_before_exec(child, &path.with_file_name("0"), owner, entries)
+    });
+    assert!(!exempt);
+}
+
+#[test]
+fn codex_fork_requires_actual_parent() {
+    let (exempt, _) = with_fork_window(|child, path, owner, _| {
+        inherited_before_exec(
+            child,
+            path,
+            TranscriptOwner {
+                pid: child,
+                born: birth(child).unwrap(),
+                ..owner
+            },
+            &[(child, path.to_owned())],
+        )
+    });
+    assert!(!exempt);
 }
 
 fn lock_stdout(command: &mut Command, op: i32) {

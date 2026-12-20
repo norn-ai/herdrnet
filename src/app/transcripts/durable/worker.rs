@@ -725,8 +725,8 @@ impl Journal {
                 }
             }
             active.store(existing, Ordering::Release);
-            while let Ok(job) = rx.recv() {
-                if let Work::Notice(mut stream) = job {
+            while let Ok(mut job) = rx.recv() {
+                if let Work::Notice(stream) = &mut job {
                     use std::io::Read;
                     let mut byte = [0];
                     let result = stream
@@ -738,7 +738,14 @@ impl Journal {
                         (Ok(()), FAILED) => "failed",
                         _ => "unknown",
                     });
-                    continue;
+                    if session.is_some() {
+                        continue;
+                    }
+                    // A release or disconnect can change lock availability.
+                    // Probe now and restart the delay, preserving escalation
+                    // and log suppression if the previous writer still owns it.
+                    retry.pending = None;
+                    retry.delay = Duration::ZERO;
                 }
                 if let Work::Release(tx) = job {
                     let result = session
@@ -806,7 +813,7 @@ impl Journal {
                     }
                 }
                 let Some(s) = session.as_mut() else { continue };
-                if !matches!(job, Work::Fence(_)) {
+                if !matches!(job, Work::Fence(_) | Work::Notice(_)) {
                     if let Err(e) = s.resolve_imports(&mut snapshot) {
                         if let Ok(mut state) = status.lock() {
                             *state = json!({"error":e.0});
@@ -818,7 +825,8 @@ impl Journal {
                     }
                 }
                 match job {
-                    Work::Release(_) | Work::Notice(_) => break,
+                    Work::Notice(_) => continue,
+                    Work::Release(_) => break,
                     Work::Fence(tx) => {
                         let _ = tx.send(s.db.check_file().and_then(|()| s.db.id()).map(Some));
                     }
@@ -1623,6 +1631,86 @@ mod fault_tests {
         assert!(j.supported(&j.info()));
         assert!(j.info()["retry_delay_ms"].is_null());
         j.close();
+    }
+    #[test]
+    fn release_notice_reopens_in_the_same_job_even_at_maximum_backoff() {
+        use std::{io::Write, os::unix::net::UnixStream};
+        for (byte, held) in [
+            (PENDING, true),
+            (RELEASED, false),
+            (PENDING, false),
+            (FAILED, false),
+            (0, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("agent-events");
+            let db = Store::open(&root).unwrap();
+            let id = db.id().unwrap();
+            let mut j = Journal {
+                expected: Some(id.clone()),
+                ..Default::default()
+            };
+            let base = Instant::now();
+            let clock = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let ticks = clock.clone();
+            j.start_with_clock(root.clone(), move || {
+                base + Duration::from_millis(ticks.load(Ordering::Acquire) as u64)
+            });
+            for at in [0, 250, 750, 1750, 3750, 7750, 10000] {
+                clock.store(at, Ordering::Release);
+                let error = if at < 10000 {
+                    "writer_busy"
+                } else {
+                    "writer_lock_stalled"
+                };
+                assert_eq!(j.fence(Duration::from_secs(5)), Err(Failure(error)));
+            }
+            assert_eq!(j.info()["retry_delay_ms"], 8000);
+            if byte == RELEASED {
+                db.mark_transfer().unwrap();
+            }
+            let holder = held.then_some(db);
+            let (mut old, new) = UnixStream::pair().unwrap();
+            j.submit(Work::Notice(new)).unwrap();
+            let start = Instant::now();
+            if byte != 0 {
+                old.write_all(&[byte]).unwrap();
+            }
+            drop(old);
+            if held {
+                assert_eq!(
+                    j.fence(Duration::from_secs(5)),
+                    Err(Failure("writer_lock_stalled"))
+                );
+                let status = j.info();
+                assert_eq!(status["elapsed_ms"], 10000);
+                assert_eq!(status["retry_delay_ms"], 250);
+                drop(holder);
+                clock.store(10249, Ordering::Release);
+                assert_eq!(
+                    j.fence(Duration::from_secs(5)),
+                    Err(Failure("writer_lock_stalled"))
+                );
+                clock.store(10250, Ordering::Release);
+                assert_eq!(j.fence(Duration::from_secs(5)), Ok(Some(id)));
+                j.close();
+                continue;
+            }
+            // Observe only cached status. No poll, request or clock advancement.
+            let status = loop {
+                let info = j.info();
+                if j.supported(&info) {
+                    break info;
+                }
+                assert!(start.elapsed() < Duration::from_secs(3), "{info}");
+                std::thread::yield_now();
+            };
+            eprintln!("notice={byte} ready_us={}", start.elapsed().as_micros());
+            assert_eq!(status["journal_id"], id);
+            assert!(status["retry_delay_ms"].is_null());
+            assert!(matches!(Store::open(&root), Err(Failure("writer_busy"))));
+            j.close();
+        }
     }
     #[test]
     fn reserved_writer_backoff_preserves_the_ten_second_alarm_and_poll_recovery() {

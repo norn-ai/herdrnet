@@ -653,7 +653,7 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 `journal.handoff_error` 记录交接时移交方的写入屏障错误，当前状态看 `journal.error`。发布状态期间查询可能短暂返回 `journal_busy`。等待独占写入权时报告 `writer_busy`。连续竞争达 10 秒后报告 `writer_lock_stalled`、`action_required=true` 和 `elapsed_ms`。交接时原因是 `previous_writer_not_released`，冷启动时是 `writer_lock_held`。请检查持锁进程和存储状态。共用此日志的流暂时不可用，待确认文件应保留。后台继续重试，取得写锁并核验日志后自动恢复。
 
-打开日志失败后，身份检查、回滚预演和读写打开共用退避期限。间隔从 250 毫秒逐次翻倍至 8 秒，到达 10 秒写锁告警界限时会提前复查。`journal.retry_delay_ms` 给出上次安排的等待毫秒数。等待期间请求直接返回已记录的错误，持久化能力保持关闭。到期后的首次轮询会自动重试，核验成功后清除错误和等待间隔。
+打开日志失败后，身份检查、回滚预演和读写打开共用退避期限。间隔从 250 毫秒逐次翻倍至 8 秒，到达 10 秒写锁告警界限时会提前复查。`journal.retry_delay_ms` 给出上次安排的等待毫秒数。等待期间请求直接返回已记录的错误，持久化能力保持关闭。到期后的首次轮询会自动重试，核验成功后清除错误和等待间隔。交接时收到释放通知或连接断开，后台线程立即重新核验。若锁仍被占用，重试间隔从 250 毫秒重新开始，锁竞争告警计时保持不变。
 
 启动时 `journal_checking` 期间持久化能力为 false。没有日志目录时报告 `journal_not_open`，可以首次调用 `agent.events.open`。目录存在却缺库时报告 `journal_missing`。50 毫秒内确认释放时报告 `journal.release=confirmed`，已排队仍在等待时为 `pending`。后者即使未留下释放标记，接手方独占重开并核对身份后也会报告 `journal.transfer=recovered`，无需人工处置。释放失败或通知丢失分别为 `failed` 或 `unknown`。
 

@@ -1193,6 +1193,10 @@ Run `unset HERDR_SESSION` and `cargo nextest run --locked --bin herdr -E 'test(p
 | OR5 | Warn on every failed attempt | `opening_errors_log_one_reason_and_back_off_even_when_the_cause_changes` |
 | OR6 | Omit the structured reason field | `opening_errors_log_one_reason_and_back_off_even_when_the_cause_changes` |
 | OR7 | Keep the initial delay on repeated failures | `opening_errors_log_one_reason_and_back_off_even_when_the_cause_changes` |
+| OR8 | Leave the pending deadline in effect on release | `release_notice_reopens_in_the_same_job_even_at_maximum_backoff` |
+| OR9 | Carry the eight-second delay across a pending release with the lock still held | `release_notice_reopens_in_the_same_job_even_at_maximum_backoff` |
+
+Run `unset HERDR_SESSION` and `cargo nextest run --locked --bin herdr -E 'test(release_notice_reopens)'`. The clock stops at the ten-second escalation. With the lock available the test only observes cached status after sending the byte or EOF. A second open must then fail with `writer_busy`. With the old lock held the test checks that the alarm survives and probes at 249 and 250 ms.
 
 ## Rollback boundaries, legacy manifests and sender retries
 

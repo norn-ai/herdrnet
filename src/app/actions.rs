@@ -1874,6 +1874,7 @@ impl AppState {
             // An agent that leaves takes its remote answers along below; the
             // change still happened while they were on.
             let remote_answers = terminal.remote_answers();
+            let had_session = terminal.has_session_identity();
             let mutation = update(terminal)?;
             let completion_reset = mutation.session_ref_changed
                 || mutation
@@ -1882,7 +1883,11 @@ impl AppState {
                     .is_some_and(|change| change.previous_agent_label != change.agent_label);
             if completion_reset {
                 terminal.last_agent_completion_seq = None;
-                terminal.clear_agent_conversation();
+                if !had_session && mutation.session_ref_changed && !mutation.agent_left() {
+                    terminal.recognize_first_session();
+                } else {
+                    terminal.clear_agent_conversation();
+                }
             }
             if mutation.agent_left() {
                 // Remote answers belong to the agent, not the pane. A native

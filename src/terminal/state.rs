@@ -2279,8 +2279,12 @@ impl TerminalState {
             return None;
         }
         *next_reply_seq += 1;
-        self.agent_replies
-            .push(*next_reply_seq, report.text, report.truncated);
+        self.agent_replies.push(
+            *next_reply_seq,
+            report.text,
+            report.truncated,
+            report.agent_session_id.map(|id| (report.source, id)),
+        );
         Some(*next_reply_seq)
     }
 
@@ -2413,6 +2417,27 @@ impl TerminalState {
     /// require one yet.
     pub fn restore_remote_answers_after_handoff(&mut self) {
         self.remote_answers = true;
+    }
+
+    pub(crate) fn has_session_identity(&self) -> bool {
+        self.hook_authority
+            .as_ref()
+            .is_some_and(|h| h.session_ref.is_some())
+            || self.persisted_agent_session.is_some()
+    }
+
+    // Stop may beat the first successful session report after a resume.
+    // Keep only replies whose reporting integration and native id now agree.
+    pub(crate) fn recognize_first_session(&mut self) {
+        if let Some((source, _, crate::agent_resume::AgentSessionRefKind::Id, id)) =
+            self.current_session_identity_for_persistence()
+        {
+            self.agent_replies.recognize(&source, &id);
+        } else {
+            self.agent_replies.clear();
+        }
+        self.agent_tool_calls.clear();
+        self.agent_requests.clear();
     }
 
     /// Drops the replies, tool calls, and pending requests that belong to the

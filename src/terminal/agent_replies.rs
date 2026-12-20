@@ -14,6 +14,7 @@ pub const MAX_AGENT_REPLY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentReply {
+    owner: Option<(String, String)>,
     pub seq: u64,
     pub text: String,
     pub truncated: bool,
@@ -37,13 +38,20 @@ pub struct AgentReplies {
 }
 
 impl AgentReplies {
-    pub fn push(&mut self, seq: u64, mut text: String, truncated: bool) {
+    pub fn push(
+        &mut self,
+        seq: u64,
+        mut text: String,
+        truncated: bool,
+        owner: Option<(String, String)>,
+    ) {
         let truncated = truncate_to_char_boundary(&mut text, MAX_AGENT_REPLY_BYTES) || truncated;
         if self.replies.len() == MAX_AGENT_REPLIES {
             self.replies.pop_front();
         }
         self.replies.push_back(AgentReply {
             seq,
+            owner,
             text,
             truncated,
         });
@@ -58,6 +66,15 @@ impl AgentReplies {
         self.replies
             .iter()
             .filter(move |reply| after_seq.is_none_or(|after_seq| reply.seq > after_seq))
+    }
+
+    pub(super) fn recognize(&mut self, source: &str, id: &str) {
+        self.replies.retain(|reply| {
+            reply
+                .owner
+                .as_ref()
+                .is_some_and(|(s, i)| s == source && i == id)
+        });
     }
 
     pub fn clear(&mut self) {
@@ -76,7 +93,7 @@ mod tests {
         assert_eq!(replies.after(None).count(), 0);
 
         for seq in 1..=(MAX_AGENT_REPLIES as u64 + 2) {
-            replies.push(seq, format!("reply {seq}"), false);
+            replies.push(seq, format!("reply {seq}"), false, None);
         }
 
         let seqs: Vec<u64> = replies.after(None).map(|reply| reply.seq).collect();
@@ -86,6 +103,7 @@ mod tests {
             replies.after(None).next(),
             Some(&AgentReply {
                 seq: 3,
+                owner: None,
                 text: "reply 3".into(),
                 truncated: false,
             })
@@ -96,7 +114,7 @@ mod tests {
     fn filters_replies_after_a_seq() {
         let mut replies = AgentReplies::default();
         for seq in [4, 7, 9] {
-            replies.push(seq, format!("reply {seq}"), false);
+            replies.push(seq, format!("reply {seq}"), false, None);
         }
 
         let after = |seq| {
@@ -115,9 +133,9 @@ mod tests {
     fn truncates_text_at_a_utf8_character_boundary() {
         let mut replies = AgentReplies::default();
         let text = "界".repeat(MAX_AGENT_REPLY_BYTES);
-        replies.push(1, text.clone(), false);
-        replies.push(2, "short".into(), true);
-        replies.push(3, "a".repeat(MAX_AGENT_REPLY_BYTES), false);
+        replies.push(1, text.clone(), false, None);
+        replies.push(2, "short".into(), true, None);
+        replies.push(3, "a".repeat(MAX_AGENT_REPLY_BYTES), false, None);
 
         let stored: Vec<&AgentReply> = replies.after(None).collect();
         assert_eq!(stored[0].text.len(), MAX_AGENT_REPLY_BYTES / 3 * 3);
@@ -132,7 +150,7 @@ mod tests {
     #[test]
     fn clear_drops_every_reply() {
         let mut replies = AgentReplies::default();
-        replies.push(1, "one".into(), false);
+        replies.push(1, "one".into(), false, None);
 
         replies.clear();
 

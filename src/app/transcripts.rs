@@ -543,12 +543,18 @@ impl Feed {
         gaps
     }
 
-    fn advance_cursor(&mut self, generation: Option<&str>, after: Option<u64>) {
-        if generation == Some(&self.generation) {
-            if let Some(cursor) = after.filter(|seq| *seq <= self.through) {
-                self.consumed = self.consumed.max(cursor);
-            }
+    fn advance_cursor(&mut self, generation: Option<&str>, after: Option<u64>) -> &'static str {
+        let Some(cursor) = after else {
+            return "after_seq_required";
+        };
+        if generation != Some(&self.generation) {
+            return "generation_mismatch";
         }
+        if cursor > self.through {
+            return "ahead_of_stream";
+        }
+        self.consumed = self.consumed.max(cursor);
+        "accepted"
     }
 
     fn ensure_exit(&mut self) {
@@ -855,8 +861,9 @@ impl App {
         if Binding::current(self.state.terminals.get(id)?, child)? != feed.binding {
             return None;
         }
-        feed.advance_cursor(generation, after);
+        let cursor = feed.advance_cursor(generation, after);
         let mut status = feed.status(id);
+        status["cursor_status"] = json!(cursor);
         status["gaps"] = json!(feed.gaps(after.unwrap_or_default()));
         let tools = self.state.terminals.get(id)?.agent_tool_calls();
         status["events"] = json!(feed
@@ -1982,14 +1989,22 @@ mod tests {
             app.transcripts.live.insert(id.clone(), feed);
             let first = read(&mut app, json!({"target":target}));
             assert_eq!(first["result"]["stream"]["events"][0]["seq"], 1);
+            assert_eq!(
+                first["result"]["stream"]["cursor_status"],
+                "after_seq_required"
+            );
             let stale = read(
                 &mut app,
                 json!({"target":target,"generation":"wrong","after_seq":cap}),
             );
             assert_eq!(stale["error"]["code"], "agent_events_reset");
-            read(
+            let ahead = read(
                 &mut app,
                 json!({"target":target,"generation":generation,"after_seq":cap+10}),
+            );
+            assert_eq!(
+                ahead["result"]["stream"]["cursor_status"],
+                "ahead_of_stream"
             );
             let feed = app.transcripts.live.get_mut(&id).unwrap();
             let mut scan = feed.scan.take().unwrap();
@@ -2032,6 +2047,7 @@ mod tests {
                 json!({"target":target,"generation":generation,"after_seq":1}),
             );
             assert_eq!(resumed["result"]["stream"]["gaps"], json!([]));
+            assert_eq!(resumed["result"]["stream"]["cursor_status"], "accepted");
         }
     }
 

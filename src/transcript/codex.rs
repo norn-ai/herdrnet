@@ -1,6 +1,14 @@
 use super::*;
 use crate::terminal::agent_replies::MAX_AGENT_REPLY_BYTES;
 
+fn limit_reply(reply: &mut Value) {
+    if let Some(Value::String(text)) = reply.get_mut("text") {
+        let truncated = text.len() > MAX_AGENT_REPLY_BYTES;
+        text.truncate(text.floor_char_boundary(MAX_AGENT_REPLY_BYTES));
+        reply["truncated"] = json!(truncated);
+    }
+}
+
 impl Reader {
     pub(super) fn codex(&mut self, row: &Value, held: bool) -> Check {
         let p = &row["payload"];
@@ -34,8 +42,11 @@ impl Reader {
             if self.end.is_some() && !held {
                 self.finish();
             }
-            if self.turn.is_some() || self.finished.contains(turn) {
-                return Err("unsettled_turn");
+            if self.finished.contains(turn) || self.turn.as_deref() == Some(turn) {
+                return Ok(());
+            }
+            if self.turn.is_some() {
+                self.isolate_turn("unsettled_turn");
             }
             self.turn = Some(turn.into());
             return Ok(());
@@ -47,6 +58,9 @@ impl Reader {
         let item = &p["item"];
         if kind == "item_completed" && p["thread_id"] != self.session {
             return Err("thread_mismatch");
+        }
+        if self.isolating {
+            return Ok(());
         }
         let late = self.finished.contains(turn);
         if self.turn.as_deref() != Some(turn) && !late {
@@ -71,25 +85,16 @@ impl Reader {
                 self.pending = None;
                 event["reason"] = json!("cancelled");
             } else {
-                let text = self
-                    .pending
-                    .as_ref()
-                    .and_then(|v| v["text"].as_str())
-                    .map(str::to_owned);
-                if !matches!(
-                    p.get("last_agent_message"),
-                    Some(Value::Null | Value::String(_))
-                ) || text.as_deref()
-                    != p["last_agent_message"].as_str().filter(|s| !s.is_empty())
-                {
-                    return Err("final_mismatch");
+                // The summary is optional evidence. Never produce text from it.
+                // A present string must match the full item before truncation.
+                let text = self.pending.as_ref().and_then(|v| v["text"].as_str());
+                match p.get("last_agent_message") {
+                    Some(Value::Null) => {}
+                    Some(Value::String(summary)) if text.unwrap_or_default() == summary => {}
+                    _ => return Err("final_mismatch"),
                 }
                 if let Some(reply) = &mut self.pending {
-                    let mut text = text.unwrap_or_default();
-                    let truncated = text.len() > MAX_AGENT_REPLY_BYTES;
-                    text.truncate(text.floor_char_boundary(MAX_AGENT_REPLY_BYTES));
-                    reply["text"] = json!(text);
-                    reply["truncated"] = json!(truncated);
+                    limit_reply(reply);
                 }
                 event["reason"] = json!("completed");
             }
@@ -111,8 +116,15 @@ impl Reader {
             return Ok(());
         }
         if ty == "UserMessage" {
-            if self.end.is_some() || self.pending.is_some() {
-                return Err("input_after_final");
+            if self.end.is_some() {
+                return Err("input_after_completion");
+            }
+            // A joined input supersedes the apparent final. Publish it once
+            // for the inputs present when it was observed, before joining.
+            if let Some(mut earlier) = self.pending.take() {
+                earlier["phase"] = json!("progress");
+                limit_reply(&mut earlier);
+                self.publish(earlier);
             }
             self.inputs.push(id.into());
             return Ok(());
@@ -166,13 +178,11 @@ impl Reader {
         }
         event["type"] = json!("reply");
         event["phase"] = json!(phase);
+        event["text"] = Value::String(text);
         if phase == "final" {
-            event["text"] = json!(text);
             self.pending = Some(event);
         } else {
-            event["truncated"] = json!(text.len() > MAX_AGENT_REPLY_BYTES);
-            text.truncate(text.floor_char_boundary(MAX_AGENT_REPLY_BYTES));
-            event["text"] = json!(text);
+            limit_reply(&mut event);
             self.publish(event);
         }
         Ok(())

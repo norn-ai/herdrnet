@@ -7,7 +7,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 #[derive(Default)]
 pub(super) struct Evidence {
     blocks: HashSet<(String, u64)>,
-    before_tool: Vec<Value>,
+    pub(super) before_tool: Vec<Value>,
 }
 
 fn timestamp(value: &Value) -> Option<u64> {

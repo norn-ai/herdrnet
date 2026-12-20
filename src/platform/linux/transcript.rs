@@ -1,6 +1,6 @@
 use super::foreground_process_group_id;
 use crate::platform::TranscriptOwner;
-use crate::transcript::{AGY_SHA256, CLAUDE_VERSION};
+use crate::transcript::{AGY_SHA256, CLAUDE_SHA256, CLAUDE_VERSION, CODEX_SHA256};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -87,29 +87,41 @@ fn open_regular(path: &Path) -> Option<(File, fs::Metadata)> {
 
 // Never run an executable supplied by a pane to ask for its version. Cache
 // the build check by file identity so a poll never rehashes an unchanged binary.
-fn verified_agy(exe: &Path) -> Option<bool> {
+fn verified_build(exe: &Path, cli: &str) -> Option<fs::Metadata> {
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<(fs::Metadata, bool)>> = Mutex::new(None);
+    // An upgrade can leave several builds running concurrently. A rejected
+    // build must not evict a running build on every poll.
+    type Cache = Mutex<std::collections::VecDeque<(fs::Metadata, bool)>>;
+    static CLAUDE: Cache = Mutex::new(std::collections::VecDeque::new());
+    static CODEX: Cache = Mutex::new(std::collections::VecDeque::new());
+    static AGY: Cache = Mutex::new(std::collections::VecDeque::new());
+    let (cache, expected) = match cli {
+        "claude" => (&CLAUDE, CLAUDE_SHA256),
+        "codex" => (&CODEX, CODEX_SHA256),
+        "agy" => (&AGY, AGY_SHA256),
+        _ => return None,
+    };
     let mut binary = File::open(exe).ok()?;
     let meta = binary.metadata().ok()?;
-    if meta.len() != 369_959_912 {
-        return Some(false);
-    }
-    let mut cache = CACHE.lock().ok()?;
-    if let Some((old, verified)) = cache.as_ref() {
-        if old.dev() == meta.dev()
-            && old.ino() == meta.ino()
-            && old.ctime() == meta.ctime()
-            && old.ctime_nsec() == meta.ctime_nsec()
-        {
-            return Some(*verified);
-        }
+    let mut cache = cache.lock().ok()?;
+    if let Some((_, verified)) = cache.iter().find(|(old, _)| same_build(old, &meta)) {
+        return verified.then_some(meta);
     }
     let mut hash = Sha256::new();
     std::io::copy(&mut binary, &mut hash).ok()?;
-    let verified = format!("{:x}", hash.finalize()) == AGY_SHA256;
-    *cache = Some((meta, verified));
-    Some(verified)
+    let verified = format!("{:x}", hash.finalize()) == expected;
+    if cache.len() == 16 {
+        cache.pop_front();
+    }
+    cache.push_back((meta.clone(), verified));
+    verified.then_some(meta)
+}
+
+fn same_build(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
 }
 
 // Restrict agy to the interactive launch options we verified. In particular,
@@ -161,25 +173,18 @@ pub(crate) fn owned_transcript(child: u32, cli: &str, id: &str) -> Option<(Trans
     let pid = foreground_process_group_id(child)?;
     let born = birth(pid)?;
     let exe = PathBuf::from(format!("/proc/{pid}/exe"));
-    let target = fs::read_link(&exe).ok()?;
+    let build = verified_build(&exe, cli)?;
     let home = std::env::home_dir()?.canonicalize().ok()?;
     if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
         return None;
     }
     let (file, actual) = match cli {
-        "codex" if target.file_name()? == "codex" => writable_transcript(pid, &home, cli, id)?,
-        "claude"
-            if target
-                == home
-                    .join(".local/share/claude/versions")
-                    .join(CLAUDE_VERSION) =>
-        {
-            open_regular(&claude_path(&home, pid, born, id)?)?
-        }
-        "agy" if verified_agy(&exe)? => open_regular(&agy_path(&home, pid, id)?)?,
+        "codex" => writable_transcript(pid, &home, cli, id)?,
+        "claude" => open_regular(&claude_path(&home, pid, born, id)?)?,
+        "agy" => open_regular(&agy_path(&home, pid, id)?)?,
         _ => return None,
     };
-    if fs::read_link(exe).ok()? != target {
+    if !same_build(&build, &fs::metadata(exe).ok()?) {
         return None;
     }
     if birth(pid)? != born || foreground_process_group_id(child)? != pid {

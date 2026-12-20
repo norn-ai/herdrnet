@@ -644,3 +644,173 @@ fn progress_waits_for_newline_and_truncates_only_on_character_boundaries() {
         assert_eq!(r.events[0]["text"].as_str().unwrap().len(), 65535);
     }
 }
+
+#[test]
+fn null_completion_summary_uses_only_the_same_turn_completed_item() {
+    for text in ["", "answer"] {
+        let mut rows = codex();
+        rows.extend([
+            message("one", "a", "final_answer", text),
+            event(json!({"type":"task_complete","turn_id":"one","last_agent_message":null})),
+        ]);
+        let reader = replay("codex", &rows);
+        assert_eq!(reader.paused, None);
+        assert_eq!(reader.issues.count, 0);
+        assert_eq!(of(&reader, "turn.ended").len(), 1);
+        assert_eq!(of(&reader, "reply").len(), usize::from(!text.is_empty()));
+        if !text.is_empty() {
+            assert_eq!(reader.events[0]["text"], text);
+            assert_eq!(reader.events[0]["phase"], "final");
+        }
+    }
+}
+
+#[test]
+fn joined_input_after_final_keeps_original_audience_and_one_end() {
+    let mut rows = codex();
+    rows.push(message("one", "first", "final_answer", "earlier"));
+    let mut r = replay("codex", &rows);
+    assert!(r.events.is_empty());
+    rows.push(item("one", json!({"type":"UserMessage","id":"joined"})));
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert_eq!(r.events.len(), 1);
+    assert_eq!(r.events[0]["inputs"], json!(["input-one"]));
+    assert_eq!(r.events[0]["phase"], "progress");
+    assert_eq!(r.events[0]["text"], "earlier");
+    rows.extend([
+        message("one", "last", "final_answer", "later"),
+        complete("one", "later"),
+    ]);
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert_eq!(r.events.len(), 3);
+    assert_eq!(r.events[1]["phase"], "final");
+    assert_eq!(r.events[1]["text"], "later");
+    assert_eq!(r.events[1]["inputs"], json!(["input-one", "joined"]));
+    assert_eq!(r.events[2]["type"], "turn.ended");
+    assert_eq!(r.events[2]["inputs"], r.events[1]["inputs"]);
+    assert_eq!(r.issues.count, 0);
+}
+
+#[test]
+fn held_end_defers_next_start_without_losing_it() {
+    let mut rows = codex();
+    rows.extend([
+        message("one", "first", "final_answer", "done"),
+        complete("one", "done"),
+    ]);
+    rows.extend(start("two"));
+    rows.push(message("two", "second", "commentary", "running"));
+    let mut r = Reader::new("codex", "main", 0);
+    r.poll(Cursor::new(lines(&rows)), true, false);
+    assert!(r.events.is_empty());
+    assert_eq!(r.paused, None);
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert_eq!(r.events.len(), 3);
+    assert_eq!(r.events[1]["type"], "turn.ended");
+    assert_eq!(r.events[2]["turn_id"], "two");
+    assert_eq!(r.issues.count, 0);
+}
+
+#[test]
+fn bad_turn_never_publishes_its_final_and_recovers_at_the_next_start() {
+    let mut rows = codex();
+    rows.extend([
+        message("one", "first", "final_answer", "private"),
+        complete("one", "conflict"),
+    ]);
+    let mut r = replay("codex", &rows);
+    assert_eq!(r.paused, Some("final_mismatch"));
+    assert_eq!(r.issues.count, 1);
+    rows.push(message("one", "late", "commentary", "private"));
+    rows.extend(start("two"));
+    rows.extend([
+        message("two", "last", "final_answer", "ok"),
+        complete("two", "ok"),
+    ]);
+    for reader in [&mut r, &mut Reader::new("codex", "main", 0)] {
+        reader.poll(Cursor::new(lines(&rows)), false, false);
+        assert_eq!(reader.paused, None);
+        assert_eq!(reader.issues.count, 1);
+        assert_eq!(reader.issues.last_reason, Some("final_mismatch"));
+        assert_eq!(reader.events.len(), 2);
+        assert_eq!(reader.events[0]["text"], "ok");
+        assert_eq!(reader.events[1]["turn_id"], "two");
+        assert!(!json!(reader.events).to_string().contains("private"));
+    }
+}
+
+#[test]
+fn source_failures_require_rebinding_even_if_followed_by_valid_rows() {
+    let mut rows = codex();
+    rows[0]["payload"]["thread_source"] = json!("subagent");
+    let mut r = replay("codex", &rows);
+    rows.extend(codex());
+    rows.push(message("one", "a", "commentary", "private"));
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert_eq!(r.paused, Some("unverified_thread"));
+    assert_eq!(r.issues.count, 0);
+    assert!(r.events.is_empty());
+}
+
+#[test]
+fn transient_io_retries_the_same_offset_with_pending_final_intact() {
+    let mut rows = codex();
+    rows.push(message("one", "a", "final_answer", "ok"));
+    let mut r = replay("codex", &rows);
+    let offset = r.offset;
+    r.poll(Cursor::new(""), false, false);
+    assert_eq!(r.paused, Some("file_truncated"));
+    assert_eq!(r.offset, offset);
+    let mut r = replay("codex", &rows);
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::Other.into())
+        }
+    }
+    impl Seek for Broken {
+        fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+            Err(std::io::ErrorKind::Other.into())
+        }
+    }
+    r.poll(std::io::BufReader::new(Broken), false, false);
+    assert_eq!(r.paused, Some("read_failed"));
+    assert_eq!(r.offset, offset);
+    rows.push(complete("one", "ok"));
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert_eq!(r.paused, None);
+    assert_eq!(r.events.len(), 2);
+    assert_eq!(r.events[0]["text"], "ok");
+}
+
+#[test]
+fn local_block_errors_wait_for_fresh_main_input() {
+    for cli in ["claude", "agy"] {
+        let mut rows = candidate_rows(cli);
+        if cli == "claude" {
+            rows[1]["apiBlockIndex"] = Value::Null;
+        } else {
+            rows[1]["step_index"] = Value::Null;
+        }
+        let mut r = replay(cli, &rows);
+        assert!(r.events.is_empty());
+        assert_eq!(r.paused.map(recovery), Some("next_turn"));
+        let mut input = rows[0].clone();
+        let mut reply = rows.last().unwrap().clone();
+        if cli == "claude" {
+            input["uuid"] = json!("fresh");
+            let mut queued = input.clone();
+            queued["promptSource"] = json!("queued");
+            rows.extend([queued, reply.clone()]);
+            reply["uuid"] = json!("new");
+        } else {
+            input["step_index"] = json!(5);
+            reply["step_index"] = json!(6);
+        }
+        rows.extend([input, reply]);
+        r.poll(Cursor::new(lines(&rows)), false, false);
+        assert_eq!(r.paused, None);
+        assert_eq!(r.events.len(), 1);
+        assert_eq!(r.issues.count, 1);
+    }
+}

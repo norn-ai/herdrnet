@@ -653,6 +653,10 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 原生安装的 Claude Code 2.1.352 和已验证构建的 agy 1.6.1 在交互模式下只将完整公开正文发布为进展。Claude 要求前台进程与会话登记信息匹配。agy 要求进程持有会话写锁，且可执行文件摘要和启动选项符合能力查询列出的范围。请分别检查 `public_messages` 和 `complete`。两者的 `final` 和 `complete` 均为 false，原因见 `complete_paused`。Stop 摘要或无工具调用的正文之后仍可能有后续工作。文本提问不会生成远程请求。旧最终回复和调用接口的语义不变。
 
+Linux 按能力查询中的 `build_sha256` 验证前台程序，不依赖文件名。Codex 仍须持有用户线程记录的可写描述符。候选最终回复之后若有追加输入，先前的回复作为进展，只关联原有输入。完成摘要为 null 时不提供正文，为字符串时须与末条完整回答一致。
+
+在活跃实例和读取结果中同时查看 `paused` 和 `recovery`。`retry` 表示重新核验归属或从原位置重试读取。`next_turn` 表示丢弃异常轮次尚未确认的输出，等到已核验的新轮次或明确输入后自动恢复。`new_binding` 表示来源身份、格式、文件完整性或读取线程出现问题，须重新绑定。恢复后仍可查看 `isolated_turns`、`last_turn_issue` 和 `last_turn_issue_offset`。诊断信息不包含记录正文。
+
 ## 智能体对话历史
 
 `agent.history` 返回 Claude Code、Codex 和 Antigravity CLI 智能体当前会话最近的对话。它不像 `agent.replies` 那样保存在服务器内存里：服务器在单独的线程上读取智能体自己的对话记录文件的末尾，所以读取期间服务器仍在处理其他请求。文件按 Herdr 为 pane 记下的会话 id（`agent.get` 中的 `agent_session`），在运行服务器的用户的主目录下、该智能体的默认数据目录里查找，因此 `/clear` 之后换了新的会话 id 会读新文件，而自定义了数据目录（`CLAUDE_CONFIG_DIR`、`CODEX_HOME`）的智能体找不到。

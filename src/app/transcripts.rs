@@ -5,7 +5,10 @@ use crate::{
     agent_resume::{is_official_agent_source, AgentSessionRefKind},
     platform::{self, TranscriptOwner},
     terminal::{TerminalId, TerminalState},
-    transcript::{Reader, AGY_SHA256, AGY_VERSION, CLAUDE_VERSION, MAX_EVENTS, VERSION},
+    transcript::{
+        recovery, Reader, TurnIssues, AGY_SHA256, AGY_VERSION, CLAUDE_SHA256, CLAUDE_VERSION,
+        CODEX_SHA256, MAX_EVENTS, VERSION,
+    },
 };
 use serde_json::{json, Value};
 use std::{
@@ -80,6 +83,8 @@ impl Scan {
 }
 
 struct Feed {
+    terminal: TerminalId,
+    issues: TurnIssues,
     binding: Binding,
     scan: Option<Scan>,
     pending: Option<mpsc::Receiver<Scan>>,
@@ -90,8 +95,10 @@ struct Feed {
 }
 
 impl Feed {
-    fn new(binding: Binding) -> Self {
+    fn new(terminal: TerminalId, binding: Binding) -> Self {
         Self {
+            terminal,
+            issues: TurnIssues::default(),
             binding,
             scan: Some(Scan::default()),
             pending: None,
@@ -101,16 +108,37 @@ impl Feed {
             instance: None,
         }
     }
+    fn transition(&mut self, reason: Option<&'static str>) {
+        if self.paused == reason {
+            return;
+        }
+        if let Some(reason) = reason {
+            tracing::warn!(terminal = %self.terminal, cli = %self.binding.cli, reason, recovery = recovery(reason), "transcript paused");
+        } else if self.paused.is_some_and(|r| r != "checking") {
+            tracing::info!(terminal = %self.terminal, cli = %self.binding.cli, previous = self.paused, "transcript resumed");
+        }
+        self.paused = reason;
+    }
     fn accept(&mut self, mut scan: Scan, held: bool) {
-        self.paused = scan.error;
+        self.transition(scan.error);
         if let Some(owner) = scan.owner {
             self.instance = Some(format!("{}-{}", owner.pid, owner.born));
         }
         if let Some(reader) = &mut scan.reader {
+            if reader.issues.count != self.issues.count {
+                self.issues = reader.issues;
+                tracing::warn!(terminal = %self.terminal, cli = %self.binding.cli, reason = self.issues.last_reason,
+                    offset = self.issues.offset, isolated_turns = self.issues.count, "transcript turn isolated");
+            }
             self.version = reader.version.clone();
             // A real waiting connection can arrive while the file read runs.
             while let Some(next) = reader.events.front() {
-                if held && (next["phase"] == "final" || next["type"] == "turn.ended") {
+                if (held
+                    || scan
+                        .error
+                        .is_some_and(|reason| recovery(reason) != "next_turn"))
+                    && (next["phase"] == "final" || next["type"] == "turn.ended")
+                {
                     break;
                 }
                 let Some(mut event) = reader.events.pop_front() else {
@@ -138,9 +166,15 @@ impl Feed {
                     self.accept(scan, waiting || background);
                 }
                 Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => self.paused = Some("reader_failed"),
+                Err(mpsc::TryRecvError::Disconnected) => self.transition(Some("reader_failed")),
             }
             self.pending = None;
+        }
+        if self
+            .paused
+            .is_some_and(|reason| recovery(reason) == "new_binding")
+        {
+            return;
         }
         let Some(mut scan) = self.scan.take() else {
             return;
@@ -158,6 +192,9 @@ impl Feed {
         json!({
             "terminal_id":id, "cli":self.binding.cli, "session_id":self.binding.session,
             "instance":self.instance, "cli_version":self.version, "paused":self.paused,
+            "recovery":self.paused.map(recovery),
+            "isolated_turns":self.issues.count, "last_turn_issue":self.issues.last_reason,
+            "last_turn_issue_offset":self.issues.last_reason.map(|_| self.issues.offset),
             "first_seq":self.events.front().map(|e|&e["seq"]),
             "last_seq":self.events.back().map(|e|&e["seq"])
         })
@@ -185,17 +222,17 @@ impl Feeds {
             "handoff":false, "ready":false, "active":active, "exited":self.exited,
             "integrations":{
                 "codex":{
-                    "format":"event_msg.item_completed", "cli_version":VERSION,
+                    "format":"event_msg.item_completed", "cli_version":VERSION,"build_sha256":CODEX_SHA256,
                     "ownership":linux, "public_messages":linux,
                     "identity":["thread_id","turn_id","item.id"],
-                    "progress":["commentary","delivery=async"],
+                    "progress":["commentary","delivery=async","final_answer before joined input"],
                     "final":"final_answer + task_complete", "complete":"task_complete",
                     "cancel":"turn_aborted", "tools":"CommandExecution", "answerable":[]
                 },
                 "claude":{
                     "format":"assistant.text", "cli_version":CLAUDE_VERSION, "ownership":linux,
                     "mode":"interactive","owner_evidence":"interactive_session_registry",
-                    "public_messages":linux, "complete_paused":"continuation_unverified", "install":"native",
+                    "public_messages":linux, "complete_paused":"continuation_unverified", "build_sha256":CLAUDE_SHA256,
                     "identity":["sessionId","uuid","apiBlockIndex"],
                     "progress":linux, "final":false, "complete":false, "cancel":false,
                     "tools":false, "answerable":[]
@@ -287,7 +324,7 @@ impl App {
             let feed = feeds
                 .live
                 .entry(id.clone())
-                .or_insert_with(|| Feed::new(binding));
+                .or_insert_with(|| Feed::new(id.clone(), binding));
             feed.poll(
                 !t.agent_requests().is_empty(),
                 t.pending_background_work_active(),
@@ -331,6 +368,46 @@ mod tests {
         workspace::Workspace,
     };
 
+    #[test]
+    fn active_info_preserves_isolated_turn_diagnostics_after_recovery() {
+        let mut feeds = Feeds::default();
+        let id = TerminalId::alloc();
+        let mut feed = Feed::new(
+            id.clone(),
+            Binding {
+                child: 1,
+                epoch: 1,
+                cli: "codex".into(),
+                session: "main".into(),
+            },
+        );
+        let mut reader = Reader::new("codex", "main", 0);
+        reader.issues = TurnIssues {
+            count: 1,
+            last_reason: Some("final_mismatch"),
+            offset: 42,
+        };
+        feed.accept(
+            Scan {
+                reader: Some(reader),
+                error: Some("final_mismatch"),
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(feed.status(&id)["recovery"], "next_turn");
+        feed.transition(Some("read_failed"));
+        assert_eq!(feed.status(&id)["recovery"], "retry");
+        feed.transition(None);
+        feeds.live.insert(id, feed);
+        let info = feeds.info();
+        let active = &info["active"][0];
+        assert!(active["paused"].is_null() && active["recovery"].is_null());
+        assert_eq!(active["isolated_turns"], 1);
+        assert_eq!(active["last_turn_issue"], "final_mismatch");
+        assert_eq!(active["last_turn_issue_offset"], 42);
+    }
+
     #[tokio::test]
     async fn read_checks_the_current_binding_before_the_next_scan() {
         let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -358,7 +435,7 @@ mod tests {
         let (runtime, _rx) = TerminalRuntime::test_with_channel(80, 24);
         runtime.test_set_child_pid(40000);
         app.terminal_runtimes.insert(id.clone(), runtime);
-        let mut feed = Feed::new(Binding::current(t, 40000).unwrap());
+        let mut feed = Feed::new(id.clone(), Binding::current(t, 40000).unwrap());
         let mut reader = Reader::new("codex", "main", 0);
         reader.events.extend([
             json!({"seq":1,"type":"reply","phase":"progress","text":"waiting"}),

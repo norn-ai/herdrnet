@@ -651,6 +651,8 @@ Use the commands above on clean sources before and after each batch. For each Ru
 
 All 108 Rust mutations and 23 Python mutations were detected. Each of nine independent Rust copies passed 29 clean tests before and after the batch. The four sender tests also passed before and after mutation. Five additional probes for D19, D21, D22, D30 and N3 selected more direct witnesses and count only once per row. In D22 replace `AND reader=?` in the cursor lookup with `AND ? IS NOT NULL`. In D30 replace `WHERE e.log=?` in the event query with `WHERE ? IS NOT NULL`. Keeping the parameter bound makes both mutations reach the read. D22 allows an unknown reader and D30 returns foreign events in an otherwise empty log.
 
+Both original witnesses also detected D19 and D21 on the full target. The two runs for each ID used byte-identical production changes at `10501bd0`. The additional tests localize the cause. In D19 replace the final `tx.commit()?;` in `Store::commit` with `drop(tx);`. The original tamper test updates zero rows and fails at `store_tests.rs:244` because the empty stream produces no gap. The replay test fails earlier in the logical sequence at line 53 with checkpoint `(0, null)` instead of revision 1 and offset 999. In D21 change only `WHERE log=?` to `WHERE log!=?` in the high-water update. The original abort test fails at line 125 after deleting sequence 2 because the high-water mark stayed zero. The replay test observes 0 instead of 600 at line 55. Both original failures follow from the respective mutation. Neither is an unrelated SQL execution error.
+
 W22 illustrates a separate mutation error. The original probe substituted a row-returning `SELECT` in `execute`. This produced `journal_invalid` during request creation and failed the typed ingress test for an unrelated reason. For W22 remove the complete `tx.execute("INSERT INTO pending VALUES(?,?,?)", params![log, id, body])?;` statement. Leave the event, receipt and withdrawal paths unchanged. The typed ingress test supplies the disconnect explicitly. The PTY test requires the worker to discover the pending request after reopening and append its withdrawal. With the insertion removed, the typed test passed and the PTY test read 601 instead of 602 at `worker.rs:764`.
 
 A detection identifies a test that distinguishes a mutation. Its failure mode matters. W23 exposed 64 events before confirmation, where the test requires zero. W10 and W11 instead reached `ownership_unverified` in place of `binding_changed`. W17 reached `checkpoint_changed` in place of `ownership_unverified`. These tests protect the rejection point even when another guard still blocks the operation. X3 triggered the reader's debug assertion on a full queue. S8 reached a directory read and raised `IsADirectoryError` instead of the expected validation error. Count S8 as a test error, separately from assertion failures. None of these observations establish how often the fault occurs in use.
@@ -675,9 +677,9 @@ A detection identifies a test that distinguishes a mutation. Its failure mode ma
 | D16 | Allow acknowledgment regression | `out_of_order_and_cross_log_cursors_never_allow_reclamation` |
 | D17 | Use fastest reader for reclamation | `replay_after_disconnect_is_exact_even_after_ack_loss` |
 | D18 | Permit future checkpoint revision | `wrong_future_revision_cannot_skip_a_page` |
-| D19 | Drop transaction instead of committing | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| D19 | Drop transaction instead of committing | `missing_database_or_a_modified_record_is_never_served`, `replay_after_disconnect_is_exact_even_after_ack_loss` |
 | D20 | Forget delivered high water | `only_whole_segments_can_be_reclaimed` |
-| D21 | Update the wrong stream head | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| D21 | Update the wrong stream head | `transaction_abort_never_advances_checkpoint_or_receipt`, `replay_after_disconnect_is_exact_even_after_ack_loss` |
 | D22 | Remove reader isolation in the cursor lookup | `replay_after_disconnect_is_exact_even_after_ack_loss` |
 | D23 | Replace existing binding | `replay_after_disconnect_is_exact_even_after_ack_loss` |
 | D25 | Ignore effective uid | `foreign_owner_is_rejected_even_with_private_modes` |
@@ -852,3 +854,50 @@ All 33 Rust and 17 Python mutations were detected. The clean Rust selection ran 
 | JF48 | Skip the final publication barrier | `test_publishing_barrier_serializes_cleanup_snapshot_and_last_enqueue` |
 | JF49 | Omit the reason from the archived filename | `test_permanent_errors_are_isolated_with_reason_and_do_not_block_followers` |
 | JF50 | Treat only `journal_invalid` as permanent rejection | `ingestion_errors_distinguish_repair_registration_review_and_retry` |
+
+## Transfer, cold recovery and reader retirement
+
+Apply each change alone to production files on top of the changes following `95806007`. Use the full repository, the normal binaries and the existing Linux fixtures. The first seven probes use `cargo test --locked --test live_handoff -- live_handoff_reopens_owned --test-threads=1`. The other probes use `cargo test --locked --bin herdr -- <witness> --test-threads=1`. The live test launches private servers with temporary home, state and runtime directories. It transfers a real PTY and a nonempty database. Verify clean runs before and after mutation. A syntax error, compilation failure or unrelated timeout does not count.
+
+The export and restore mutations each produce `instance_conflict` when reopening. Skipping importer verification loses verified transfer status. Omitting release yields `release_unconfirmed`. The boot probe compares the binding against the host kernel's boot ID. The rollback fixture exits a child with dirty pages and checks the actual hot journal header before reopening. In JT8 the worker returns `rollback_required` and in JT37 it returns `journal_invalid` instead of recovering. JT38 injects an SQLite abort during reclamation, which must roll back the removal. The first pass of JT18, JT22, JT28 and JT30 failed early on writer contention. Discard those runs. The cold-start fixture now waits for ownership before the first tick because the main loop intentionally detaches after a slow release. Repeating each change then failed on the transfer status or the exact gap offset. JT31 and JT34 reach a different SQLite error instead of rejecting a moved database at the pinned-file check. All 38 changes were detected, including seven on the two-server path.
+
+| ID | Mutation | Failing test |
+| --- | --- | --- |
+| JT1 | Omit conversation epoch export | `live_handoff_reopens_owned_journal_before_resuming_the_same_turn` |
+| JT2 | Omit epoch restoration | `live_handoff_reopens_owned_journal_before_resuming_the_same_turn` |
+| JT3 | Skip the importer call to expect_journal | `live_handoff_reopens_owned_journal_before_resuming_the_same_turn` |
+| JT4 | Skip release_journal after commitment | `live_handoff_reopens_owned_journal_before_resuming_the_same_turn` |
+| JT5 | Drop journal_id from the manifest | `live_handoff_reopens_owned_journal_before_resuming_the_same_turn` |
+| JT6 | Replace the kernel boot identity with a constant | `live_handoff_reopens_owned_journal_before_resuming_the_same_turn` |
+| JT7 | Remove reader retirement from headless dispatch | `live_handoff_reopens_owned_journal_before_resuming_the_same_turn` |
+| JT8 | Refuse to defer a read-only rollback to the locked opener | `successor_recovers_hot_rollback_before_identity_check` |
+| JT9 | Skip identity verification after acquiring the lock | `replacement_reopens_the_checked_log_and_replays_an_unacknowledged_event` |
+| JT10 | Create an empty database when the expected one disappeared | `release_and_reader_operations_reject_unpinned_files` |
+| JT11 | Allow retirement with a stale acknowledgment | `retire_only_the_named_reader_at_its_known_ack` |
+| JT12 | Remove the last-reader guard | `retire_only_the_named_reader_at_its_known_ack` |
+| JT13 | Delete matching reader names in every log | `retire_only_the_named_reader_at_its_known_ack` |
+| JT14 | Delete the other reader instead of the requested one | `retire_only_the_named_reader_at_its_known_ack` |
+| JT15 | Skip reclamation on retirement | `retire_only_the_named_reader_at_its_known_ack` |
+| JT16 | Reset blocker age on every update | `retire_only_the_named_reader_at_its_known_ack` |
+| JT17 | Skip blocker discovery when a complete segment appears | `retire_only_the_named_reader_at_its_known_ack` |
+| JT18 | Consume a release as verified without an expected ID | `lost_successor_reports_interrupted_transfer_and_unread_tail` |
+| JT19 | Leave release proof reusable | `transfer_proof_is_consumed_once_and_interruption_remains_visible` |
+| JT20 | Fail to persist an interruption on cold open | `transfer_proof_is_consumed_once_and_interruption_remains_visible` |
+| JT21 | Skip writing the release marker | `lost_successor_reports_interrupted_transfer_and_unread_tail` |
+| JT22 | Skip checking the marker on reopen | `lost_successor_reports_interrupted_transfer_and_unread_tail` |
+| JT23 | Skip subsequent restoration pages | `history_is_lazy_and_open_streams_resume_in_bounded_pages` |
+| JT24 | Omit on-demand loading for a late integration retry | `history_is_lazy_and_open_streams_resume_in_bounded_pages` |
+| JT25 | Remove the startup page limit | `history_is_lazy_and_open_streams_resume_in_bounded_pages` |
+| JT26 | Load closed streams in startup pages | `history_is_lazy_and_open_streams_resume_in_bounded_pages` |
+| JT27 | Retain closed streams after polling | `history_is_lazy_and_open_streams_resume_in_bounded_pages` |
+| JT28 | Drop the persistent gap from replay | `lost_successor_reports_interrupted_transfer_and_unread_tail` |
+| JT29 | Drop the gap from the exit event | `lost_successor_reports_interrupted_transfer_and_unread_tail` |
+| JT30 | Replace the verified gap boundary with zero | `lost_successor_reports_interrupted_transfer_and_unread_tail` |
+| JT31 | Skip pinned-file validation on release | `release_and_reader_operations_reject_unpinned_files` |
+| JT32 | Skip pinned-file validation on claim | `release_and_reader_operations_reject_unpinned_files` |
+| JT33 | Skip pinned-file validation on lazy binding lookup | `release_and_reader_operations_reject_unpinned_files` |
+| JT34 | Skip pinned-file validation on reader retirement | `release_and_reader_operations_reject_unpinned_files` |
+| JT35 | Skip checking reader existence on retirement | `retire_only_the_named_reader_at_its_known_ack` |
+| JT36 | Use the first available binding for every lazy lookup | `on_demand_binding_cannot_use_another_stream_or_receipt` |
+| JT37 | Disable recognition of SQLITE_READONLY_ROLLBACK | `successor_recovers_hot_rollback_before_identity_check` |
+| JT38 | Commit reader removal before updating the retained floor | `retirement_and_reclamation_rollback_together` |

@@ -245,23 +245,49 @@ The main loop gives the journal fence 50 ms, one fifth of a sampling interval. I
 
 A fork probe deliberately stops a child before exec. The inherited lock remained live even with close-on-exec set. The writer now explicitly unlocks after dropping its SQLite connection. The parent can reopen before the child exits and a second writer remains excluded.
 
+### Process identity and interrupted transfer
+
+| Evidence | Scope and limit |
+| --- | --- |
+| Linux boot ID | Identifies a kernel boot. Many unrelated processes share it. A different value rules out continuity across a reboot. |
+| PID and process start ticks | Check both the shell child and foreground group leader within that boot. A PID alone can be reused. Start ticks are boot-relative and do not identify a conversation or file. |
+| Conversation epoch | A clear or session replacement can invalidate a binding even if the same process continues. The handoff runtime carries this counter. Ordinary cold session restore does not preserve it. A new counter with the same numeric value cannot establish continuity. |
+
+Cold restart can verify the stored journal, source receipts and committed cursor. It cannot recover an old pinned descriptor, infer the previous conversation epoch from a new pane or prove ownership of an unobserved tail from a path or session name. If the old owner is gone and no pinned file remains, the exit and the replay page persist `gap_from_byte` at the last safe position (zero if none), with no claimed upper bound. The exit records an incomplete drain. Replay verified events and reconcile the uncertain tail separately.
+
+After the pane transfer commits, the old worker records `released` under the writer lock, closes the database and responds. The old main loop waits at most another 50 ms for release confirmation and logs a warning on failure. The successor acquires the same lock, verifies the manifest identity and consumes that marker once. Only this combination yields `verified`. A successor without release evidence reports `release_unconfirmed`. A cold opener finding an unclaimed marker logs and persists `handoff_interrupted` in `journal.transfer`. A missing or unwritable database can prevent recording the marker itself. A warning in the releasing process is then the immediate evidence. A dead server cannot emit a live alert, so check the next opener.
+
+The sole production caller of `Store::inspect` is the worker's pre-lock transfer check. A hot rollback journal can cause SQLite to return `SQLITE_READONLY_ROLLBACK`. Only this specific error defers the identity check. The worker acquires the exclusive writer lock and opens the existing file read-write without creation. SQLite rolls back before the identity query returns. A mismatch still rejects the database before schema migration or replay. The abnormal-exit test writes an uncommitted identity and spills dirty pages, exits without destructors, verifies the hot header and recovers the original identity and saved fact. Ordinary corruption and contention keep the journal unavailable without blocking pane handoff.
+
+Run `cargo test --locked --test live_handoff -- live_handoff_reopens_owned` for the isolated two-server path. It registers a nonzero conversation epoch, checks the actual kernel boot ID, retires a spare reader and publishes a reply before transfer. After transfer the successor returns the same first event, reopens the same instance and appends sequence 2 in the same turn. The interrupted-transfer test separately omits the successor and verifies a cold reopen at byte 42.
+
+### Reader retirement and startup bounds
+
+The version 2 database migration builds a partial index on unfinished streams and records when readers first block a complete 256-event segment. This one-time index build visits existing rows. Subsequent opens restore at most 32 indexed streams initially and another 32 per poll while `journal.loading` is true. Closed streams leave memory. Replay and acknowledgment address SQLite directly, and an integration retry loads its own binding on demand. Active work and outstanding requests still cost memory. The startup bound applies to initial stream restoration.
+
+The oldest 64 blockers appear in `journal.blocked_readers`. Elapsed time uses persisted Unix milliseconds and can reflect wall-clock changes. Migrated blockers are timed from migration. An offline consumer retains its claim indefinitely. Stop a retired consumer, reconcile downstream state and explicitly remove it with `agent.events.retire_reader` using its exact log, reader and acknowledged position. Refuse the final reader to preserve an accountable cursor. Reader removal and reclamation based on the remaining minimum acknowledgment commit atomically. A deliberate abort during floor update must retain the reader.
+
 ### Storage growth and reclamation
 
 The Linux sample on 2026-12-20 covered 55 Codex rollout files with replies during the preceding seven days. Select the largest single file in each time window by combined command completions and text messages. The windows selected different sessions. Only aggregate counts and byte totals enter the fixture. The test synthesizes identifiers, text, control rows and turn boundaries and uses the production parser, checkpoint and SQLite writer. It packs input into parser pages before acknowledging the full log. These measurements describe bulk replay. Live incremental commits, different identifiers, tool shapes and acknowledgment frequency change the result.
 
 | Window | Rows | Turns started / ended | Commands | Text messages / bytes | Events | DB bytes before and after ack | Reusable bytes after ack |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 24 hours | 13,214 | 42 / 41 | 1,519 | 260 / 133,226 | 1,820 | 2,441,216 | 1,671,168 |
-| 7 days | 14,805 | 33 / 33 | 1,885 | 256 / 176,343 | 2,174 | 2,969,600 | 2,011,136 |
-| 7 repetitions of the busy day | 92,498 | 294 / 287 | 10,633 | 1,820 / 932,582 | 12,740 | 17,018,880 | 12,066,816 |
+| 24 hours | 13,214 | 42 / 41 | 1,519 | 260 / 133,226 | 1,820 | 2,453,504 | 1,671,168 |
+| 7 days | 14,805 | 33 / 33 | 1,885 | 256 / 176,343 | 2,174 | 2,981,888 | 2,011,136 |
+| Pooled Codex week | 56,732 | 288 / 287 | 7,548 | 1,237 / 731,606 | 9,072 | 11,931,648 | 8,396,800 |
+| 7 repetitions of the busy day | 92,498 | 294 / 287 | 10,633 | 1,820 / 932,582 | 12,740 | 17,031,168 | 12,066,816 |
 
 | Window | Checkpoints | First / mean / peak / last JSON bytes | Total JSON bytes |
 | --- | ---: | ---: | ---: |
 | 24 hours | 57 | 12,064 / 10,925 / 14,513 / 4,952 | 622,726 |
 | 7 days | 68 | 15,865 / 10,683 / 18,589 / 2,864 | 726,463 |
+| Pooled Codex week | 288 | 13,200 / 15,065 / 20,929 / 13,272 | 4,338,978 |
 | 7 busy days | 399 | 12,065 / 16,277 / 25,159 / 14,665 | 6,494,890 |
 
 Run `HERDR_MEASURE_GROWTH=1 cargo test --locked --bin herdr -- checkpoint_size_at_observed_codex_volumes --nocapture`. Checkpoint sizes measure serialized state per commit. Physical I/O also includes page writes, indexes and rollback journals. The streams table replaces the previous checkpoint. The seven-day stress case scales the aggregate workload and uses distinct synthetic turns.
+
+The pooled row uses a second count of all 55 qualifying Codex files. It models three cancellations as terminal events and packs all events into one synthetic stream. This yields 1.70 MB per day before reclamation and 0.50 MB per day in pages still in use after acknowledgment, in decimal units. Pooling shares a single checkpoint and segment boundary. The independent estimate of 2.6 MB per day across all sessions and 1.1 MB per day retained includes other agents and separate streams. The measurements cover different populations. The residual pages also include partial segments and index overhead, so the residual is not an estimate of permanent growth. File size itself remains unchanged by acknowledgment.
 
 Enable `secure_delete=ON` on each writer. The raw database probe no longer finds the synthetic payload after a complete 256-event segment is reclaimed. This protects reclaimed SQLite content within the database file. Filesystem snapshots, old backups and still-live checkpoints can retain data. SQLite reuses free pages without reducing file length. Avoid automatic vacuum on the writer path. For offline compaction use SQLite `VACUUM` only with the database quiescent, exclusive maintenance access, a verified backup and enough temporary space. Active source receipts and slow readers can still grow without a hard limit. Monitor space and reconcile stalled readers. Retiring receipts would require explicit instance retirement and proof that every reader has acknowledged the end, outstanding requests are resolved and no sender can replay a prior ID. This release never expires receipts by age.
 
@@ -279,7 +305,7 @@ cargo nextest run --locked --bin herdr --no-capture journal_cost_with_one_and_fi
 - A separate 600-entry fixture compares every source key and entire body. Two readers pin retained payloads at the lesser acknowledgment rounded down to a complete 256-entry segment. After reclamation, receipts still resolve retries. Unknown readers, expired positions and forward jumps fail.
 - Seven reopen points bracket two missing reports, candidate capture, first identification, read, acknowledgment and subsequent growth. The original reply appears once, followed by a distinct reply with identical text. A separate abort probe verifies rollback of events, receipts and checkpoint. Polling rereads file growth without a notification.
 - A 96-block verified Claude group survives descriptor loss after 32 entries. Exit is event 97 and reports an incomplete drain. A held Codex answer survives the same failure as progress. Unclassified tool text is absent from the database until proven.
-- A pair of worker threads exercises the transfer fence, read-only identity check, exclusive writer lock, reopening and replay before and after acknowledgment. Wrong journal IDs fail before and after lock acquisition. This test does not perform a service handoff. Conversation epochs travel with imported runtimes. Boot and process birth identities prevent a reused PID from inheriting a live binding.
+- A pair of worker threads exercises the transfer fence, read-only identity check, exclusive writer lock, reopening and replay before and after acknowledgment. Wrong journal IDs fail before and after lock acquisition. A separate two-process integration test transfers a live synthetic Codex pane and its nonempty journal.
 - Payload reclamation preserves receipts. Once all readers reach the high-water mark and no unresolved candidate remains, acknowledgment also removes older classification batches and retains the latest summary. An inactive reader can pin unbounded data. Monitor available disk space. Storage errors suspend progress and transient failures retry after two seconds. A deleted source before collection, a lost database or absence of durable sender evidence cannot be reconstructed from the screen.
 
 ### Journal cost

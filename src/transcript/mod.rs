@@ -13,6 +13,11 @@ mod tests;
 const MAX_LINE: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_EVENTS: usize = 128;
 pub(crate) const VERSION: &str = "0.177.4";
+pub(crate) const CLAUDE_VERSION: &str = "2.1.352";
+pub(crate) const AGY_VERSION: &str = "1.6.1";
+// The agy transcript has no CLI version. Only this tested Linux build is supported.
+pub(crate) const AGY_SHA256: &str =
+    "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57";
 type Check = Result<(), &'static str>;
 
 #[derive(Default)]
@@ -25,7 +30,6 @@ pub(crate) struct Reader {
     pub(crate) events: VecDeque<Value>,
     pub(crate) paused: Option<&'static str>,
     pub(crate) version: Option<String>,
-    candidates: usize,
     evidence: candidates::Evidence,
     turn: Option<String>,
     inputs: Vec<String>,
@@ -43,17 +47,14 @@ impl Reader {
             cli: cli.into(),
             session: session.into(),
             since,
-            paused: (cli != "codex").then_some("visibility_unverified"),
+            // Linux verifies the agy executable before constructing a reader.
+            version: (cli == "agy").then(|| AGY_VERSION.into()),
             ..Self::default()
         }
     }
 
     pub(crate) fn poll(&mut self, mut file: impl BufRead + Seek, waiting: bool, background: bool) {
-        if self.exited
-            || self
-                .paused
-                .is_some_and(|reason| reason != "visibility_unverified")
-        {
+        if self.exited || self.paused.is_some() {
             return;
         }
         if let Err(reason) = self.scan(&mut file, waiting, background) {
@@ -95,7 +96,7 @@ impl Reader {
             match self.cli.as_str() {
                 "codex" => self.codex(&record, waiting || background)?,
                 "claude" => self.claude(&record)?,
-                "agy" => self.agy(&record, background)?,
+                "agy" => self.agy(&record)?,
                 _ => return Err("unsupported_format"),
             }
             self.offset += n as u64;

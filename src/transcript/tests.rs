@@ -177,7 +177,7 @@ fn candidate_rows(cli: &str) -> Vec<Value> {
     let mut rows = vec![if cli == "claude" {
         json!({"type":"user","sessionId":"main","uuid":"input","isSidechain":false,"promptSource":"typed","message":{"role":"user","content":"sample"}})
     } else {
-        json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":0,"content":"sample"})
+        json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":0,"content":"sample","created_at":"2026-01-01T00:00:00Z"})
     }];
     for i in 1..=4 {
         let text = if i == 4 { "Choose?" } else { "waiting" };
@@ -190,17 +190,34 @@ fn candidate_rows(cli: &str) -> Vec<Value> {
             rows.push(json!({"type":"PLANNER_RESPONSE","step_index":i,"source":"MODEL","status":"DONE","created_at":"2026-01-01T00:00:00Z","content":text,"thinking":"private","tool_calls":if i<3{json!([{"name":"ask_question","arguments":"private"}])}else{json!([])}}));
         }
     }
+    if cli == "claude" {
+        for row in &mut rows {
+            row["timestamp"] = json!("2026-01-01T00:00:00.123Z");
+            row["version"] = json!(CLAUDE_VERSION);
+            row["entrypoint"] = json!("cli");
+            if row["type"] == "assistant" {
+                row["madeBy"] = json!("model");
+                row["message"]["type"] = json!("message");
+                row["message"]["model"] = json!("sample");
+            }
+        }
+    }
     rows
 }
 #[test]
-fn same_shape_hidden_mixed_and_background_candidates_stay_private() {
+fn mixed_and_background_replies_publish_only_public_text() {
     for cli in ["claude", "agy"] {
         let mut rows = candidate_rows(cli);
         let mut r = Reader::new(cli, "main", 0);
         r.poll(Cursor::new(lines(&rows)), false, true);
-        assert_eq!(r.candidates, 4, "{cli}");
-        assert_eq!(r.paused, Some("visibility_unverified"));
-        assert!(r.events.is_empty());
+        assert_eq!(r.events.len(), 4, "{cli}");
+        assert_eq!(r.paused, None);
+        assert_eq!(r.events[3]["text"], "Choose?");
+        assert!(r
+            .events
+            .iter()
+            .all(|e| e["phase"] == "progress" && e["source_at_ms"].is_number()));
+        assert!(!json!(r.events).to_string().contains("private"));
         if cli == "agy" {
             rows[0]["type"] = json!("SYSTEM_MESSAGE");
         } else {
@@ -208,7 +225,7 @@ fn same_shape_hidden_mixed_and_background_candidates_stay_private() {
                 row["isSidechain"] = json!(true);
             }
         }
-        assert_eq!(replay(cli, &rows).candidates, 0);
+        assert!(replay(cli, &rows).events.is_empty());
     }
 }
 #[test]
@@ -287,18 +304,21 @@ fn cancelled_step_or_quoted_interrupt_cannot_end_a_turn() {
                     rows.push(json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":6,"status":"DONE","content":"continuing"}));
                 }
             } else {
-                rows.push(json!({"type":"user","isSidechain":false,"sessionId":"main","uuid":"quote","promptSource":"typed","message":{"role":"user","content":"[Request interrupted by user]"}}));
+                let mut quote = rows[0].clone();
+                quote["uuid"] = json!("quote");
+                quote["message"]["content"] = json!("[Request interrupted by user]");
+                rows.push(quote);
             }
             let r = replay(cli, &rows);
             assert_eq!(
-                r.candidates,
+                of(&r, "reply").len(),
                 if cli == "agy" && point == "question" {
                     5
                 } else {
                     4
                 }
             );
-            assert!(r.events.is_empty());
+            assert!(of(&r, "turn.ended").is_empty());
         }
     }
 }
@@ -386,17 +406,16 @@ fn check_full_text_before_truncating_unicode_and_wait_for_newline() {
 }
 
 #[test]
-fn paused_formats_track_phase_evidence_without_disclosing_text() {
+fn stop_and_background_evidence_never_settle_progress() {
     let mut rows = candidate_rows("claude");
     rows.push(json!({"type":"system","uuid":"stop","isSidechain":false,"sessionId":"main","subtype":"stop_hook_summary","preventedContinuation":false}));
     let claude = replay("claude", &rows);
-    assert_eq!(claude.evidence.progress, 2);
-    assert!(claude.evidence.stop_seen);
-    assert!(claude.events.is_empty());
+    assert_eq!(claude.events.len(), 4);
+    assert!(claude.events.iter().all(|e| e["phase"] == "progress"));
     let mut agy = Reader::new("agy", "main", 0);
     agy.poll(Cursor::new(lines(&candidate_rows("agy"))), false, true);
-    assert_eq!(agy.evidence.progress, 4);
-    assert!(agy.events.is_empty());
+    assert_eq!(agy.events.len(), 4);
+    assert!(agy.events.iter().all(|e| e["phase"] == "progress"));
 }
 
 #[test]
@@ -415,30 +434,27 @@ fn rechecked_block_without_a_waiter_is_stuck_once_and_never_answerable() {
 // before a tool call. A one-character change rendered at the same block index.
 // Stop summaries had identical continuation and output flags in both cases.
 #[test]
-fn claude_stop_and_tool_order_do_not_prove_display() {
-    for body in ["(no content)", "(go content)"] {
+fn claude_only_suppresses_the_exact_placeholder() {
+    for body in ["(no content)", "(go content)", "(no content)\n\nvisible"] {
         let mut rows = candidate_rows("claude");
+        let mut last = rows.pop().unwrap();
         rows.truncate(3);
         rows[1]["message"]["content"][0]["text"] = json!(body);
         let mut reader = replay("claude", &rows);
-        assert_eq!(reader.evidence.progress, 1);
-        assert!(reader.events.is_empty());
-
-        rows.push(json!({
-            "type":"assistant", "sessionId":"main", "uuid":"final",
-            "isSidechain":false, "apiBlockIndex":0,
-            "message":{"id":"last","role":"assistant","model":"sample","stop_reason":"end_turn",
-                       "content":[{"type":"text","text":body}]}
-        }));
+        let expected = usize::from(body != "(no content)");
+        assert_eq!(reader.events.len(), expected);
+        last["message"]["content"][0]["text"] = json!(body);
+        rows.push(last);
         rows.push(json!({
             "type":"system","sessionId":"main","isSidechain":false,"subtype":"stop_hook_summary",
             "hasOutput":false,"preventedContinuation":false
         }));
         reader.poll(Cursor::new(lines(&rows)), false, false);
-        assert_eq!(reader.candidates, 2);
-        assert!(reader.evidence.stop_seen);
-        assert_eq!(reader.paused, Some("visibility_unverified"));
-        assert!(reader.events.is_empty());
+        assert_eq!(reader.events.len(), expected * 2);
+        assert!(reader
+            .events
+            .iter()
+            .all(|e| e["phase"] == "progress" && e["text"] == body));
     }
 }
 
@@ -449,14 +465,13 @@ fn claude_interrupted_stream_is_not_a_complete_block() {
     rows[1]["isAbortedMidStream"] = json!(true);
     rows[1]["message"]["stop_reason"] = Value::Null;
     let reader = replay("claude", &rows);
-    assert_eq!(reader.candidates, 0);
     assert!(reader.events.is_empty());
 }
 
 // agy 1.6.1 rendered the plain line and omitted the entire reference
 // definition, including with a tool call. Both survive in transcript.jsonl.
 #[test]
-fn agy_done_does_not_prove_display_with_or_without_background_work() {
+fn agy_markdown_is_public_with_or_without_background_work() {
     for body in [
         "[ref]: https://example.invalid/sample",
         "ref: https://example.invalid/sample",
@@ -465,23 +480,26 @@ fn agy_done_does_not_prove_display_with_or_without_background_work() {
         rows.truncate(2);
         rows[1]["content"] = json!(body);
         let mut reader = replay("agy", &rows);
-        assert_eq!(reader.evidence.progress, 1);
-        assert!(reader.events.is_empty());
+        assert_eq!(reader.events.len(), 1);
         rows.extend([
             json!({"step_index":2,"type":"GENERIC","source":"MODEL","status":"RUNNING","content":"private"}),
             json!({"step_index":3,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":body}),
         ]);
         reader.poll(Cursor::new(lines(&rows)), false, true);
-        assert_eq!(reader.evidence.progress, 2);
+        assert_eq!(reader.events.len(), 2);
         rows.extend([
             json!({"step_index":4,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","content":"private"}),
             json!({"step_index":5,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":body}),
             json!({"step_index":6,"type":"PLANNER_RESPONSE","source":"MODEL","status":"CANCELED","content":"partial"}),
         ]);
         reader.poll(Cursor::new(lines(&rows)), false, false);
-        assert_eq!(reader.candidates, 3);
-        assert_eq!(reader.paused, Some("visibility_unverified"));
-        assert!(reader.events.is_empty());
+        assert_eq!(reader.events.len(), 3);
+        assert_eq!(reader.paused, None);
+        assert!(reader
+            .events
+            .iter()
+            .all(|e| e["phase"] == "progress" && e["text"] == body));
+        assert!(!json!(reader.events).to_string().contains("private"));
     }
 }
 
@@ -498,7 +516,131 @@ fn claude_background_text_hook_and_compaction_are_not_main_replies() {
                "message":{"role":"user","content":"private"}}),
     ]);
     let reader = replay("claude", &rows);
-    assert_eq!(reader.candidates, 0);
-    assert_eq!(reader.paused, Some("visibility_unverified"));
+    assert_eq!(reader.paused, None);
     assert!(reader.events.is_empty());
+}
+
+#[test]
+fn progress_excludes_old_turns_and_replays_but_retains_equal_bodies() {
+    for cli in ["claude", "agy"] {
+        let mut rows = candidate_rows(cli);
+        let mut next = rows[0].clone();
+        let mut reply = rows.last().unwrap().clone();
+        let timestamp = if cli == "claude" {
+            next["uuid"] = json!("new");
+            reply["uuid"] = json!("answer");
+            "timestamp"
+        } else {
+            next["step_index"] = json!(5);
+            reply["step_index"] = json!(6);
+            "created_at"
+        };
+        next[timestamp] = json!("2026-01-01T00:00:02Z");
+        reply[timestamp] = json!("2026-01-01T00:00:03Z");
+        let mut r = Reader::new(cli, "main", 1767225601);
+        rows.extend([next, reply.clone(), reply.clone()]);
+        r.poll(Cursor::new(lines(&rows)), true, true);
+        assert_eq!(r.events.len(), 1);
+        let e = &r.events[0];
+        assert_eq!(e["inputs"], json!([e["turn_id"]]));
+        assert_eq!(e["turn_id"], if cli == "claude" { "new" } else { "5" });
+        assert_eq!(e["source_at_ms"], 1767225603000u64);
+        assert_eq!(e["offset"], lines(&rows[..rows.len() - 2]).len());
+        if cli == "claude" {
+            reply["apiBlockIndex"] = json!(1);
+        } else {
+            reply["step_index"] = json!(7);
+        }
+        rows.push(reply);
+        r.poll(Cursor::new(lines(&rows)), false, false);
+        assert_eq!(r.events.len(), 2);
+        assert_eq!(r.events[0]["text"], r.events[1]["text"]);
+    }
+}
+
+#[test]
+fn claude_waits_for_matching_tool_and_rejects_unclassified_blocks() {
+    let mut rows = candidate_rows("claude");
+    rows.truncate(3);
+    let mut r = replay("claude", &rows[..2]);
+    assert!(r.events.is_empty());
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert_eq!(r.events.len(), 1);
+    assert_eq!(r.events[0]["id"], "r1");
+    assert_eq!(r.events[0]["apiBlockIndex"], 0);
+    assert_eq!(r.events[0]["message_id"], "m1");
+    for (key, value) in [
+        ("version", json!("unknown")),
+        ("entrypoint", json!("sdk")),
+        ("isAbortedMidStream", json!(true)),
+        ("isMeta", json!(true)),
+        ("isApiErrorMessage", json!(true)),
+        ("madeBy", json!("other")),
+        ("isSidechain", Value::Null),
+        ("sessionId", json!("elsewhere")),
+    ] {
+        let mut bad = rows.clone();
+        bad[1][key] = value;
+        assert!(replay("claude", &bad).events.is_empty(), "{key}");
+    }
+    for (key, value) in [
+        ("model", json!("<synthetic>")),
+        ("stop_reason", Value::Null),
+        ("content", json!([{"type":"thinking","text":"private"}])),
+        (
+            "content",
+            json!([{"type":"text","text":"private"},{"type":"tool_use"}]),
+        ),
+    ] {
+        let mut bad = rows.clone();
+        bad[1]["message"][key] = value;
+        assert!(replay("claude", &bad).events.is_empty(), "{key}");
+    }
+    let mut interrupted = rows.clone();
+    interrupted.insert(
+        2,
+        json!({"type":"user","isSidechain":false,"sessionId":"main","interruptedMessageId":"m1"}),
+    );
+    assert!(replay("claude", &interrupted).events.is_empty());
+    rows[2]["message"]["id"] = json!("another");
+    assert!(replay("claude", &rows).events.is_empty());
+}
+
+#[test]
+fn agy_only_completed_model_content_survives() {
+    let rows = candidate_rows("agy");
+    for (key, value) in [
+        ("status", json!("RUNNING")),
+        ("status", json!("CANCELED")),
+        ("source", json!("SYSTEM")),
+        ("type", json!("ERROR_MESSAGE")),
+        ("step_index", Value::Null),
+        ("content", Value::Null),
+    ] {
+        let mut bad = rows[..2].to_vec();
+        bad[1][key] = value;
+        assert!(replay("agy", &bad).events.is_empty(), "{key}");
+    }
+}
+
+#[test]
+fn progress_waits_for_newline_and_truncates_only_on_character_boundaries() {
+    for cli in ["claude", "agy"] {
+        let mut rows = candidate_rows(cli);
+        let text = "界".repeat(25_000);
+        let mut last = rows.pop().unwrap();
+        if cli == "claude" {
+            last["message"]["content"][0]["text"] = json!(text);
+        } else {
+            last["content"] = json!(text);
+        }
+        let data = lines(&[rows.remove(0), last]);
+        let mut r = Reader::new(cli, "main", 0);
+        r.poll(Cursor::new(data.trim_end()), false, false);
+        assert!(r.events.is_empty());
+        r.poll(Cursor::new(data), false, false);
+        assert_eq!(r.events.len(), 1);
+        assert_eq!(r.events[0]["truncated"], true);
+        assert_eq!(r.events[0]["text"].as_str().unwrap().len(), 65535);
+    }
 }

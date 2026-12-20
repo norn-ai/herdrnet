@@ -5,7 +5,7 @@ use crate::{
     agent_resume::{is_official_agent_source, AgentSessionRefKind},
     platform::{self, TranscriptOwner},
     terminal::{TerminalId, TerminalState},
-    transcript::{Reader, MAX_EVENTS, VERSION},
+    transcript::{Reader, AGY_SHA256, AGY_VERSION, CLAUDE_VERSION, MAX_EVENTS, VERSION},
 };
 use serde_json::{json, Value};
 use std::{
@@ -193,16 +193,19 @@ impl Feeds {
                     "cancel":"turn_aborted", "tools":"CommandExecution", "answerable":[]
                 },
                 "claude":{
-                    "format":"assistant.text", "cli_version":null, "ownership":linux,
-                    "public_messages":false, "paused":"visibility_unverified",
+                    "format":"assistant.text", "cli_version":CLAUDE_VERSION, "ownership":linux,
+                    "mode":"interactive","owner_evidence":"interactive_session_registry",
+                    "public_messages":linux, "complete_paused":"continuation_unverified", "install":"native",
                     "identity":["sessionId","uuid","apiBlockIndex"],
-                    "progress":false, "final":false, "complete":false, "cancel":false,
+                    "progress":linux, "final":false, "complete":false, "cancel":false,
                     "tools":false, "answerable":[]
                 },
                 "agy":{
-                    "format":"PLANNER_RESPONSE.content", "cli_version":null, "ownership":linux,
-                    "public_messages":false, "paused":"visibility_unverified",
-                    "identity":["session","step_index"], "progress":false, "final":false,
+                    "format":"PLANNER_RESPONSE.content", "cli_version":AGY_VERSION, "ownership":linux,
+                    "mode":"interactive","owner_evidence":"presence_write_lock",
+                    "launch_options":["--model","--settings","--conversation"],
+                    "public_messages":linux, "complete_paused":"background_completion_unverified", "build_sha256":AGY_SHA256,
+                    "identity":["session","step_index"], "progress":linux, "final":false,
                     "complete":false, "cancel":false, "tools":false, "tool_start":false,
                     "answerable":[]
                 }

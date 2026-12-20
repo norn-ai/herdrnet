@@ -999,7 +999,9 @@ Check `result.info` on the running server. It lists the server instance, generat
 
 `agent.events.read` resolves a local agent like `agent.get`. It returns `result.stream` with up to 128 volatile events after the optional exclusive `after_seq`. Check the terminal, session, process instance and first retained sequence before advancing. An unavailable binding returns `agent_events_unavailable`. Unsettled exits are listed in `info.exited` without inferred codes or signals.
 
-Linux requires the foreground executable to hold the matching default transcript open for writing. Only Codex TUI 0.177.4 user threads publish text. Complete commentary and async notifications are progress. A final needs a matching task completion. Cancellation requires a same-turn abort. Command times can be null. Input IDs come from the file. Claude and agy lack independent proof of public visibility and remain paused. Questions in text create no remote request. Existing final-reply and call APIs are unchanged.
+On Linux, Codex TUI 0.177.4 requires a writable transcript descriptor for the user thread. Complete commentary and async notifications are progress. A final needs a matching task completion. Cancellation requires a same-turn abort. Command times can be null. Input IDs come from the file.
+
+Interactive native Claude Code 2.1.352 and the verified interactive agy 1.6.1 build publish completed public text as progress only. Claude requires a matching foreground process and session registry entry. agy requires the session write lock and the executable digest and launch options listed in the integration capabilities. Check `public_messages` separately from `complete`. Both integrations report `final` and `complete` as false and give a reason in `complete_paused`. A Stop summary or a response without tool calls can precede more work. Text questions create no remote request. Existing final-reply and call APIs are unchanged.
 
 ## Agent conversation history
 

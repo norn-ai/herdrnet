@@ -1251,8 +1251,19 @@ mod tests {
             assert_eq!(info[flag], false);
         }
         for cli in ["claude", "agy"] {
-            assert_eq!(info["integrations"][cli]["paused"], "visibility_unverified");
-            assert_eq!(info["integrations"][cli]["public_messages"], false);
+            let caps = &info["integrations"][cli];
+            assert_eq!(
+                caps["public_messages"],
+                crate::platform::TRANSCRIPT_OWNERSHIP
+            );
+            assert_eq!(caps["progress"], crate::platform::TRANSCRIPT_OWNERSHIP);
+            assert_eq!(caps["mode"], "interactive");
+            assert!(caps["cli_version"].is_string());
+            assert!(caps["paused"].is_null());
+            assert!(caps["complete_paused"].is_string());
+            for flag in ["complete", "final", "cancel"] {
+                assert_eq!(caps[flag], false);
+            }
         }
         assert_eq!(info["integrations"]["codex"]["cancel"], "turn_aborted");
     }

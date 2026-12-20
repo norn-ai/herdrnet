@@ -1167,7 +1167,10 @@ fn agy_help_tracks_launcher_and_process_updates() {
     fs::rename(&path, path.with_extension("last")).unwrap();
     home.install_agy_help("invalid-help");
     assert_eq!(home.1.refresh(&home.0, pid), None);
+    let calls = home.path(".local/bin/agy.calls");
+    let before = fs::read(&calls).unwrap();
     assert_eq!(home.1.refresh(&home.0, pid), None);
+    assert_eq!(fs::read(calls).unwrap(), before);
 }
 
 #[test]
@@ -1180,7 +1183,7 @@ fn agy_help_rejects_failed_or_oversized_probes() {
         .collect::<Vec<_>>()
         .join("\n");
     for (i, (extra, suffix)) in [
-        (String::new(), "exit 1"),
+        ("  failed-mode  New command".to_owned(), "exit 1"),
         ("\n".repeat(65536), ""),
         (many, ""),
     ]
@@ -1189,6 +1192,11 @@ fn agy_help_rejects_failed_or_oversized_probes() {
     {
         home.install_agy_script(&extra, suffix);
         assert_eq!(home.1.refresh(&home.0, pid), None, "{i}");
+        assert!(!home
+            .1
+            .excluded_launch_modes()
+            .iter()
+            .any(|mode| mode == "failed-mode"));
         fs::rename(&path, path.with_extension(i.to_string())).unwrap();
     }
 }
@@ -1200,8 +1208,9 @@ fn agy_help_timeout_kills_the_stalled_launcher() {
     // Emit valid help first. Without the timeout this would succeed after
     // six seconds. The launcher itself holds the lock, even after exec.
     home.install_agy_script(
-        "",
-        r#"exec 9>"$0.lock"
+        "  timeout-mode  New command",
+        r#"if test -f "$0.ready"; then exit 0; fi
+exec 9>"$0.lock"
 flock -x 9 || exit 1
 echo ready > "$0.ready"
 exec sleep 6"#,
@@ -1215,6 +1224,19 @@ exec sleep 6"#,
         (Duration::from_secs(2)..Duration::from_secs(5)).contains(&elapsed),
         "{elapsed:?}"
     );
+    // The same launcher would now succeed. A second None must come
+    // from the failed probe's retry window, not another execution.
+    let pid = std::process::id();
+    let calls = || fs::read_to_string(home.path(".local/bin/agy.calls")).unwrap();
+    let visible = || {
+        home.1
+            .excluded_launch_modes()
+            .iter()
+            .any(|mode| mode == "timeout-mode")
+    };
+    assert!(!visible());
+    assert_eq!(home.1.refresh(&home.0, pid), None);
+    assert_eq!(calls(), "call\n");
     // Sending SIGKILL and releasing the lock need not be synchronous.
     let lock = File::open(home.path(".local/bin/agy.lock")).unwrap();
     let deadline = Instant::now() + Duration::from_secs(1);
@@ -1225,6 +1247,21 @@ exec sleep 6"#,
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    // The timeout and the subsequent retry delay each take two seconds.
+    // Poll for recovery without changing the launcher or its identity.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(ran) = home.1.refresh(&home.0, pid) {
+            assert!(ran);
+            let elapsed = start.elapsed();
+            assert!(elapsed >= Duration::from_secs(4), "{elapsed:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "retry did not run");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(visible());
+    assert_eq!(calls(), "call\ncall\n");
 }
 
 #[test]
@@ -1277,6 +1314,53 @@ exec flock -x "$0.gate" true"#,
 }
 
 impl AgyHelp {
+    pub(crate) fn with_foreground_agy(test: &str, check: impl FnOnce()) {
+        const MARKER: &str = "HERDR_TEST_AGY_HOME";
+        if let Some(root) = std::env::var_os(MARKER) {
+            let home = PathBuf::from(root);
+            assert_eq!(std::env::home_dir().unwrap(), home);
+            let lock =
+                File::create_new(home.join(".gemini/antigravity-cli/presence/main.lock")).unwrap();
+            lock.lock().unwrap();
+            check();
+            fs::write(home.join("checked"), b"ok").unwrap();
+            return;
+        }
+
+        let home = Home::new();
+        home.install_agy_help("  global-fixture  New command");
+        home.path(".gemini/antigravity-cli/presence/main.lock");
+        let log =
+            home.path(".gemini/antigravity-cli/brain/main/.system_generated/logs/transcript.jsonl");
+        fs::write(log, b"sample").unwrap();
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .unwrap();
+        let mut cmd = portable_pty::CommandBuilder::new(std::env::current_exe().unwrap());
+        cmd.arg("--exact");
+        cmd.arg(test);
+        cmd.env("HOME", &home.0);
+        cmd.env(MARKER, &home.0);
+        cmd.env("RUST_BACKTRACE", "0");
+        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        if !child.wait().unwrap().success() {
+            let mut output = String::new();
+            let _ = pair
+                .master
+                .try_clone_reader()
+                .unwrap()
+                .take(8192)
+                .read_to_string(&mut output);
+            panic!("isolated agy probe failed: {output}");
+        }
+        assert!(home.0.join("checked").exists());
+        assert_eq!(
+            fs::read_to_string(home.path(".local/bin/agy.calls")).unwrap(),
+            "call\n"
+        );
+    }
+
     pub(crate) fn load_fixture_commands(&self) {
         let home = Home::new();
         home.install_agy_help("  info-fixture  New command");

@@ -199,6 +199,12 @@ A live feed requires the next contiguous positive integer. Retirement may delive
 
 Production workers and capability queries use one process-wide instance. Tests inject an instance per fixture and share it across threads. Two distinct foreground PIDs using the same executable and launcher must issue one help probe. The second worker waits while the first holds the probe lock. Capability queries can read the previous command set during the probe and observe the added exclusions after it succeeds.
 
+The production entry points are also tested together. An isolated test process owns a foreground PTY and a writable presence lock under a temporary HOME. Two successive workers call `owned_transcript` for that process. After each call, `Feeds::info` must report the new subcommand absent from the seed list. The fake launcher must record exactly one invocation. The parent never refreshes its global registry.
+
+A launcher that prints valid help and then stalls must be killed at timeout. Its command must remain absent. The fixture would succeed on any subsequent execution, so both the immediate failure and the unchanged invocation count demonstrate suppression. Polling must discover the command after the two-second retry delay without changing the launcher. Invalid help must also suppress repeated execution, and a nonzero exit must leave the advertised commands unchanged.
+
+The focused test filter above includes `agent_replies_clear_when_the_session_changes` from the actions module in addition to tests whose names contain `transcript`. Use both filters when comparing counts across runners.
+
 ## Ownership and privacy regression checks
 
 For each guard that selects a process, session or file, or excludes internal content, start with an accepted control and change one fact. Test the result and the expected pause or skip behavior. Remove the guard in isolation and verify that the named regression test fails. Restore the guard and repeat the test. Record new or changed cases in the [guard audit](transcript-guard-audit.md).

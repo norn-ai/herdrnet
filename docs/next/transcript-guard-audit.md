@@ -585,3 +585,13 @@ The unchanged isolated Linux suite passed. Each of the following 14 changes inde
 | S11 | Wrap the reader counter on a blocked notification | `blocked_notification_cannot_wrap_the_reader_sequence` |
 | S12–S13 | Reserve one slot with pending conflicts, omit settlement at a gap | `full_page_at_split_conflicts_settles_only_once_before_clean_input` |
 | S14 | Skip a sequence when numbering the fallback exit | `invalid_exit_sequence_cannot_rewind_the_cache_or_hide_exit` |
+
+## Production agy registry and retry behavior
+
+The isolated Linux baseline passed. The previous focused suite also passed G1–G3. With the new assertions all six independent variants failed. G1 and G2 each failed the capability assertion in the PTY child. G3 also failed the malformed-help call count in `agy_help_tracks_launcher_and_process_updates`.
+
+| IDs | One change per ID, in order | Failing test |
+| --- | --- | --- |
+| G1–G2 | Create a fresh registry in `Feeds::info`, create one in `owned_transcript` | `owned_agy_refresh_reaches_production_info` |
+| G3–G5 | Ignore the retry deadline, reduce the delay to one second, increase it to twenty seconds | `agy_help_timeout_kills_the_stalled_launcher` |
+| G6 | Publish valid-looking command names from a launcher that exits unsuccessfully while still returning failure | `agy_help_rejects_failed_or_oversized_probes` |

@@ -930,6 +930,42 @@ mod tests {
         assert!(!contains(feeds.info()));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owned_agy_refresh_reaches_production_info() {
+        // Only the child touches the process-wide registry.
+        platform::AgyHelp::with_foreground_agy(
+            "app::transcripts::tests::owned_agy_refresh_reaches_production_info",
+            || {
+                let feeds = Feeds::default();
+                let lists_command = || {
+                    feeds.info()["integrations"]["agy"]["excluded_launch_modes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|mode| mode == "global-fixture")
+                };
+                assert!(!lists_command());
+                for _ in 0..2 {
+                    std::thread::spawn(|| {
+                        let pid = std::process::id();
+                        let (owner, _, _) = platform::owned_transcript(
+                            pid,
+                            "agy",
+                            "main",
+                            &platform::WriterChecks::default(),
+                        )
+                        .unwrap();
+                        assert_eq!(owner.pid, pid);
+                    })
+                    .join()
+                    .unwrap();
+                    assert!(lists_command());
+                }
+            },
+        );
+    }
+
     fn checking_feed(cli: &str) -> Feed {
         Feed::new(
             TerminalId::alloc(),

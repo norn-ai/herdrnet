@@ -1683,12 +1683,6 @@ fn live_handoff_keeps_remote_answers_of_the_pane_agent() {
 
 /// Starts a fake pi agent in `pane_id` and waits until Herdr detects it.
 fn start_fake_pi(api_socket: &Path, base: &Path, pane_id: &str, name: &str) {
-    start_fake_pi_running(api_socket, base, pane_id, name, "/bin/sleep 30");
-}
-
-/// Starts a fake pi agent in `pane_id` that runs the shell commands `then`
-/// once started, and waits until Herdr detects it.
-fn start_fake_pi_running(api_socket: &Path, base: &Path, pane_id: &str, name: &str, then: &str) {
     use std::os::unix::fs::PermissionsExt;
 
     let started_marker = base.join(format!("{name}-started"));
@@ -1696,7 +1690,7 @@ fn start_fake_pi_running(api_socket: &Path, base: &Path, pane_id: &str, name: &s
     fs::write(
         &fake_pi,
         format!(
-            "#!/bin/sh\nexport HERDR_AGENT=pi\necho started > {}\n{then}\n:\n",
+            "#!/bin/sh\nexport HERDR_AGENT=pi\necho started > {}\n/bin/sleep 30\n:\n",
             started_marker.display()
         ),
     )
@@ -2101,23 +2095,51 @@ fn live_handoff_reports_restored_agents_above_their_state_change_seq_without_end
         .unwrap_or_else(|| panic!("split failed: {split}"))
         .to_string();
 
+    // Launch both panes before waiting for detection. The foreground
+    // shell needs the hint at exec time. Exporting it inside the script
+    // would require a child process for detection, but read is a builtin.
+    for (pane, name, script) in [
+        (&idle, "idle", "read -r line"),
+        (
+            &busy,
+            "busy",
+            "read -r line && echo Working... && read -r line",
+        ),
+    ] {
+        let path = base.join(format!("{name}-pi"));
+        fs::write(&path, script).unwrap();
+        let command = format!("HERDR_AGENT=pi /bin/sh {}", path.display());
+        assert_ok(request(
+            &api_socket,
+            serde_json::json!({
+                "id": "test:pane:start-agent",
+                "method": "pane.send_input",
+                "params": {"pane_id": pane, "text": command, "keys": ["Enter"]}
+            }),
+        ));
+    }
+    for pane in [&idle, &busy] {
+        wait_for_agent(
+            &api_socket,
+            pane,
+            &format!("pi was not detected in {pane}"),
+            |response| response["result"]["agent"]["agent"] == "pi",
+        );
+    }
+
+    // Capture both detection sequences before either hook can establish
+    // agent identity on its own.
+    let idle_detected = state_change_seq(&api_socket, &idle);
+    let busy_detected = state_change_seq(&api_socket, &busy);
+
     // One agent finishes its turn before the handoff and stays idle.
-    start_fake_pi(&api_socket, &base, &idle, "idle");
     let idle_session = base.join("idle-session.jsonl");
     report_pi_session_state(&api_socket, &idle, &idle_session, "working", 1);
     report_pi_session_state(&api_socket, &idle, &idle_session, "idle", 2);
     let idle_before = state_change_seq(&api_socket, &idle);
+    assert!(idle_before > idle_detected);
 
-    // The other takes input and is still working on it during the handoff;
-    // its screen shows that it works.
-    start_fake_pi_running(
-        &api_socket,
-        &base,
-        &busy,
-        "busy",
-        // A child process carries the agent's environment for detection.
-        "/bin/sh -c 'read line; echo Working...; exec /bin/sleep 30'",
-    );
+    // The other takes input and is still working during the handoff.
     let busy_session = base.join("busy-session.jsonl");
     report_pi_session_state(&api_socket, &busy, &busy_session, "idle", 1);
     let busy_input = state_change_seq(&api_socket, &busy);
@@ -2132,6 +2154,7 @@ fn live_handoff_reports_restored_agents_above_their_state_change_seq_without_end
     wait_for_output(&api_socket, &busy, "Working...");
     report_pi_session_state(&api_socket, &busy, &busy_session, "working", 2);
     let busy_before = state_change_seq(&api_socket, &busy);
+    assert!(busy_before > busy_detected);
 
     assert_ok(request(
         &api_socket,

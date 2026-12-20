@@ -316,16 +316,27 @@ impl WriterChecks {
                 .claude
                 .get_or_init(|| claude_index(&home()?))
                 .as_ref()
-                .map(|sessions| {
-                    sessions.get(id).is_some_and(|claims| {
-                        claims.iter().any(|(pid, start, path)| {
-                            // A TUI can switch sessions between indexing and lookup.
-                            // Reopen only competing registrations before discarding a turn.
-                            (*pid, *start) != (owner.pid, owner.born)
-                                && claude_registration(path, *pid)
-                                    .is_some_and(|(_, current)| current == id)
-                        })
-                    })
+                .and_then(|sessions| {
+                    let Some(claims) = sessions.get(id) else {
+                        return Some(false);
+                    };
+                    for (pid, start, path) in claims {
+                        if (*pid, *start) == (owner.pid, owner.born) {
+                            continue;
+                        }
+                        // A TUI can switch sessions between indexing and lookup.
+                        let Some(current) = claude_registration(path, *pid) else {
+                            continue;
+                        };
+                        if current.session == id {
+                            // Print sessions can write the same file. Never use
+                            // the interactive reader admission rule here.
+                            // Malformed claims fail closed only for this session.
+                            current.kind.as_deref().filter(|k| !k.trim().is_empty())?;
+                            return Some(true);
+                        }
+                    }
+                    Some(false)
                 }),
             "codex" => self.other_codex_writer(owner),
             _ => None,
@@ -497,21 +508,34 @@ fn claude_index(home: &Path) -> Option<ClaudeIndex> {
         else {
             continue;
         };
-        if let Some((start, id)) = claude_registration(&path, pid) {
-            sessions.entry(id).or_default().push((pid, start, path));
+        if let Some(row) = claude_registration(&path, pid) {
+            sessions
+                .entry(row.session)
+                .or_default()
+                .push((pid, row.start, path));
         }
     }
     Some(sessions)
 }
 
-fn claude_registration(path: &Path, pid: u32) -> Option<(u64, String)> {
+struct ClaudeRegistration {
+    start: u64,
+    session: String,
+    kind: Option<String>,
+}
+
+fn claude_registration(path: &Path, pid: u32) -> Option<ClaudeRegistration> {
     let start = birth(pid)?;
     let (registry, _) = open_regular(path)?;
     let row = read_registration(registry)?;
     if row["pid"] != pid || row["procStart"].as_str()?.parse::<u64>().ok()? != start {
         return None;
     }
-    Some((start, row["sessionId"].as_str()?.to_owned()))
+    Some(ClaudeRegistration {
+        start,
+        session: row["sessionId"].as_str()?.to_owned(),
+        kind: row["kind"].as_str().map(str::to_owned),
+    })
 }
 
 #[cfg(test)]

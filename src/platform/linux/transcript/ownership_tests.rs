@@ -348,7 +348,7 @@ fn claude_conflict_needs_another_live_registration_for_same_session() {
     );
     fs::write(
         root.with_file_name(format!("{pid}.json")),
-        serde_json::json!({"pid":pid,"sessionId":"main","procStart":born.to_string()}).to_string(),
+        serde_json::json!({"pid":pid,"sessionId":"main","procStart":born.to_string(),"kind":"interactive"}).to_string(),
     )
     .unwrap();
     let mut other_pid = owner;
@@ -376,7 +376,7 @@ fn claude_conflict_needs_another_live_registration_for_same_session() {
         fs::write(
             root.with_file_name(format!("{file_pid}.json")),
             serde_json::json!({
-                "pid":reported,"procStart":ticks.to_string(),"sessionId":session
+                "pid":reported,"procStart":ticks.to_string(),"sessionId":session,"kind":"interactive"
             })
             .to_string(),
         )
@@ -398,6 +398,44 @@ fn claude_conflict_needs_another_live_registration_for_same_session() {
 }
 
 #[test]
+fn claude_print_writers_contend_and_malformed_kinds_cannot_authorize_reads() {
+    let home = Home::new();
+    let pid = std::process::id();
+    let born = birth(pid).unwrap();
+    let owner = TranscriptOwner {
+        pid: 0,
+        born: 0,
+        since: 0,
+        device: 1,
+        inode: 1,
+    };
+    let path = home.path(&format!(".claude/sessions/{pid}.json"));
+    let checks = WriterChecks::default();
+    for (kind, reason) in [
+        (Some(serde_json::json!("interactive")), "writer_conflict"),
+        (Some(serde_json::json!("print")), "writer_conflict"),
+        (None, "writer_check_failed"),
+        (Some(serde_json::json!("  ")), "writer_check_failed"),
+        (Some(serde_json::json!(false)), "writer_check_failed"),
+    ] {
+        let mut row = serde_json::json!({
+            "pid":pid,"sessionId":"main","procStart":born.to_string(),
+            "entrypoint":"sdk-cli","cwd":"/sample"
+        });
+        if let Some(value) = kind {
+            row["kind"] = value;
+        }
+        fs::write(&path, row.to_string()).unwrap();
+        assert!(claude_path(&home.0, pid, born, "main").is_none());
+        for snapshot in [&checks, &WriterChecks::default()] {
+            let verify = |id| snapshot.verify_in("claude", id, owner, || Some(home.0.clone()));
+            assert_eq!(verify("main"), Err(reason));
+            assert_eq!(verify("unrelated"), Ok(()));
+        }
+    }
+}
+
+#[test]
 fn claude_snapshot_is_shared_across_workers_and_refreshed_next_poll() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let home = Home::new();
@@ -413,7 +451,7 @@ fn claude_snapshot_is_shared_across_workers_and_refreshed_next_poll() {
         fs::write(
             home.path(&format!(".claude/sessions/{}.json", owner.pid)),
             serde_json::json!({
-                "pid":owner.pid,"procStart":owner.born.to_string(),"sessionId":"shared"
+                "pid":owner.pid,"procStart":owner.born.to_string(),"sessionId":"shared","kind":"interactive"
             })
             .to_string(),
         )

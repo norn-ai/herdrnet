@@ -806,6 +806,20 @@ fn pressure_exit_during_conflict_drains_through_the_last_clean_sample() {
 }
 
 #[test]
+fn synthetic_exit_does_not_fill_an_oversized_trailing_gap() {
+    let mut feed = checking_feed("codex");
+    assert!(feed.cache(json!({"seq":1,"type":"reply"})).is_none());
+    assert!(feed
+        .cache(json!({"seq":2,"text":"x".repeat(CACHE_BYTES)}))
+        .is_none());
+    feed.ensure_exit();
+    assert_eq!(feed.events.len(), 2);
+    assert_eq!(feed.events[1]["seq"], 3);
+    assert_eq!(feed.events[1]["type"], "exited");
+    assert_eq!(feed.gaps(1), vec![json!({"first_seq":2,"last_seq":2})]);
+}
+
+#[test]
 fn pinned_cache_does_not_restamp_or_reserialize_pending_events() {
     for (count, size) in [(32, 1), (1, 200 * 1024)] {
         let mut feed = checking_feed("codex");

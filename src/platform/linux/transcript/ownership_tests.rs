@@ -419,10 +419,12 @@ fn claude_snapshot_is_shared_across_workers_and_refreshed_next_poll() {
         )
         .unwrap();
     }
+    let alias = home.path("home-alias");
+    symlink(&home.0, &alias).unwrap();
     let scans = AtomicUsize::new(0);
     let resolve = || {
         scans.fetch_add(1, Ordering::Relaxed);
-        Some(home.0.clone())
+        Some(alias.clone())
     };
     let checks = WriterChecks::default();
     std::thread::scope(|scope| {

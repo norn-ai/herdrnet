@@ -478,6 +478,9 @@ fn descriptor_index() -> Option<DescriptorIndex> {
 }
 
 fn claude_index(home: &Path) -> Option<ClaudeIndex> {
+    // Match owned_transcript even when HOME itself is an alias. Keep the
+    // registry directory and each file subject to open_regular's checks.
+    let home = home.canonicalize().ok()?;
     let mut sessions = ClaudeIndex::new();
     for entry in fs::read_dir(home.join(".claude/sessions")).ok()?.flatten() {
         let path = entry.path();

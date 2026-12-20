@@ -992,3 +992,15 @@ The degraded transfer checks the received error separately from the local lock e
 | LW17 | Discard handoff_error in the capability response | `live_handoff_preserves_journal_error_without_a_known_id` |
 | LW18 | Omit the reason for escalation | `writer_wait_resets_on_a_different_failure_and_preserves_the_grace_period` |
 | LW19 | Remove the once-per-episode warning latch | `writer_wait_resets_on_a_different_failure_and_preserves_the_grace_period` |
+
+### Refusing a newer database
+
+Run `cargo test --locked --bin herdr future_schema`. Each change below was applied alone in the production `Store::open_expected` and reverted. The unmodified control passed before and after the probes. All three failed in `future_schema_is_rejected_before_journal_configuration` on the full binary test target.
+
+| ID | Change | Observed failure |
+| --- | --- | --- |
+| SC1 | Delete the version check | Opening schema 4 succeeded instead of returning `journal_invalid`. |
+| SC2 | Move journal configuration before the check | SQLite rewrote the WAL database despite the eventual refusal. The byte comparison failed. |
+| SC3 | Return `retry_storage` for an unsupported version | The explicit `journal_invalid` assertion failed. |
+
+The test uses a committed reply with reader acknowledgment 0 under both DELETE and WAL, checks ordinary and identity-pinned opens and reads the preserved event through a read-only connection. Run `cargo test --locked --test live_handoff -- journal --test-threads=1` for the separate process boundary. `live_handoff_rejects_future_journal_without_losing_the_pane` checks both servers' errors, the transferred diagnostic, the original pane ID and unchanged database bytes. The acceptance guide records the historical binary round trips separately.

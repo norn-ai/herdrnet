@@ -281,7 +281,28 @@ The first unsuccessful poll at or beyond 10 seconds reports `writer_lock_stalled
 
 The worker reads the database outside the status mutex. A capability query uses one nonblocking status snapshot for both diagnostics and generation flags. If a publication is in progress it can momentarily return `journal_busy` with durable capabilities off. Retry the query. This condition is separate from persistent writer contention.
 
-Run `cargo test --locked --test live_handoff -- journal --test-threads=1` for both real two-process paths. The success test `live_handoff_reopens_owned_journal_before_resuming_the_same_turn` entered in `0d3aff7f`. The degraded test `live_handoff_preserves_journal_error_without_a_known_id` holds the writer lock before startup. It checks that the successor receives the old error independently of its own lock probe. A separate test holds a real writer lock through escalation and observes automatic recovery on ordinary polls after release.
+Run `cargo test --locked --test live_handoff -- journal --test-threads=1` for all three real two-process paths. The success test `live_handoff_reopens_owned_journal_before_resuming_the_same_turn` entered in `0d3aff7f`. The degraded test `live_handoff_preserves_journal_error_without_a_known_id` holds the writer lock before startup. It checks that the successor receives the old error independently of its own lock probe. A separate test holds a real writer lock through escalation and observes automatic recovery on ordinary polls after release.
+
+### Rolling back after schema 3
+
+Schema 3 is the SQLite format in the session's `agent-events/events.db`. The socket protocol still uses generation 2. This writer upgrades schemas 1 and 2 on open. Under the exclusive lock it checks an existing database's `user_version` before setting the journal mode or applying migrations. SQLite may first need to recover an unfinished transaction. An unsupported version reports `journal_invalid`, disables durable capabilities and leaves the committed data in place. Pane handoff proceeds with the error in the manifest. This error alone does not establish corruption.
+
+For a planned rollback, drain and acknowledge only facts the consumer has safely saved. Record the session, journal ID, log IDs, reader names and confirmed positions. Pause generation 2 senders and consumers. Keep the entire private journal directory and any pending outbox files in place. No manual database conversion is needed. Never lower `user_version`, delete the database or remove its rollback journal to make an older build start.
+
+| Destination | While running the older build | On return to the schema 3 writer |
+| --- | --- | --- |
+| Schema 2 build `b0676837` | The writer refuses schema 3 with `journal.error=journal_invalid`. Durable reads, writes and acknowledgments are unavailable. The server can still hand off panes and forward the pinned journal identity. | In the clean round trip the returning writer reported `journal.transfer=verified` and reopened the original log. |
+| First round `1cf98a86` | Generation 1 has no journal writer. It neither creates the directory nor reads or clears the existing database. It ignores the optional journal manifest fields. | The first round cannot return the pinned identity. A remaining release marker yields `journal.transfer=handoff_interrupted`. Inspect identity and stream state before resuming. |
+
+Restore a compatible build using the same session and data directory. Check `agent.events.info` for durable support, the recorded journal ID and any stream errors. If the identity differs, stop and investigate. Read each original log with its registered reader from the last confirmed position. Acknowledge after processing. Resume pending outbox delivery only after verifying its bindings. Check the terminal state of each stream and register a new binding if needed. Already committed, unacknowledged events remain replayable. There is no durable capture guarantee during the downgrade. An interrupted transfer or an unverifiable process or conversation can leave an unread tail even when the committed prefix replays correctly.
+
+The Linux rollback probe used isolated debug builds of both older revisions and a schema 3 server. It reused the synthetic PTY fixture from `live_handoff_reopens_owned_journal_before_resuming_the_same_turn`.
+
+1. Publish one reply, read it without acknowledging, then hand off to the older executable using the test server's `import_exe`. Check the pane ID and capabilities. Compare the database bytes on the older server across two seconds of polling.
+2. Hand back to the compatible executable. Both runs kept the pane, identical database bytes during polling, the original journal and log IDs, reader position 0 and reply 1 with its original text. The transfer states above describe these runs. The same marker may be absent if the first release was unconfirmed.
+3. Repeat with no database. The first-round process served generation 1 without creating `agent-events`. A source search of `1cf98a86` also found no reference to that path under `src`.
+
+The historical probes used temporary test fixtures. Permanent tests cover refusal with a synthetic schema 4 in DELETE and WAL modes, preservation of an unacknowledged event, and live pane transfer between two servers that both refuse the newer database.
 
 ### Reader retirement and startup bounds
 

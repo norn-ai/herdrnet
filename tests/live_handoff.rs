@@ -2940,6 +2940,17 @@ fn live_handoff_reopens_owned_journal_before_resuming_the_same_turn() {
 #[cfg(target_os = "linux")]
 #[test]
 fn live_handoff_preserves_journal_error_without_a_known_id() {
+    check_degraded_handoff("writer_busy");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_handoff_rejects_future_journal_without_losing_the_pane() {
+    check_degraded_handoff("journal_invalid");
+}
+
+#[cfg(target_os = "linux")]
+fn check_degraded_handoff(error: &str) {
     use serde_json::json;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let _lock = test_lock();
@@ -2965,7 +2976,14 @@ fn live_handoff_preserves_journal_error_without_a_known_id() {
         .mode(0o600)
         .open(root.join("events.db"))
         .unwrap();
-    lock.try_lock().unwrap();
+    let path = root.join("events.db");
+    if error == "writer_busy" {
+        lock.try_lock().unwrap();
+    } else {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA user_version=4; CREATE TABLE future(body TEXT); INSERT INTO future VALUES('pending');").unwrap();
+    }
+    let original = fs::read(&path).unwrap();
     let server = spawn_server_with_env(
         &home,
         &runtime,
@@ -2985,11 +3003,17 @@ fn live_handoff_preserves_journal_error_without_a_known_id() {
             .clone()
     };
     let until = Instant::now() + Duration::from_secs(8);
-    while info()["error"] != "writer_busy" {
+    while info()["error"] != error {
         assert!(Instant::now() < until, "{}", info());
         thread::sleep(Duration::from_millis(30));
     }
     assert!(info()["handoff_error"].is_null());
+    let pane = request(
+        &api,
+        json!({"id":"create","method":"workspace.create","params":{"cwd":base,"focus":true}}),
+    )["result"]["root_pane"]["pane_id"]
+        .clone();
+    assert!(pane.is_string());
     let r = request(
         &api,
         json!({"id":"move","method":"server.live_handoff","params":{}}),
@@ -2997,13 +3021,29 @@ fn live_handoff_preserves_journal_error_without_a_known_id() {
     assert!(r.get("result").is_some(), "{r}");
     drop(server);
     wait_for_api(&api, Duration::from_secs(10));
+    let until = Instant::now() + Duration::from_secs(8);
+    while info()["error"] != error {
+        assert!(Instant::now() < until, "{}", info());
+        thread::sleep(Duration::from_millis(30));
+    }
     let state = info();
+    let panes = request(&api, json!({"id":"list","method":"pane.list","params":{}}));
+    let unchanged = fs::read(&path).unwrap() == original;
     request(
         &api,
         json!({"id":"stop","method":"server.stop","params":{}}),
     );
     drop(lock);
     cleanup_test_base(&base);
-    assert_eq!(state["handoff_error"], "writer_busy", "{state}");
+    assert!(unchanged);
+    assert!(
+        panes["result"]["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["pane_id"] == pane),
+        "{panes}"
+    );
+    assert_eq!(state["handoff_error"], error, "{state}");
     assert!(state["journal_id"].is_null());
 }

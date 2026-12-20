@@ -764,3 +764,50 @@ fn inspect_does_not_wait_for_a_stalled_exclusive_transaction() {
     assert!(start.elapsed() < std::time::Duration::from_secs(1));
     assert_eq!(result, Err(Failure("writer_busy")));
 }
+
+#[test]
+fn future_schema_is_rejected_before_journal_configuration() {
+    for mode in ["delete", "wal"] {
+        let tmp = Temp::new();
+        let mut db = tmp.open();
+        let log = bind(&mut db);
+        let facts = events();
+        db.save(&log, 0, &json!({"offset":42}), &facts[..1])
+            .unwrap();
+        let id = db.id().unwrap();
+        db.conn.pragma_update(None, "user_version", 4).unwrap();
+        let actual: String = db
+            .conn
+            .query_row(&format!("PRAGMA journal_mode={mode}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(actual, mode);
+        drop(db);
+        let path = tmp.0.join("events.db");
+        let original = std::fs::read(&path).unwrap();
+        for expected in [None, Some(id.as_str())] {
+            assert!(matches!(
+                Store::open_expected(&tmp.0, expected),
+                Err(Failure("journal_invalid"))
+            ));
+            assert!(
+                std::fs::read(&path).unwrap() == original,
+                "changed {mode} database"
+            );
+        }
+        // Stand in for a compatible reader. Do not edit the version to reopen.
+        let reader =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let row: (i64, i64, String) = reader
+            .query_row(
+                "SELECT ack,seq,body FROM readers JOIN events USING(log) WHERE log=?",
+                [&log],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((row.0, row.1), (0, 1));
+        assert_eq!(
+            serde_json::from_str::<Value>(&row.2).unwrap(),
+            facts[0].event
+        );
+    }
+}

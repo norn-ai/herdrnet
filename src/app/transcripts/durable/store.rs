@@ -134,6 +134,17 @@ impl Store {
                 return Err(Failure("journal_changed"));
             }
         }
+        // journal_mode=DELETE can persist a mode change even if we later
+        // decline to migrate. Only configure databases we understand.
+        let version = if create {
+            1 // Initial schema below.
+        } else {
+            let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if !matches!(version, 1..=3) {
+                return Err(Failure("journal_invalid"));
+            }
+            version
+        };
         configure_journal(&conn)?;
         if create {
             conn.execute_batch("BEGIN IMMEDIATE;
@@ -149,19 +160,14 @@ impl Store {
             sync_dir(root)?;
             sync_dir(root.parent().ok_or(Failure("unsafe_journal"))?)?;
         }
-        let version = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?;
-        match version {
-            1 => {
-                conn.execute_batch("BEGIN IMMEDIATE;
+        if version == 1 {
+            conn.execute_batch("BEGIN IMMEDIATE;
                     ALTER TABLE readers ADD COLUMN blocked_since INTEGER;
                     CREATE INDEX blocked ON readers(blocked_since) WHERE blocked_since IS NOT NULL;
                     CREATE INDEX open_logs ON streams(log) WHERE json_extract(checkpoint,'$.closed') IS NOT 1;
                     CREATE TABLE transfer(singleton INTEGER PRIMARY KEY, state TEXT NOT NULL);")?;
-                conn.execute("UPDATE readers SET blocked_since=? WHERE EXISTS(SELECT 1 FROM streams s WHERE s.log=readers.log AND s.high/256>readers.ack/256 AND readers.ack/256=s.floor/256)",[now_unix_ms()])?;
-                conn.execute_batch("PRAGMA user_version=2; COMMIT;")?;
-            }
-            2 | 3 => {}
-            _ => return Err(Failure("journal_invalid")),
+            conn.execute("UPDATE readers SET blocked_since=? WHERE EXISTS(SELECT 1 FROM streams s WHERE s.log=readers.log AND s.high/256>readers.ack/256 AND readers.ack/256=s.floor/256)",[now_unix_ms()])?;
+            conn.execute_batch("PRAGMA user_version=2; COMMIT;")?;
         }
         if version < 3 {
             conn.execute_batch("BEGIN IMMEDIATE;

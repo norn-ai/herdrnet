@@ -921,3 +921,46 @@ Each of the following changes to `Store::commit` was tested alone on the full bi
 | DS3 | Sync only transactions without a checkpoint | Batch returned positions 2 and 3 |
 | DS4 | Discard the sync error | Fresh append returned 1 |
 | DS5 | Move the barrier before SQLite commit | Visible head remained 0 instead of 1 |
+
+## Claude checkpoint history and hook deadlines
+
+Starting at `cde49d82` plus this change, run each modification alone on disk in the full repository. Run `cargo test --locked --bin herdr -- claude_ids_are_atomic claude_history_survives pending_claude_block_is_only --test-threads=1` before and after, and the individual witness for each change. For the sender use `python3 -B -m unittest scripts.test_agent_event_sender` on every change. The six earlier witness checks are separate from this count. All 20 Rust and 14 sender changes below were detected. SG14 repeats the earlier JF37 failure limit against the revised loop.
+
+The storage test aborts both insertion and deletion with a stale revision, checks log isolation, and corrupts counts and keys separately. The history test reopens 400 input/reply pairs, seeds an inline schema-2 checkpoint, writes more records, reopens again and replays old IDs. Only one fresh reply can follow sequence 400. Exercise both kinds of exit. The pending test reopens before and after matching tool proof with and without a previous safe checkpoint. Deadline tests fragment a matching receipt and advance a controlled clock. The hook entry test inspects actual sleep calls for both entry modes. A process timeout alone does not count.
+
+| ID | Mutation | Failing test |
+| --- | --- | --- |
+| CG1 | Drop new input UUIDs | `claude_ids_are_atomic_scoped_validated_and_removed_only_at_close` |
+| CG2 | Drop new block keys | `claude_ids_are_atomic_scoped_validated_and_removed_only_at_close` |
+| CG3 | Skip the initial inline-key import | `claude_history_survives_compact_checkpoints_and_repeated_old_rows` |
+| CG4 | Discard in-memory input IDs after serialization | `claude_history_survives_compact_checkpoints_and_repeated_old_rows` |
+| CG5 | Discard in-memory block keys after serialization | `claude_history_survives_compact_checkpoints_and_repeated_old_rows` |
+| CG6 | Remove log isolation when restoring IDs | `claude_ids_are_atomic_scoped_validated_and_removed_only_at_close` |
+| CG7 | Ignore duplicate ID history entries | `claude_ids_are_atomic_scoped_validated_and_removed_only_at_close` |
+| CG8 | Skip input count verification | `claude_ids_are_atomic_scoped_validated_and_removed_only_at_close` |
+| CG9 | Skip block count verification | `claude_ids_are_atomic_scoped_validated_and_removed_only_at_close` |
+| CG10 | Delete every stream's keys when one closes | `claude_ids_are_atomic_scoped_validated_and_removed_only_at_close` |
+| CG11 | Retain all keys on close | `claude_ids_are_atomic_scoped_validated_and_removed_only_at_close` |
+| CG12 | Skip inserting ID batches | `claude_ids_are_atomic_scoped_validated_and_removed_only_at_close` |
+| CG13 | Omit reader restoration | `claude_history_survives_compact_checkpoints_and_repeated_old_rows` |
+| CG14 | Omit IDs from the checkpoint commit | `claude_history_survives_compact_checkpoints_and_repeated_old_rows` |
+| CG15 | Persist candidate IDs past an unresolved boundary | `pending_claude_block_is_only_a_position_until_tool_proof` |
+| CG16 | Do not rewind the pending reader to its safe checkpoint | `pending_claude_block_is_only_a_position_until_tool_proof` |
+| CG17 | Retain the reader after descriptor loss | `claude_history_survives_compact_checkpoints_and_repeated_old_rows` |
+| CG18 | Keep already committed keys in the next delta | `claude_history_survives_compact_checkpoints_and_repeated_old_rows` |
+| CG19 | Skip version-2 table migration | `claude_history_survives_compact_checkpoints_and_repeated_old_rows` |
+| CG20 | Retain the reader after a pinned drain | `claude_history_survives_compact_checkpoints_and_repeated_old_rows` |
+| SG1 | Skip the connect budget | `test_slow_partial_receipt_cannot_extend_deadline_or_consume_fact` |
+| SG2 | Skip the send budget | `test_slow_partial_receipt_cannot_extend_deadline_or_consume_fact` |
+| SG3 | Skip the receive budget | `test_slow_partial_receipt_cannot_extend_deadline_or_consume_fact` |
+| SG4 | Accept a zero remaining budget | `test_slow_partial_receipt_cannot_extend_deadline_or_consume_fact` |
+| SG5 | Restart the timeout on each fragment | `test_slow_partial_receipt_cannot_extend_deadline_or_consume_fact` |
+| SG6 | Accept an unterminated receipt on EOF | `test_slow_partial_receipt_cannot_extend_deadline_or_consume_fact` |
+| SG7 | Sleep and retry on synchronous hook failure | `test_hook_entry_defers_retry_to_resume` |
+| SG8 | Report success on the sender's transient failure | `test_hook_entry_defers_retry_to_resume` |
+| SG9 | Count pending files as quarantined | `test_quarantine_status_does_not_consume_files` |
+| SG10 | Run stage cleanup in status mode | `test_quarantine_status_does_not_consume_files` |
+| SG11 | Route every hook through startup retry | `test_hook_entry_defers_retry_to_resume` |
+| SG12 | Disable retry on explicit startup replay | `test_hook_entry_defers_retry_to_resume` |
+| SG13 | Charge successful snapshots with concurrent arrivals against the retry limit | `test_successful_snapshots_do_not_exhaust_retry_budget` |
+| SG14 | Allow four transient failures on startup | `test_hook_entry_defers_retry_to_resume` |

@@ -655,3 +655,152 @@ fn replacing_a_reader_cannot_reuse_a_consumed_sequence_in_place() {
     assert_eq!(info["active"][0]["generation"], generation);
     assert_eq!(info["active"][0]["gaps"], json!([]));
 }
+
+fn full_codex_feed() -> (Feed, TranscriptOwner, std::fs::File, std::path::PathBuf) {
+    let (mut feed, owner, file, path, _) = codex_snapshot();
+    let mut rows = codex();
+    for n in 0..30 {
+        rows.push(message("one", &format!("p{n}"), "commentary", "cached"));
+    }
+    rows.push(message("one", "last", "final_answer", "cached"));
+    rows.push(complete("one", "cached"));
+    fs::write(&path, lines(&rows)).unwrap();
+    pressure_tick(&mut feed, owner, &file, &Sweep::new(Instant::now()));
+    assert!(feed.scan.as_ref().unwrap().cache_full);
+    (feed, owner, file, path)
+}
+
+fn pressure_tick(feed: &mut Feed, owner: TranscriptOwner, file: &std::fs::File, sweep: &Sweep) {
+    let mut scan = feed.scan.take().unwrap();
+    scan.read_verified(
+        &feed.binding,
+        owner,
+        (file.try_clone().unwrap(), file.metadata().unwrap().len()),
+        false,
+        false,
+        sweep,
+    );
+    feed.accept(scan, false);
+}
+
+fn append_answer(writer: &mut std::fs::File, name: &str) {
+    let mut rows = start(name);
+    rows.push(message(name, name, "final_answer", name));
+    rows.push(complete(name, name));
+    writer.write_all(lines(&rows).as_bytes()).unwrap();
+}
+
+#[test]
+fn pressure_detects_a_writer_before_it_appends_and_after_a_stale_index() {
+    for stale in [false, true] {
+        let (mut feed, owner, file, path) = full_codex_feed();
+        let bound = file.metadata().unwrap().len();
+        let sweep = Sweep::new(Instant::now());
+        if stale {
+            sweep.writers.verify("codex", "main", owner).unwrap();
+        }
+        let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        if stale {
+            append_answer(&mut writer, "disputed");
+        }
+        pressure_tick(&mut feed, owner, &file, &sweep);
+        assert_eq!(feed.paused, Some("writer_conflict"));
+        let scan = feed.scan.as_ref().unwrap();
+        assert!(scan.contested);
+        assert_eq!(scan.verified_end, Some(bound));
+        if !stale {
+            append_answer(&mut writer, "disputed");
+        }
+        drop(writer);
+        let generation = feed.generation.clone();
+        feed.advance_cursor(Some(&generation), Some(32));
+        for _ in 0..3 {
+            pressure_tick(&mut feed, owner, &file, &Sweep::new(Instant::now()));
+        }
+        assert_eq!(feed.through, 32);
+        assert!(feed.events.iter().all(|e| e["turn_id"] == "one"));
+        assert_eq!(feed.paused, Some("waiting_for_clean_turn"));
+    }
+}
+
+#[test]
+fn pressure_preserves_clean_turns_on_both_sides_of_a_conflict() {
+    let (mut feed, owner, file, path) = full_codex_feed();
+    let before = feed.scan.as_ref().unwrap().reader.clone();
+    let append = |name| {
+        append_answer(
+            &mut OpenOptions::new().append(true).open(&path).unwrap(),
+            name,
+        )
+    };
+    let tick = |feed: &mut Feed| pressure_tick(feed, owner, &file, &Sweep::new(Instant::now()));
+    append("before");
+    tick(&mut feed);
+    let clean = file.metadata().unwrap().len();
+    let scan = feed.scan.as_ref().unwrap();
+    assert!(scan.reader == before);
+    assert_eq!(scan.verified_end, Some(clean));
+    let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
+    append_answer(&mut writer, "disputed");
+    tick(&mut feed);
+    assert_eq!(feed.paused, Some("writer_conflict"));
+    assert_eq!(feed.scan.as_ref().unwrap().verified_end, Some(clean));
+    drop(writer);
+    tick(&mut feed);
+    let recovered = feed.scan.as_ref().unwrap();
+    assert!(!recovered.contested);
+    assert_eq!(recovered.verified_end, Some(file.metadata().unwrap().len()));
+    append("after");
+    fs::remove_file(path).unwrap();
+    tick(&mut feed);
+    assert_eq!(feed.through, 32);
+    let generation = feed.generation.clone();
+    feed.advance_cursor(Some(&generation), Some(32));
+    for _ in 0..3 {
+        tick(&mut feed);
+    }
+    let delivered: Vec<_> = feed
+        .events
+        .iter()
+        .filter(|e| e.seq > 32)
+        .map(|e| (&e["turn_id"], &e["type"]))
+        .collect();
+    assert_eq!(
+        json!(delivered),
+        json!([
+            ["before", "reply"],
+            ["before", "turn.ended"],
+            ["after", "reply"],
+            ["after", "turn.ended"]
+        ])
+    );
+    assert!(feed.gaps(32).is_empty());
+}
+
+#[test]
+fn pressure_exit_during_conflict_drains_through_the_last_clean_sample() {
+    let (mut feed, owner, file, path) = full_codex_feed();
+    append_answer(
+        &mut OpenOptions::new().append(true).open(&path).unwrap(),
+        "verified-under-pressure",
+    );
+    pressure_tick(&mut feed, owner, &file, &Sweep::new(Instant::now()));
+    let clean = file.metadata().unwrap().len();
+    let writer = append_competing_turn(&path);
+    pressure_tick(&mut feed, owner, &file, &Sweep::new(Instant::now()));
+    drop(writer);
+    let mut scan = feed.scan.take().unwrap();
+    assert!(scan.contested);
+    feed.draining = true;
+    scan.drain(&feed.binding, &Default::default()).unwrap();
+    feed.accept(scan, false);
+    assert_eq!(feed.events[29]["text"], "verified-under-pressure");
+    assert_eq!(feed.events[30]["type"], "turn.ended");
+    let exit = &feed.events[31];
+    assert_eq!(exit["type"], "exited");
+    assert_eq!(exit["drain_limit_bytes"], clean);
+    assert_eq!(exit["writer_issue"], "writer_conflict");
+    assert_eq!(exit["seq"], 35);
+    assert!(feed.gaps(32).is_empty());
+}

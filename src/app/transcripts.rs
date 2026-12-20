@@ -242,9 +242,23 @@ impl Scan {
             return;
         }
         if self.cache_full {
-            // Still sample identity and competing writers, but retry the
-            // queued page before consuming any more file records.
+            // Keep verifying the file boundary while parsing is paused.
+            // Otherwise a conflict quarantines every turn since the cache filled.
             self.file = Some(file);
+            if self.verified_end != Some(end) || self.contested {
+                if let Err(reason) = Self::recheck(b, owner) {
+                    self.contested = true;
+                    self.error = Some(reason);
+                    return;
+                }
+                if self.contested {
+                    if let Some(reader) = &mut self.reader {
+                        reader.resume_after_conflict(self.verified_end.unwrap_or(0), end);
+                    }
+                    self.contested = false;
+                }
+                self.verified_end = Some(end);
+            }
             self.error = self.reader.as_ref().and_then(Reader::readiness);
             return;
         }

@@ -402,6 +402,50 @@ impl Session {
     }
 }
 
+// One lock protects the entire session journal. Ordinary handoff contention
+// is short. Allow forty nominal poll intervals before requiring attention.
+const WRITER_STALL_LIMIT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct WriterWait {
+    since: Option<Instant>,
+    warned: bool,
+}
+impl WriterWait {
+    fn failure(&mut self, error: Failure, handoff: bool, now: Instant) -> (Failure, Value) {
+        if error != Failure("writer_busy") {
+            *self = Self::default();
+            return (Failure(error.0), json!({"error":error.0}));
+        }
+        let elapsed = now.saturating_duration_since(*self.since.get_or_insert(now));
+        let stalled = elapsed >= WRITER_STALL_LIMIT;
+        let code = if stalled {
+            "writer_lock_stalled"
+        } else {
+            "writer_busy"
+        };
+        let mut info = json!({"error":code, "elapsed_ms":elapsed.as_millis()});
+        if stalled {
+            let reason = if handoff {
+                "previous_writer_not_released"
+            } else {
+                "writer_lock_held"
+            };
+            info["reason"] = json!(reason);
+            info["action_required"] = json!(true);
+            if !self.warned {
+                tracing::error!(
+                    reason,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    "journal writer lock stalled; inspect the lock holder"
+                );
+                self.warned = true;
+            }
+        }
+        (Failure(code), info)
+    }
+}
+
 enum Work {
     Release(mpsc::Sender<Result<()>>),
     Fence(mpsc::Sender<Result<Option<String>>>),
@@ -430,8 +474,14 @@ fn respond(tx: Reply, id: String, result: Result<Value>) {
                 "writer_busy" | "retry_storage" | "journal_busy" | "checkpoint_changed" => "retry",
                 "source_conflict" => "review",
                 "unknown_log" => "register",
-                "journal_invalid" | "journal_failed" | "journal_missing" | "journal_changed"
-                | "journal_gap" | "unsafe_journal" | "sequence_exhausted" => "unavailable",
+                "writer_lock_stalled"
+                | "journal_invalid"
+                | "journal_failed"
+                | "journal_missing"
+                | "journal_changed"
+                | "journal_gap"
+                | "unsafe_journal"
+                | "sequence_exhausted" => "unavailable",
                 _ => "rejected",
             },
         ),
@@ -443,13 +493,18 @@ impl Journal {
         if self.handle.as_ref().is_some_and(|h| h.is_finished()) {
             return json!({"error":"journal_failed"});
         }
-        self.status
-            .lock()
-            .map(|v| v.clone())
-            .unwrap_or_else(|_| json!({"error":"journal_failed"}))
+        let mut info = match self.status.try_lock() {
+            Ok(state) => state.clone(),
+            Err(std::sync::TryLockError::WouldBlock) => json!({"error":"journal_busy"}),
+            Err(std::sync::TryLockError::Poisoned(_)) => json!({"error":"journal_failed"}),
+        };
+        if let Some(reason) = &self.transfer_error {
+            info["handoff_error"] = json!(reason);
+        }
+        info
     }
-    pub(in crate::app::transcripts) fn supported(&self) -> bool {
-        self.handle.as_ref().is_some_and(|h| !h.is_finished()) && self.info()["error"].is_null()
+    pub(in crate::app::transcripts) fn supported(&self, status: &Value) -> bool {
+        self.handle.as_ref().is_some_and(|h| !h.is_finished()) && status["error"].is_null()
     }
     fn open_checked(
         root: &std::path::Path,
@@ -511,6 +566,7 @@ impl Journal {
         let active = self.active.clone();
         let run = move || {
             let mut session = None;
+            let mut wait = WriterWait::default();
             active.store(
                 recovering || root.symlink_metadata().is_ok(),
                 Ordering::Release,
@@ -563,8 +619,9 @@ impl Journal {
                             active.store(true, Ordering::Release);
                         }
                         Err(e) => {
+                            let (e, info) = wait.failure(e, recovering, Instant::now());
                             if let Ok(mut state) = status.lock() {
-                                *state = json!({"error":e.0})
+                                *state = info;
                             }
                             match job {
                                 Work::Call(req, reply) => respond(reply, req.id, Err(e)),
@@ -600,9 +657,6 @@ impl Journal {
                             break;
                         };
                         if let Ok(mut status) = status.lock() {
-                            if status.is_null() || status["error"] == "writer_busy" {
-                                *status = json!({"version":1,"journal_id":s.db.id().ok()});
-                            }
                             if let Err(Failure(reason)) = &result {
                                 if matches!(
                                     *reason,
@@ -1219,7 +1273,7 @@ mod transfer {
         drop(db);
         let mut old = Journal::default();
         old.start(root.clone());
-        assert!(old.supported());
+        assert!(old.supported(&old.info()));
         assert_eq!(old.fence(Duration::from_secs(5)).unwrap(), Some(id.clone()));
         let rpc = |j: &Journal, params: Value| {
             let req: Request = serde_json::from_value(params).unwrap();
@@ -1252,7 +1306,7 @@ mod transfer {
             json!({"method":"agent.ack","id":"q","params":{"log_id":log,"reader":"a","through":1}});
         assert_eq!(rpc(&new, ack.clone())["result"]["stream"]["ack"], 1);
         new.close();
-        assert!(!new.supported());
+        assert!(!new.supported(&new.info()));
         let mut reopened = Journal::default();
         reopened.start(root.clone());
         assert_eq!(rpc(&reopened, ack)["result"]["stream"]["ack"], 1);
@@ -1283,11 +1337,138 @@ mod transfer {
 mod fault_tests {
     use super::*;
     #[test]
+    fn writer_wait_resets_on_a_different_failure_and_preserves_the_grace_period() {
+        let t = Instant::now();
+        let mut wait = WriterWait::default();
+        let busy = || Failure("writer_busy");
+        assert_eq!(wait.failure(busy(), false, t).0, busy());
+        assert_eq!(
+            wait.failure(busy(), false, t + Duration::from_millis(9999))
+                .0,
+            busy()
+        );
+        let (_, status) = wait.failure(busy(), false, t + Duration::from_secs(10));
+        assert_eq!(status["error"], "writer_lock_stalled");
+        assert_eq!(status["reason"], "writer_lock_held");
+        assert!(wait.warned);
+        let (failure, status) = wait.failure(
+            Failure("journal_invalid"),
+            false,
+            t + Duration::from_secs(11),
+        );
+        assert_eq!(failure, Failure("journal_invalid"));
+        assert_eq!(status, json!({"error":"journal_invalid"}));
+        assert!(!wait.warned);
+        let (failure, status) = wait.failure(busy(), true, t + Duration::from_secs(12));
+        assert_eq!(failure, busy());
+        assert_eq!(status["elapsed_ms"], 0);
+    }
+
+    #[tokio::test]
+    async fn journal_info_never_waits_for_the_status_publisher() {
+        let (mut app, _, _) = crate::app::transcripts::tests::bound_app();
+        let status = app.transcripts.journal.status.clone();
+        let (ready, wait) = mpsc::channel();
+        let (done, release) = mpsc::channel();
+        app.transcripts.journal.handle = Some(std::thread::spawn(move || {
+            let _guard = status.lock().unwrap();
+            ready.send(()).unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(2));
+        }));
+        wait.recv().unwrap();
+        let now = Instant::now();
+        let info = app.transcripts.info();
+        let _ = done.send(());
+        assert!(now.elapsed() < Duration::from_secs(1));
+        assert_eq!(info["journal"]["error"], "journal_busy");
+        assert_eq!(info["durable_accept"], false);
+        app.transcripts.journal.close();
+    }
+
+    #[tokio::test]
+    async fn release_does_not_join_a_stalled_writer() {
+        let (mut app, _, _) = crate::app::transcripts::tests::bound_app();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (done, release) = mpsc::channel();
+        let (observed, check) = mpsc::channel();
+        app.transcripts.journal.tx = Some(tx);
+        app.transcripts.journal.handle = Some(std::thread::spawn(move || {
+            let Ok(Work::Release(reply)) = rx.recv() else {
+                return;
+            };
+            observed.send(()).unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(2));
+            drop(reply);
+        }));
+        let now = Instant::now();
+        app.release_journal();
+        let elapsed = now.elapsed();
+        let _ = done.send(());
+        check.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn stalled_predecessor_escalates_then_recovers_without_stealing_the_lock() {
+        let root = std::env::temp_dir().join(generation());
+        let db = Store::open(&root).unwrap();
+        let id = db.id().unwrap();
+        let (app, _, _) = crate::app::transcripts::tests::bound_app();
+        let mut app = app.expect_journal(Some(id.clone()), None);
+        app.transcripts.journal.start(root.clone());
+        assert_eq!(send(&app, read())["error"]["code"], "writer_busy");
+        assert_ne!(app.transcripts.info()["journal"]["action_required"], true);
+        // No journal RPC should be needed to trigger the escalation or recovery.
+        let wait_for = |code: Value| {
+            let start = Instant::now();
+            loop {
+                app.poll_journal();
+                std::thread::sleep(Duration::from_millis(250));
+                let info = app.transcripts.info();
+                if info["journal"]["error"] == code {
+                    break info;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(15),
+                    "{}",
+                    info["journal"]
+                );
+            }
+        };
+        let info = wait_for(json!("writer_lock_stalled"));
+        let error = send(&app, read())["error"].clone();
+        assert_eq!(
+            error,
+            json!({"code":"writer_lock_stalled","message":"unavailable"})
+        );
+        let state = &info["journal"];
+        assert_eq!(state["error"], "writer_lock_stalled");
+        assert_eq!(state["reason"], "previous_writer_not_released");
+        assert_eq!(state["action_required"], true);
+        assert!(state["elapsed_ms"].as_u64().unwrap() >= 10_000);
+        assert_eq!(info["durable_accept"], false);
+        assert_eq!(
+            app.journal_fence(),
+            (Some(id.clone()), Some("writer_lock_stalled".into()))
+        );
+        drop(db);
+        let state = wait_for(Value::Null);
+        assert_eq!(send(&app, read())["error"]["code"], "unknown_reader");
+        assert!(state["journal"]["error"].is_null());
+        assert!(state["journal"]["action_required"].is_null());
+        assert_eq!(state["journal"]["journal_id"], id);
+        assert_eq!(state["durable_accept"], true);
+        app.transcripts.journal.close();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn ingestion_errors_distinguish_repair_registration_review_and_retry() {
         for (code, action) in [
             ("sequence_exhausted", "unavailable"),
             ("checkpoint_changed", "retry"),
             ("journal_busy", "retry"),
+            ("writer_lock_stalled", "unavailable"),
             ("writer_busy", "retry"),
             ("retry_storage", "retry"),
             ("source_conflict", "review"),
@@ -1425,7 +1606,10 @@ mod fault_tests {
         app.release_journal();
         assert!(app.transcripts.journal.tx.is_none());
         assert!(app.transcripts.journal.handle.is_none());
-        assert!(!app.transcripts.journal.supported());
+        assert!(!app
+            .transcripts
+            .journal
+            .supported(&app.transcripts.journal.info()));
         let until = Instant::now() + Duration::from_secs(3);
         let db = loop {
             match Store::open(&root) {
@@ -1446,13 +1630,19 @@ mod fault_tests {
         );
         replacement.start_journal();
         assert_eq!(send(&replacement, read())["error"]["code"], "writer_busy");
-        assert!(!replacement.transcripts.journal.supported());
+        assert!(!replacement
+            .transcripts
+            .journal
+            .supported(&replacement.transcripts.journal.info()));
         drop(db);
         assert_eq!(
             send(&replacement, read())["error"]["code"],
             "unknown_reader"
         );
-        assert!(replacement.transcripts.journal.supported());
+        assert!(replacement
+            .transcripts
+            .journal
+            .supported(&replacement.transcripts.journal.info()));
         replacement.transcripts.journal.close();
         let (other, _, _) = crate::app::transcripts::tests::bound_app();
         let mut other = other.expect_journal(Some("wrong".into()), None);
@@ -1499,10 +1689,21 @@ mod fault_tests {
         assert_eq!(app.journal_fence(), (None, Some("journal_invalid".into())));
         app.transcripts.journal.close();
         assert_eq!(app.journal_fence(), (None, Some("journal_failed".into())));
-        let (tx, _rx) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::sync_channel(1);
         app.transcripts.journal.tx = Some(tx);
+        let (done, release) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let Work::Fence(reply) = rx.recv().unwrap() else {
+                panic!("missing fence")
+            };
+            let _ = release.recv_timeout(Duration::from_secs(2));
+            let _ = reply.send(Ok(None));
+        });
         let now = Instant::now();
-        assert_eq!(app.journal_fence(), (None, Some("journal_busy".into())));
+        let result = app.journal_fence();
+        let _ = done.send(());
+        worker.join().unwrap();
+        assert_eq!(result, (None, Some("journal_busy".into())));
         assert!(now.elapsed() < Duration::from_secs(1));
         std::fs::remove_dir_all(root).unwrap();
     }

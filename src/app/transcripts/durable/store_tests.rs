@@ -714,3 +714,53 @@ fn claude_ids_are_atomic_scoped_validated_and_removed_only_at_close() {
         Err(Failure("journal_invalid"))
     ));
 }
+
+#[test]
+fn connection_close_still_owns_the_writer_lock() {
+    use rusqlite::ffi;
+    use std::ffi::c_void;
+    struct Probe {
+        contender: File,
+        held: bool,
+    }
+    unsafe extern "C" fn closing(_: u32, ctx: *mut c_void, _: *mut c_void, _: *mut c_void) -> i32 {
+        // SAFETY: the callback is synchronous and the probe outlives the connection.
+        let probe = unsafe { &mut *ctx.cast::<Probe>() };
+        probe.held = matches!(
+            probe.contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        );
+        0
+    }
+    let tmp = Temp::new();
+    let mut probe;
+    let db = tmp.open();
+    probe = Probe {
+        contender: File::open(&db.path).unwrap(),
+        held: false,
+    };
+    // SAFETY: only SQLITE_TRACE_CLOSE is enabled and db drops before probe.
+    let rc = unsafe {
+        ffi::sqlite3_trace_v2(
+            db.conn.handle(),
+            ffi::SQLITE_TRACE_CLOSE,
+            Some(closing),
+            std::ptr::addr_of_mut!(probe).cast(),
+        )
+    };
+    assert_eq!(rc, ffi::SQLITE_OK);
+    drop(db);
+    assert!(probe.held);
+    probe.contender.try_lock().unwrap();
+}
+
+#[test]
+fn inspect_does_not_wait_for_a_stalled_exclusive_transaction() {
+    let tmp = Temp::new();
+    let db = tmp.open();
+    db.conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let start = std::time::Instant::now();
+    let result = Store::inspect(&tmp.0);
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(result, Err(Failure("writer_busy")));
+}

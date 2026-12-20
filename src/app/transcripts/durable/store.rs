@@ -34,6 +34,7 @@ impl Drop for WriterLock {
     }
 }
 pub(super) struct Store {
+    // Field order closes SQLite before releasing the exclusive lock.
     conn: Connection,
     lock: WriterLock,
     directory: File,
@@ -117,7 +118,10 @@ impl Store {
                 }
             })?;
         valid(&path, false)?;
-        lock.try_lock().map_err(|_| Failure("writer_busy"))?;
+        lock.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => Failure("writer_busy"),
+            std::fs::TryLockError::Error(_) => Failure("retry_storage"),
+        })?;
         let lock = WriterLock(lock);
         let conn = Connection::open_with_flags(
             &path,
@@ -202,8 +206,16 @@ impl Store {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
+        // A stalled commit can hold SQLite's exclusive lock before we
+        // even reach try_lock. Let the next worker poll retry immediately.
+        conn.busy_timeout(std::time::Duration::ZERO)?;
         conn.query_row("SELECT id FROM identity", [], |r| r.get(0))
             .map_err(|e| match e {
+                rusqlite::Error::SqliteFailure(code, _)
+                    if code.code == rusqlite::ErrorCode::DatabaseBusy =>
+                {
+                    Failure("writer_busy")
+                }
                 rusqlite::Error::SqliteFailure(code, _)
                     if code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK =>
                 {

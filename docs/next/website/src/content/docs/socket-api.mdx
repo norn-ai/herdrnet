@@ -993,6 +993,8 @@ A full queue returns `journal_busy`. A stopped worker reports `journal_failed` u
 
 A successful writer transfer reports `journal.transfer=verified`. Investigate `release_unconfirmed` or `handoff_interrupted` before relying on continuity. An exit without the pinned file reports `drain_complete=false` and `gap_from_byte` on the exit and replay page. The upper bound is unknown. Replay committed events even when the tail needs reconciliation. During startup `journal.loading` indicates more open streams await restoration.
 
+During transfer, `journal.handoff_error` records the incoming fence failure. Use `journal.error` for current health. A status update can briefly return `journal_busy`. The journal reports `writer_busy` while waiting for exclusive access. After 10 seconds of continuous contention it reports `writer_lock_stalled`, `action_required=true`, `elapsed_ms` and `reason=previous_writer_not_released` on handoff or `writer_lock_held` on cold start. Inspect the lock holder and storage. All streams sharing the journal are unavailable. Retain pending operations. The worker retries and recovers automatically after acquiring and verifying the journal.
+
 `journal.blocked_readers` lists up to 64 readers preventing reclamation of a whole segment, oldest first, with `log_id`, `reader`, `ack` and `elapsed_ms`. Check `more_blocked_readers` for truncation. Readers never expire automatically. Stop the obsolete consumer and reconcile its work before calling local `agent.events.retire_reader`. Set `through` to that reader's current acknowledgment. A stale position returns `cursor_changed`. Keep at least one reader per log (`last_reader`). Removal can immediately reclaim segments and a subsequent registration starts at the retained floor.
 
 ```json

@@ -2936,3 +2936,74 @@ fn live_handoff_reopens_owned_journal_before_resuming_the_same_turn() {
     cleanup_test_base(&base);
     assert_eq!(state["transfer"], "verified", "{state}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_handoff_preserves_journal_error_without_a_known_id() {
+    use serde_json::json;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let home = base.join("config");
+    let runtime = base.join("runtime");
+    let api = runtime.join("herdr.sock");
+    let root = home
+        .join(if cfg!(debug_assertions) {
+            "herdr-dev"
+        } else {
+            "herdr"
+        })
+        .join("agent-events");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let lock = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(root.join("events.db"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let server = spawn_server_with_env(
+        &home,
+        &runtime,
+        &api,
+        &[
+            ("HOME", base.to_str().unwrap()),
+            ("XDG_STATE_HOME", base.to_str().unwrap()),
+        ],
+    );
+    wait_for_api(&api, Duration::from_secs(10));
+    register_runtime_dir(&runtime);
+    let info = || {
+        request(
+            &api,
+            json!({"id":"state","method":"agent.events.info","params":{}}),
+        )["result"]["info"]["journal"]
+            .clone()
+    };
+    let until = Instant::now() + Duration::from_secs(8);
+    while info()["error"] != "writer_busy" {
+        assert!(Instant::now() < until, "{}", info());
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(info()["handoff_error"].is_null());
+    let r = request(
+        &api,
+        json!({"id":"move","method":"server.live_handoff","params":{}}),
+    );
+    assert!(r.get("result").is_some(), "{r}");
+    drop(server);
+    wait_for_api(&api, Duration::from_secs(10));
+    let state = info();
+    request(
+        &api,
+        json!({"id":"stop","method":"server.stop","params":{}}),
+    );
+    drop(lock);
+    cleanup_test_base(&base);
+    assert_eq!(state["handoff_error"], "writer_busy", "{state}");
+    assert!(state["journal_id"].is_null());
+}

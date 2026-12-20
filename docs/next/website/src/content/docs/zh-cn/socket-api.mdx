@@ -643,6 +643,8 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 写入权交接成功后报告 `journal.transfer=verified`。出现 `release_unconfirmed` 或 `handoff_interrupted` 时需要核查连续性。退出时没有原文件描述符，退出事件会标记 `drain_complete=false`，退出事件和重放页均返回缺口起点 `gap_from_byte`，上界未知。已提交事件仍可重读。启动时 `journal.loading` 表示还有待恢复的活动流。
 
+`journal.handoff_error` 记录交接时移交方的写入屏障错误，当前状态看 `journal.error`。发布状态期间查询可能短暂返回 `journal_busy`。等待独占写入权时报告 `writer_busy`。连续竞争达 10 秒后报告 `writer_lock_stalled`、`action_required=true` 和 `elapsed_ms`。交接时原因是 `previous_writer_not_released`，冷启动时是 `writer_lock_held`。请检查持锁进程和存储状态。共用此日志的流暂时不可用，待确认文件应保留。后台继续重试，取得写锁并核验日志后自动恢复。
+
 `journal.blocked_readers` 按等待时间从长到短列出阻止完整日志段回收的读者，最多 64 个，列出 `log_id`、`reader`、`ack` 和 `elapsed_ms`。通过 `more_blocked_readers` 判断是否还有其他读者。读者不会自动过期。先停止废弃的消费方并核清待处理工作，再调用本地 `agent.events.retire_reader`，将 `through` 设为该读者当前的确认位置。位置已变返回 `cursor_changed`。每个日志至少保留一名读者（`last_reader`）。注销后可能立即回收日志段，重新登记从保留下界开始。
 
 ```json

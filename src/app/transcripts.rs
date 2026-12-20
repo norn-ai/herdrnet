@@ -750,7 +750,7 @@ impl Feeds {
         let info = {
             let mut v = info;
             v["journal"] = self.journal.info();
-            if self.journal.supported() {
+            if self.journal.supported(&v["journal"]) {
                 v["generation"] = json!(2);
                 for flag in ["durable_accept", "continuous_replay", "ack", "handoff"] {
                     v[flag] = json!(true);

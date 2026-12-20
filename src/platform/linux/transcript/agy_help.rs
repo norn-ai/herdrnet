@@ -1,6 +1,6 @@
 //! Refresh the exclusions on a blocking transcript worker, never during
 //! agent.events.info. The pane supplies no executable, environment or options.
-use crate::platform::with_agy_subcommands;
+use crate::platform::AgyHelp;
 use std::{
     collections::{BTreeSet, VecDeque},
     fs,
@@ -29,7 +29,8 @@ struct Sample {
     retry_at: Option<Instant>,
 }
 
-type Samples = Mutex<VecDeque<Sample>>;
+#[derive(Default)]
+pub(crate) struct AgySamples(Mutex<VecDeque<Sample>>);
 
 fn launcher(home: &Path) -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -39,59 +40,46 @@ fn launcher(home: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// True when a subprocess ran and the presence lock needs a fresh check.
-pub(super) fn refresh(home: &Path, pid: u32) -> Option<bool> {
-    #[cfg(not(test))]
-    {
-        static SAMPLES: Samples = Mutex::new(VecDeque::new());
-        refresh_cache(home, pid, &SAMPLES)
-    }
-    #[cfg(test)]
-    {
-        // Keep cache hits scoped to the matching test command set.
-        thread_local! { static SAMPLES: Samples = const { Mutex::new(VecDeque::new()) }; }
-        SAMPLES.with(|samples| refresh_cache(home, pid, samples))
-    }
-}
-
-fn refresh_cache(home: &Path, pid: u32, cache: &Samples) -> Option<bool> {
-    let path = launcher(home)?;
-    let launcher = stamp(&path)?;
-    // File identity invalidates cached help after an update. No executable
-    // name, digest or version is used to authorize the transcript.
-    let foreground = stamp(Path::new(&format!("/proc/{pid}/exe")))?;
-    let mut samples = cache.lock().ok()?;
-    if let Some(i) = samples
-        .iter()
-        .position(|s| s.launcher == launcher && s.foreground == foreground)
-    {
-        match samples[i].retry_at {
-            None => return Some(false),
-            Some(at) if Instant::now() < at => return None,
-            _ => {
-                samples.remove(i);
+impl AgyHelp {
+    /// True when a subprocess ran and the presence lock needs a fresh check.
+    pub(crate) fn refresh(&self, home: &Path, pid: u32) -> Option<bool> {
+        let path = launcher(home)?;
+        let launcher = stamp(&path)?;
+        // File identity invalidates cached help after an update. No executable
+        // name, digest or version is used to authorize the transcript.
+        let foreground = stamp(Path::new(&format!("/proc/{pid}/exe")))?;
+        // Serialize probes, but never hold the capability lock across I/O.
+        let mut samples = self.samples.0.lock().ok()?;
+        if let Some(i) = samples
+            .iter()
+            .position(|s| s.launcher == launcher && s.foreground == foreground)
+        {
+            match samples[i].retry_at {
+                None => return Some(false),
+                Some(at) if Instant::now() < at => return None,
+                _ => {
+                    samples.remove(i);
+                }
             }
         }
-    }
-    let result = query(&path).and_then(|commands| {
-        with_agy_subcommands(|known| {
-            let mut known = known.write().ok()?;
+        let result = query(&path).and_then(|commands| {
+            let mut known = self.commands.write().ok()?;
             if known.union(&commands).count() > 256 {
                 return None;
             }
             known.extend(commands);
             Some(true)
-        })
-    });
-    if samples.len() == 16 {
-        samples.pop_front();
+        });
+        if samples.len() == 16 {
+            samples.pop_front();
+        }
+        samples.push_back(Sample {
+            launcher,
+            foreground,
+            retry_at: result.is_none().then(|| Instant::now() + RETRY),
+        });
+        result
     }
-    samples.push_back(Sample {
-        launcher,
-        foreground,
-        retry_at: result.is_none().then(|| Instant::now() + RETRY),
-    });
-    result
 }
 
 fn query(path: &Path) -> Option<BTreeSet<String>> {

@@ -5,7 +5,7 @@ use crate::{
     agent_resume::{is_official_agent_source, AgentSessionRefKind},
     platform::{self, TranscriptOwner},
     terminal::{TerminalId, TerminalState},
-    transcript::{recovery, Reader, TurnIssues, MAX_EVENTS},
+    transcript::{recovery, Reader, TurnIssues, INVALID_SEQUENCE, MAX_EVENTS},
 };
 use serde_json::{json, Value};
 use std::{
@@ -104,6 +104,7 @@ struct Scan {
     reader: Option<Reader>,
     error: Option<&'static str>,
     blocked: bool,
+    cache_full: bool,
 }
 
 impl Scan {
@@ -240,6 +241,27 @@ impl Scan {
             self.file = Some(file);
             return;
         }
+        if self.cache_full {
+            // Keep verifying the file boundary while parsing is paused.
+            // Otherwise a conflict quarantines every turn since the cache filled.
+            self.file = Some(file);
+            if self.verified_end != Some(end) || self.contested {
+                if let Err(reason) = Self::recheck(b, owner) {
+                    self.contested = true;
+                    self.error = Some(reason);
+                    return;
+                }
+                if self.contested {
+                    if let Some(reader) = &mut self.reader {
+                        reader.resume_after_conflict(self.verified_end.unwrap_or(0), end);
+                    }
+                    self.contested = false;
+                }
+                self.verified_end = Some(end);
+            }
+            self.error = self.reader.as_ref().and_then(Reader::readiness);
+            return;
+        }
         self.poll_file(b, owner, (file, end), waiting, background);
     }
 
@@ -280,20 +302,39 @@ impl Scan {
     }
 }
 
+// Keep the validated cursor and byte accounting with the payload. Only
+// the payload crosses the socket boundary.
+#[cfg_attr(test, derive(Clone, Debug, PartialEq))]
+struct CachedEvent {
+    seq: u64,
+    size: usize,
+    value: Value,
+}
+
+impl std::ops::Deref for CachedEvent {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.value
+    }
+}
+
 struct Feed {
     generation: String,
     unready_since: Instant,
     metadata_changes: u32,
     retry_at: Option<Instant>,
     draining: bool,
+    consumed: u64,
+    through: u64,
+    backpressured: bool,
     bytes: usize,
-    sizes: VecDeque<usize>,
     terminal: TerminalId,
     issues: TurnIssues,
     binding: Binding,
     scan: Option<Scan>,
     pending: Option<mpsc::Receiver<Scan>>,
-    events: VecDeque<Value>,
+    events: VecDeque<CachedEvent>,
     paused: Option<&'static str>,
     version: Option<String>,
     instance: Option<String>,
@@ -308,8 +349,10 @@ impl Feed {
             metadata_changes: 0,
             retry_at: None,
             draining: false,
+            consumed: 0,
+            through: 0,
+            backpressured: false,
             bytes: 0,
-            sizes: VecDeque::new(),
             issues: TurnIssues::default(),
             binding,
             scan: Some(Scan::default()),
@@ -376,6 +419,12 @@ impl Feed {
     }
 
     fn accept(&mut self, mut scan: Scan, held: bool) {
+        // A fresh owner check cannot repair a corrupt cursor. Continue
+        // sampling for process replacement, but never reuse this generation.
+        if self.paused == Some(INVALID_SEQUENCE) {
+            self.scan = Some(scan);
+            return;
+        }
         self.transition(scan.error);
         if let Some(owner) = scan.owner {
             self.instance = Some(format!("{}-{}", owner.pid, owner.born));
@@ -387,8 +436,19 @@ impl Feed {
                     offset = self.issues.offset, isolated_turns = self.issues.count, "transcript turn isolated");
             }
             self.version = reader.version.clone();
-            // A real waiting connection can arrive while the file read runs.
-            while let Some(next) = reader.events.front() {
+            // A byte-limited rejection cannot change until the consumer
+            // releases the oldest event. Avoid serializing it on every tick.
+            scan.cache_full &= self.prefix_pinned();
+            loop {
+                scan.cache_full |= (self.events.len() == MAX_EVENTS || self.bytes == CACHE_BYTES)
+                    && self.prefix_pinned();
+                if scan.cache_full {
+                    break;
+                }
+                let Some(next) = reader.events.front() else {
+                    break;
+                };
+                // A real waiting connection can arrive while the file read runs.
                 if !self.draining
                     && (held
                         || scan
@@ -401,26 +461,106 @@ impl Feed {
                 let Some(event) = reader.events.pop_front() else {
                     break;
                 };
-                self.cache(event);
+                if let Some(pending) = self.cache(event) {
+                    reader.events.push_front(pending);
+                    scan.cache_full = true;
+                    break;
+                }
             }
+            self.backpressured = !self.draining
+                && self.paused != Some(INVALID_SEQUENCE)
+                && (scan.cache_full || reader.backpressured);
         }
         self.scan = Some(scan);
     }
-    fn cache(&mut self, mut event: Value) {
+    fn prefix_pinned(&self) -> bool {
+        !self.draining
+            && self
+                .events
+                .front()
+                .is_some_and(|first| first.seq > self.consumed)
+    }
+
+    // A cursor on a matching generation permits reclaiming only the
+    // consumed prefix. Until then the worker must retain the next event.
+    fn cache(&mut self, mut event: Value) -> Option<Value> {
+        // Validate before indexing mutably (even a non-object must fail
+        // locally). Only retirement can have discarded a numbered prefix.
+        let Some(seq) = event["seq"].as_u64().filter(|&seq| {
+            seq > self.through && (self.draining || Some(seq) == self.through.checked_add(1))
+        }) else {
+            self.transition(Some(INVALID_SEQUENCE));
+            return Some(event);
+        };
         event["instance"] = json!(self.instance);
         event["committed_at_ms"] = json!(crate::wall_clock::now_unix_ms());
         let size = event.to_string().len();
+        // Leave room for the synthetic exit even if a corrupt event claims
+        // the last possible sequence or an exit cannot fit in the cache.
+        if seq == u64::MAX && (event["type"] != "exited" || size > CACHE_BYTES) {
+            self.transition(Some(INVALID_SEQUENCE));
+            return Some(event);
+        }
         if size > CACHE_BYTES {
+            self.through = seq;
             self.transition(Some("event_too_large"));
-            return;
+            return None;
         }
         while self.events.len() == MAX_EVENTS || self.bytes + size > CACHE_BYTES {
-            self.events.pop_front();
-            self.bytes -= self.sizes.pop_front().expect("one size per cached event");
+            if event["type"] != "exited" && self.prefix_pinned() {
+                return Some(event);
+            }
+            let Some(old) = self.events.pop_front() else {
+                self.bytes = 0;
+                break;
+            };
+            self.bytes -= old.size;
         }
+        self.through = seq;
         self.bytes += size;
-        self.sizes.push_back(size);
-        self.events.push_back(event);
+        self.events.push_back(CachedEvent {
+            seq,
+            size,
+            value: event,
+        });
+        None
+    }
+
+    // Detect missing prefixes, internal gaps and even a final oversized
+    // event. The number of ranges is bounded by the cache length plus one.
+    fn gaps(&self, after: u64) -> Vec<Value> {
+        let mut gaps = Vec::new();
+        let mut last = after;
+        for seq in self.events.iter().map(|e| e.seq) {
+            if seq > last.saturating_add(1) {
+                gaps.push(json!({"first_seq":last+1,"last_seq":seq-1}));
+            }
+            last = last.max(seq);
+        }
+        if last < self.through {
+            gaps.push(json!({"first_seq":last+1,"last_seq":self.through}));
+        }
+        gaps
+    }
+
+    fn advance_cursor(
+        &mut self,
+        generation: Option<&str>,
+        after: Option<u64>,
+    ) -> Option<&'static str> {
+        // A stale generation has no readable stream. The API reports agent_events_reset.
+        if generation.is_some_and(|g| g != self.generation) {
+            return None;
+        }
+        let Some(cursor) = after else {
+            return Some("after_seq_required");
+        };
+        generation?;
+        if cursor > self.through {
+            return Some("ahead_of_stream");
+        }
+        self.consumed = self.consumed.max(cursor);
+        Some("accepted")
     }
 
     fn ensure_exit(&mut self) {
@@ -429,15 +569,13 @@ impl Feed {
         }
         let reason = self.paused.unwrap_or("reader_failed");
         let mut event = crate::transcript::exit_event(None, Some(reason));
-        event["seq"] = json!(
-            self.events
-                .back()
-                .and_then(|e| e["seq"].as_u64())
-                .unwrap_or(0)
-                + 1
-        );
+        let Some(seq) = self.through.checked_add(1) else {
+            self.transition(Some(INVALID_SEQUENCE));
+            return;
+        };
+        event["seq"] = json!(seq);
         event["session_id"] = json!(self.binding.session);
-        self.cache(event);
+        let _ = self.cache(event);
     }
 
     fn poll(&mut self, waiting: bool, background: bool, blocked: bool, sweep: Arc<Sweep>) {
@@ -497,6 +635,11 @@ impl Feed {
             }
             self.pending = None;
         }
+        if self.paused == Some(INVALID_SEQUENCE) {
+            // ensure_exit will number the failure from the accepted prefix.
+            self.scan = None;
+            return true;
+        }
         let Some(mut scan) = self.scan.take() else {
             return true;
         };
@@ -523,8 +666,9 @@ impl Feed {
             "recovery":self.paused.map(recovery),
             "isolated_turns":self.issues.count, "last_turn_issue":self.issues.last_reason,
             "last_turn_issue_offset":self.issues.last_reason.map(|_| self.issues.offset),
-            "first_seq":self.events.front().map(|e|&e["seq"]),
-            "last_seq":self.events.back().map(|e|&e["seq"])
+            "first_seq":self.events.front().map(|e|e.seq),
+            "last_seq":(self.through != 0).then_some(self.through),
+            "backpressured":self.backpressured, "gaps":self.gaps(self.consumed)
         })
     }
 }
@@ -559,10 +703,12 @@ impl Feeds {
     pub(super) fn closed_stream(&self, generation: &str, after: Option<u64>) -> Option<Value> {
         let feed = self.exited.iter().find(|f| f.generation == generation)?;
         let mut status = feed.status(&feed.terminal);
+        status["gaps"] = json!(feed.gaps(after.unwrap_or_default()));
         status["events"] = json!(feed
             .events
             .iter()
-            .filter(|e| e["seq"].as_u64() > after)
+            .filter(|e| Some(e.seq) > after)
+            .map(|e| &e.value)
             .collect::<Vec<_>>());
         Some(status)
     }
@@ -588,6 +734,10 @@ impl Feeds {
         self.next = None;
     }
     pub(super) fn info(&self) -> Value {
+        self.info_with_help(&platform::AGY_HELP)
+    }
+
+    fn info_with_help(&self, help: &platform::AgyHelp) -> Value {
         static SERVER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let server = SERVER.get_or_init(|| {
             format!(
@@ -634,7 +784,7 @@ impl Feeds {
                 "agy":{
                     "format":"PLANNER_RESPONSE.content", "failures":failures("agy"), "ownership":linux,
                     "mode":"interactive","owner_evidence":"writable_presence_lock",
-                    "excluded_launch_modes":platform::agy_excluded_launch_modes(),
+                    "excluded_launch_modes":help.excluded_launch_modes(),
                     "public_messages":linux, "complete_paused":"status_evidence_and_transcript_drain_pending",
                     "identity":["session","step_index"], "progress":linux, "final":false,
                     "complete":false, "cancel":false, "tools":false, "tool_start":false,
@@ -706,19 +856,27 @@ impl App {
             );
         }
     }
-    pub(super) fn read_transcript(&self, id: &TerminalId, after: Option<u64>) -> Option<Value> {
-        let feed = self.transcripts.live.get(id)?;
+    pub(super) fn read_transcript(
+        &mut self,
+        id: &TerminalId,
+        after: Option<u64>,
+        generation: Option<&str>,
+    ) -> Option<Value> {
+        let feed = self.transcripts.live.get_mut(id)?;
         let child = self.terminal_runtimes.get(id)?.child_pid()?;
         if Binding::current(self.state.terminals.get(id)?, child)? != feed.binding {
             return None;
         }
+        let cursor = feed.advance_cursor(generation, after)?;
         let mut status = feed.status(id);
+        status["cursor_status"] = json!(cursor);
+        status["gaps"] = json!(feed.gaps(after.unwrap_or_default()));
         let tools = self.state.terminals.get(id)?.agent_tool_calls();
         status["events"] = json!(feed
             .events
             .iter()
-            .filter(|e| e["seq"].as_u64() > after)
-            .cloned()
+            .filter(|e| Some(e.seq) > after)
+            .map(|e| e.value.clone())
             .map(|mut event| {
                 if event["type"] == "tool" {
                     if let Some(call) = event["id"].as_str() {
@@ -785,6 +943,62 @@ mod tests {
         assert_eq!(active["last_turn_issue_offset"], 42);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capability_query_observes_worker_refresh_only_in_its_own_registry() {
+        let feeds = Feeds::default();
+        let help = platform::AgyHelp::default();
+        let contains = |info: Value| {
+            info["integrations"]["agy"]["excluded_launch_modes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "info-fixture")
+        };
+        assert!(!contains(feeds.info_with_help(&help)));
+        std::thread::scope(|scope| {
+            scope.spawn(|| help.load_fixture_commands()).join().unwrap();
+        });
+        assert!(contains(feeds.info_with_help(&help)));
+        assert!(!contains(feeds.info()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owned_agy_refresh_reaches_production_info() {
+        // Only the child touches the process-wide registry.
+        platform::AgyHelp::with_foreground_agy(
+            "app::transcripts::tests::owned_agy_refresh_reaches_production_info",
+            || {
+                let feeds = Feeds::default();
+                let lists_command = || {
+                    feeds.info()["integrations"]["agy"]["excluded_launch_modes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|mode| mode == "global-fixture")
+                };
+                assert!(!lists_command());
+                for _ in 0..2 {
+                    std::thread::spawn(|| {
+                        let pid = std::process::id();
+                        let (owner, _, _) = platform::owned_transcript(
+                            pid,
+                            "agy",
+                            "main",
+                            &platform::WriterChecks::default(),
+                        )
+                        .unwrap();
+                        assert_eq!(owner.pid, pid);
+                    })
+                    .join()
+                    .unwrap();
+                    assert!(lists_command());
+                }
+            },
+        );
+    }
+
     fn checking_feed(cli: &str) -> Feed {
         Feed::new(
             TerminalId::alloc(),
@@ -842,7 +1056,7 @@ mod tests {
         let mut reader = Reader::new("codex", &feed.binding.session, 0);
         reader
             .events
-            .push_back(json!({"text":"private-body","turn_id":"private-turn"}));
+            .push_back(json!({"seq":1,"text":"private-body","turn_id":"private-turn"}));
         reader.issues = TurnIssues {
             count: 1,
             last_reason: Some("unknown_phase"),
@@ -1153,7 +1367,7 @@ mod tests {
         let t = app.state.terminals.get_mut(&id).unwrap();
         assert!(t.agent_replies().latest_seq().is_none());
         t.clear_agent_conversation();
-        assert!(app.read_transcript(&id, None).is_none());
+        assert!(app.read_transcript(&id, None, None).is_none());
     }
 
     #[tokio::test]
@@ -1376,7 +1590,9 @@ mod tests {
         let binding = Binding::current(&app.state.terminals[&id], 40000).unwrap();
         let mut feed = Feed::new(id.clone(), binding);
         let old = feed.generation.clone();
-        feed.cache(json!({"type":"reply","text":"old","seq":1}));
+        assert!(feed
+            .cache(json!({"type":"reply","text":"old","seq":1}))
+            .is_none());
         feed.scan.as_mut().unwrap().replaced = true;
         app.transcripts.register(id.clone());
         app.transcripts.live.insert(id.clone(), feed);
@@ -1755,30 +1971,130 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cache_evicts_oldest_by_bytes_and_count() {
-        let (app, id, _) = bound_app();
-        for size in [1, 65536] {
+    async fn feed_waits_for_matching_cursor_at_count_and_byte_limits() {
+        for (size, cap) in [(1, 32), (65536, 15)] {
+            let (mut app, id, target) = bound_app();
             let mut feed = Feed::new(
                 id.clone(),
                 Binding::current(&app.state.terminals[&id], 40000).unwrap(),
             );
-            for seq in 1..=50 {
-                let mut reader = Reader::new("codex", "main", 0);
+            let generation = feed.generation.clone();
+            let mut reader = Reader::new("codex", "main", 0);
+            for seq in 1..=cap {
                 reader
                     .events
                     .push_back(json!({"seq":seq,"text":"a".repeat(size)}));
-                feed.accept(
-                    Scan {
-                        reader: Some(reader),
-                        ..Default::default()
-                    },
-                    false,
-                );
             }
-            assert_eq!(feed.events.len(), if size == 1 { MAX_EVENTS } else { 15 });
-            assert_eq!(feed.events.back().unwrap()["seq"], 50);
+            feed.accept(
+                Scan {
+                    reader: Some(reader),
+                    ..Default::default()
+                },
+                false,
+            );
+            app.transcripts.live.insert(id.clone(), feed);
+            let first = read(&mut app, json!({"target":target}));
+            assert_eq!(first["result"]["stream"]["events"][0]["seq"], 1);
+            assert_eq!(
+                first["result"]["stream"]["cursor_status"],
+                "after_seq_required"
+            );
+            for after in [Some(cap), None] {
+                assert!(app.read_transcript(&id, after, Some("wrong")).is_none());
+                let mut params = json!({"target":target,"generation":"wrong"});
+                if let Some(seq) = after {
+                    params["after_seq"] = json!(seq);
+                }
+                let stale = read(&mut app, params);
+                assert_eq!(stale["error"]["code"], "agent_events_reset");
+                assert!(stale.get("result").is_none());
+                assert_eq!(app.transcripts.live[&id].consumed, 0);
+            }
+            let ahead = read(
+                &mut app,
+                json!({"target":target,"generation":generation,"after_seq":cap+10}),
+            );
+            assert_eq!(
+                ahead["result"]["stream"]["cursor_status"],
+                "ahead_of_stream"
+            );
+            let feed = app.transcripts.live.get_mut(&id).unwrap();
+            let mut scan = feed.scan.take().unwrap();
+            scan.reader
+                .as_mut()
+                .unwrap()
+                .events
+                .push_back(json!({"seq":cap+1,"text":"b".repeat(size)}));
+            feed.accept(scan, false);
+            assert_eq!(feed.events[0]["seq"], 1);
+            assert_eq!(
+                feed.scan
+                    .as_ref()
+                    .unwrap()
+                    .reader
+                    .as_ref()
+                    .unwrap()
+                    .events
+                    .len(),
+                1
+            );
+            assert_eq!(feed.status(&id)["backpressured"], true);
+            read(
+                &mut app,
+                json!({"target":target,"generation":generation,"after_seq":1}),
+            );
+            let feed = app.transcripts.live.get_mut(&id).unwrap();
+            let scan = feed.scan.take().unwrap();
+            feed.accept(scan, false);
+            assert_eq!(feed.events[0]["seq"], 2);
+            assert_eq!(feed.events.back().unwrap()["seq"], cap + 1);
             assert!(feed.bytes <= CACHE_BYTES);
+            let stale = read(&mut app, json!({"target":target}));
+            assert_eq!(
+                stale["result"]["stream"]["gaps"],
+                json!([{"first_seq":1,"last_seq":1}])
+            );
+            let resumed = read(
+                &mut app,
+                json!({"target":target,"generation":generation,"after_seq":1}),
+            );
+            assert_eq!(resumed["result"]["stream"]["gaps"], json!([]));
+            assert_eq!(resumed["result"]["stream"]["cursor_status"], "accepted");
         }
+    }
+
+    #[test]
+    fn exit_overflow_and_oversized_events_report_exact_gaps() {
+        let mut feed = checking_feed("codex");
+        feed.draining = true;
+        let mut reader = Reader::new("codex", "main", 0);
+        for seq in 1..=34 {
+            let size = if seq == 4 { CACHE_BYTES } else { 1 };
+            reader
+                .events
+                .push_back(json!({"seq":seq,"text":"a".repeat(size)}));
+        }
+        reader.events.push_back(json!({"seq":35,"type":"exited"}));
+        feed.accept(
+            Scan {
+                reader: Some(reader),
+                ..Default::default()
+            },
+            false,
+        );
+        let generation = feed.generation.clone();
+        let mut feeds = Feeds::default();
+        feeds.exited.push_back(feed);
+        let status = feeds.closed_stream(&generation, None).unwrap();
+        assert_eq!(
+            status["gaps"],
+            json!([{"first_seq":1,"last_seq":2},{"first_seq":4,"last_seq":4}])
+        );
+        assert_eq!(status["events"][31]["type"], "exited");
+        assert_eq!(
+            feeds.closed_stream(&generation, Some(3)).unwrap()["gaps"],
+            json!([{"first_seq":4,"last_seq":4}])
+        );
     }
 
     #[tokio::test]

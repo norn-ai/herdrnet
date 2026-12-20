@@ -4,7 +4,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-struct Home(PathBuf);
+struct Home(PathBuf, AgyHelp);
 impl Home {
     fn new() -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +17,7 @@ impl Home {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             match fs::create_dir(&root) {
-                Ok(()) => return Self(root),
+                Ok(()) => return Self(root, AgyHelp::default()),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => panic!("create ownership fixture: {err}"),
             }
@@ -183,16 +183,21 @@ mv "$lock" "$lock.old" && touch "$lock""#,
         let mut child = command.spawn().unwrap();
         let pid = child.id();
         let id = if mode == "other" { "different" } else { "main" };
-        let result = agy_path(&home.0, pid, id);
+        let result = agy_path(&home.1, &home.0, pid, id);
         if mode == "invalid-help" {
             assert_eq!(result, Err("agy_help_unavailable"));
         } else if mode == "unsupported" {
             assert_eq!(result, Err("agy_launch_excluded"));
         }
         let path = result.ok();
-        let owner = verify_owner(&home.0, "agy", id, &WriterChecks::default(), || {
-            Some((pid, birth(pid)?))
-        });
+        let owner = verify_owner(
+            &home.1,
+            &home.0,
+            "agy",
+            id,
+            &WriterChecks::default(),
+            || Some((pid, birth(pid)?)),
+        );
         assert!(child.wait().unwrap().success());
         assert_eq!(
             path.as_ref(),
@@ -209,7 +214,7 @@ fn missing_transcripts_are_distinct_from_unverified_sources() {
     let pid = std::process::id();
     let born = birth(pid).unwrap();
     let reason = |cli, id| {
-        verify_owner(&home.0, cli, id, &WriterChecks::default(), || {
+        verify_owner(&home.1, &home.0, cli, id, &WriterChecks::default(), || {
             Some((pid, born))
         })
         .err()
@@ -245,9 +250,14 @@ fn missing_transcripts_are_distinct_from_unverified_sources() {
         .stdout(File::create_new(home.path(".gemini/antigravity-cli/presence/main.lock")).unwrap());
     lock_stdout(&mut cmd, libc::LOCK_EX);
     let mut child = cmd.spawn().unwrap();
-    let result = verify_owner(&home.0, "agy", "main", &WriterChecks::default(), || {
-        Some((child.id(), birth(child.id())?))
-    });
+    let result = verify_owner(
+        &home.1,
+        &home.0,
+        "agy",
+        "main",
+        &WriterChecks::default(),
+        || Some((child.id(), birth(child.id())?)),
+    );
     assert!(child.wait().unwrap().success());
     assert_eq!(result.err(), Some(NO_RECORDS));
 }
@@ -257,7 +267,7 @@ fn missing_rollout_never_authorizes_or_hides_an_existing_unowned_file() {
     let home = Home::new();
     let pid = std::process::id();
     let check = |checks: &WriterChecks| {
-        verify_owner(&home.0, "codex", "main", checks, || {
+        verify_owner(&home.1, &home.0, "codex", "main", checks, || {
             Some((pid, birth(pid)?))
         })
         .err()
@@ -292,13 +302,20 @@ fn owner_snapshot_excludes_growth_during_identity_recheck() {
     use std::io::Write;
     writer.write_all(b"before").unwrap();
     let mut first = true;
-    let (_, file, end) = verify_owner(&home.0, "codex", "main", &WriterChecks::default(), || {
-        if !first {
-            writer.write_all(b"after").unwrap();
-        }
-        first = false;
-        Some((pid, birth(pid)?))
-    })
+    let (_, file, end) = verify_owner(
+        &home.1,
+        &home.0,
+        "codex",
+        "main",
+        &WriterChecks::default(),
+        || {
+            if !first {
+                writer.write_all(b"after").unwrap();
+            }
+            first = false;
+            Some((pid, birth(pid)?))
+        },
+    )
     .unwrap();
     assert_eq!(file.metadata().unwrap().len(), 11);
     assert_eq!(end, 6);
@@ -324,9 +341,14 @@ fn verified_file_requires_stable_process_and_session() {
             None,
         ] {
             let mut observations = [Some((pid, born)), after].into_iter();
-            let result = verify_owner(&home.0, "claude", id, &WriterChecks::default(), || {
-                observations.next().unwrap()
-            });
+            let result = verify_owner(
+                &home.1,
+                &home.0,
+                "claude",
+                id,
+                &WriterChecks::default(),
+                || observations.next().unwrap(),
+            );
             assert_eq!(
                 result.is_ok(),
                 id == "main" && after == Some((pid, born)),
@@ -1015,8 +1037,10 @@ fn measure_transcript_owner_checks() {
                     let pid = child.id();
                     let t = Instant::now();
                     let (owner, _file, _) =
-                        verify_owner(&home.0, cli, id, &checks, || Some((pid, birth(pid)?)))
-                            .unwrap();
+                        verify_owner(&home.1, &home.0, cli, id, &checks, || {
+                            Some((pid, birth(pid)?))
+                        })
+                        .unwrap();
                     local += t.elapsed();
                     if *cli == "agy" || round % interval != 0 {
                         continue;
@@ -1080,18 +1104,7 @@ fn measure_missing_rollout_inventory() {
     }
 }
 
-#[test]
-fn agy_help_tracks_launcher_and_process_updates() {
-    let home = Home::new();
-    let pid = std::process::id();
-    let path = home.path(".local/bin/agy");
-    home.install_agy_help("  new-one  First");
-    assert_eq!(agy_help::refresh(&home.0, pid), Some(true));
-    assert_eq!(agy_help::refresh(&home.0, pid), Some(false));
-    assert_eq!(
-        fs::read_to_string(home.path(".local/bin/agy.calls")).unwrap(),
-        "call\n"
-    );
+fn running_cat() -> std::process::Child {
     // Confirm the replacement executable is running before sampling /proc.
     use std::io::Write;
     let mut process = Command::new("cat")
@@ -1108,38 +1121,56 @@ fn agy_help_tracks_launcher_and_process_updates() {
         .read_exact(&mut echo)
         .unwrap();
     assert_eq!(echo, *b"x");
-    let refreshed = agy_help::refresh(&home.0, process.id());
+    process
+}
+
+#[test]
+fn agy_help_tracks_launcher_and_process_updates() {
+    let home = Home::new();
+    let pid = std::process::id();
+    let path = home.path(".local/bin/agy");
+    home.install_agy_help("  new-one  First");
+    assert_eq!(home.1.refresh(&home.0, pid), Some(true));
+    assert_eq!(home.1.refresh(&home.0, pid), Some(false));
+    assert_eq!(
+        fs::read_to_string(home.path(".local/bin/agy.calls")).unwrap(),
+        "call\n"
+    );
+    let mut process = running_cat();
+    let refreshed = home.1.refresh(&home.0, process.id());
     process.wait().unwrap();
     assert_eq!(refreshed, Some(true));
     fs::rename(&path, path.with_extension("old")).unwrap();
     home.install_agy_help("  new-two  Second");
-    assert_eq!(agy_help::refresh(&home.0, pid), Some(true));
+    assert_eq!(home.1.refresh(&home.0, pid), Some(true));
     for sub in ["new-one", "new-two"] {
-        assert!(!interactive_agy(
-            format!("agy\0--unknown\0value\0{sub}\0").as_bytes()
-        ));
-        assert!(crate::platform::agy_excluded_launch_modes()
-            .iter()
-            .any(|s| s == sub));
+        assert!(!home
+            .1
+            .interactive_agy(format!("agy\0--unknown\0value\0{sub}\0").as_bytes()));
+        assert!(home.1.excluded_launch_modes().iter().any(|s| s == sub));
     }
-    // A second test thread must query the same launcher for itself and
-    // cannot inherit the first thread's retired commands or sample hits.
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                assert!(interactive_agy(b"agy\0new-one\0"));
-                assert!(interactive_agy(b"agy\0new-two\0"));
-                assert_eq!(agy_help::refresh(&home.0, pid), Some(true));
-                assert!(interactive_agy(b"agy\0new-one\0"));
-                assert!(!interactive_agy(b"agy\0new-two\0"));
+                assert!(!home.1.interactive_agy(b"agy\0new-one\0"));
+                assert!(!home.1.interactive_agy(b"agy\0new-two\0"));
+                assert_eq!(home.1.refresh(&home.0, pid), Some(false));
+                assert!(home
+                    .1
+                    .excluded_launch_modes()
+                    .iter()
+                    .any(|s| s == "new-two"));
             })
             .join()
             .unwrap();
     });
     fs::rename(&path, path.with_extension("last")).unwrap();
     home.install_agy_help("invalid-help");
-    assert_eq!(agy_help::refresh(&home.0, pid), None);
-    assert_eq!(agy_help::refresh(&home.0, pid), None);
+    assert_eq!(home.1.refresh(&home.0, pid), None);
+    let calls = home.path(".local/bin/agy.calls");
+    let before = fs::read(&calls).unwrap();
+    assert_eq!(home.1.refresh(&home.0, pid), None);
+    assert_eq!(fs::read(calls).unwrap(), before);
 }
 
 #[test]
@@ -1152,7 +1183,7 @@ fn agy_help_rejects_failed_or_oversized_probes() {
         .collect::<Vec<_>>()
         .join("\n");
     for (i, (extra, suffix)) in [
-        (String::new(), "exit 1"),
+        ("  failed-mode  New command".to_owned(), "exit 1"),
         ("\n".repeat(65536), ""),
         (many, ""),
     ]
@@ -1160,7 +1191,12 @@ fn agy_help_rejects_failed_or_oversized_probes() {
     .enumerate()
     {
         home.install_agy_script(&extra, suffix);
-        assert_eq!(agy_help::refresh(&home.0, pid), None, "{i}");
+        assert_eq!(home.1.refresh(&home.0, pid), None, "{i}");
+        assert!(!home
+            .1
+            .excluded_launch_modes()
+            .iter()
+            .any(|mode| mode == "failed-mode"));
         fs::rename(&path, path.with_extension(i.to_string())).unwrap();
     }
 }
@@ -1172,14 +1208,15 @@ fn agy_help_timeout_kills_the_stalled_launcher() {
     // Emit valid help first. Without the timeout this would succeed after
     // six seconds. The launcher itself holds the lock, even after exec.
     home.install_agy_script(
-        "",
-        r#"exec 9>"$0.lock"
+        "  timeout-mode  New command",
+        r#"if test -f "$0.ready"; then exit 0; fi
+exec 9>"$0.lock"
 flock -x 9 || exit 1
 echo ready > "$0.ready"
 exec sleep 6"#,
     );
     let start = Instant::now();
-    let result = agy_help::refresh(&home.0, std::process::id());
+    let result = home.1.refresh(&home.0, std::process::id());
     let elapsed = start.elapsed();
     assert!(home.path(".local/bin/agy.ready").exists());
     assert_eq!(result, None);
@@ -1187,6 +1224,19 @@ exec sleep 6"#,
         (Duration::from_secs(2)..Duration::from_secs(5)).contains(&elapsed),
         "{elapsed:?}"
     );
+    // The same launcher would now succeed. A second None must come
+    // from the failed probe's retry window, not another execution.
+    let pid = std::process::id();
+    let calls = || fs::read_to_string(home.path(".local/bin/agy.calls")).unwrap();
+    let visible = || {
+        home.1
+            .excluded_launch_modes()
+            .iter()
+            .any(|mode| mode == "timeout-mode")
+    };
+    assert!(!visible());
+    assert_eq!(home.1.refresh(&home.0, pid), None);
+    assert_eq!(calls(), "call\n");
     // Sending SIGKILL and releasing the lock need not be synchronous.
     let lock = File::open(home.path(".local/bin/agy.lock")).unwrap();
     let deadline = Instant::now() + Duration::from_secs(1);
@@ -1196,5 +1246,124 @@ exec sleep 6"#,
             "launcher survived timeout: {err}"
         );
         std::thread::sleep(Duration::from_millis(10));
+    }
+    // The timeout and the subsequent retry delay each take two seconds.
+    // Poll for recovery without changing the launcher or its identity.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(ran) = home.1.refresh(&home.0, pid) {
+            assert!(ran);
+            let elapsed = start.elapsed();
+            assert!(elapsed >= Duration::from_secs(4), "{elapsed:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "retry did not run");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(visible());
+    assert_eq!(calls(), "call\ncall\n");
+}
+
+#[test]
+fn agy_concurrent_panes_wait_for_one_probe() {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    let home = Home::new();
+    let mut panes = [running_cat(), running_cat()];
+    let [pid, other] = panes.each_ref().map(std::process::Child::id);
+    let gate = File::create(home.path(".local/bin/agy.gate")).unwrap();
+    gate.lock().unwrap();
+    home.install_agy_script(
+        "  queued-mode  Later",
+        r#"echo ready > "$0.ready"
+exec flock -x "$0.gate" true"#,
+    );
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| home.1.refresh(&home.0, pid));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !home.0.join(".local/bin/agy.ready").exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (started, rx) = mpsc::channel();
+        let (done, answer) = mpsc::channel();
+        let home = &home;
+        scope.spawn(move || {
+            started.send(()).unwrap();
+            done.send(home.1.refresh(&home.0, other)).unwrap();
+        });
+        rx.recv().unwrap();
+        let waiting = answer.recv_timeout(Duration::from_millis(50));
+        let before = home.1.excluded_launch_modes();
+        gate.unlock().unwrap();
+        assert_eq!(waiting, Err(mpsc::RecvTimeoutError::Timeout));
+        assert!(!before.iter().any(|s| s == "queued-mode"));
+        assert_eq!(first.join().unwrap(), Some(true));
+        assert_eq!(answer.recv().unwrap(), Some(false));
+        assert_eq!(
+            fs::read_to_string(home.path(".local/bin/agy.calls")).unwrap(),
+            "call\n"
+        );
+        assert!(!home.1.interactive_agy(b"agy\0queued-mode\0"));
+    });
+    for pane in &mut panes {
+        pane.wait().unwrap();
+    }
+}
+
+impl AgyHelp {
+    pub(crate) fn with_foreground_agy(test: &str, check: impl FnOnce()) {
+        const MARKER: &str = "HERDR_TEST_AGY_HOME";
+        if let Some(root) = std::env::var_os(MARKER) {
+            let home = PathBuf::from(root);
+            assert_eq!(std::env::home_dir().unwrap(), home);
+            let lock =
+                File::create_new(home.join(".gemini/antigravity-cli/presence/main.lock")).unwrap();
+            lock.lock().unwrap();
+            check();
+            fs::write(home.join("checked"), b"ok").unwrap();
+            return;
+        }
+
+        let home = Home::new();
+        home.install_agy_help("  global-fixture  New command");
+        home.path(".gemini/antigravity-cli/presence/main.lock");
+        let log =
+            home.path(".gemini/antigravity-cli/brain/main/.system_generated/logs/transcript.jsonl");
+        fs::write(log, b"sample").unwrap();
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .unwrap();
+        let mut cmd = portable_pty::CommandBuilder::new(std::env::current_exe().unwrap());
+        cmd.arg("--exact");
+        cmd.arg(test);
+        cmd.env("HOME", &home.0);
+        cmd.env(MARKER, &home.0);
+        cmd.env("RUST_BACKTRACE", "0");
+        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        if !child.wait().unwrap().success() {
+            let mut output = String::new();
+            let _ = pair
+                .master
+                .try_clone_reader()
+                .unwrap()
+                .take(8192)
+                .read_to_string(&mut output);
+            panic!("isolated agy probe failed: {output}");
+        }
+        assert!(home.0.join("checked").exists());
+        assert_eq!(
+            fs::read_to_string(home.path(".local/bin/agy.calls")).unwrap(),
+            "call\n"
+        );
+    }
+
+    pub(crate) fn load_fixture_commands(&self) {
+        let home = Home::new();
+        home.install_agy_help("  info-fixture  New command");
+        assert_eq!(self.refresh(&home.0, std::process::id()), Some(true));
     }
 }

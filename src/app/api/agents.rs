@@ -151,7 +151,11 @@ impl App {
                 Ok(agent) => agent,
                 Err(err) => return encode_error_body(id, err),
             };
-            self.read_transcript(&resolved.terminal_id, params.after_seq)
+            self.read_transcript(
+                &resolved.terminal_id,
+                params.after_seq,
+                params.generation.as_deref(),
+            )
         } else {
             self.transcripts.closed_stream(
                 params.generation.as_deref().unwrap_or_default(),

@@ -159,7 +159,7 @@ impl Reader {
                     if event["message_id"] == model
                         && event["apiBlockIndex"].as_u64().is_some_and(|i| i < index)
                     {
-                        self.publish(event);
+                        self.ready.push_back(event);
                     }
                 }
             }

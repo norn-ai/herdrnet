@@ -14,6 +14,7 @@ pub(crate) mod tests;
 
 const MAX_LINE: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_EVENTS: usize = 32;
+pub(crate) const INVALID_SEQUENCE: &str = "invalid_event_sequence";
 type Check = Result<(), &'static str>;
 
 // Only explicitly turn-local errors may advance past an unpublishable
@@ -72,6 +73,11 @@ pub(crate) struct Reader {
     offset: u64,
     seq: u64,
     pub(crate) events: VecDeque<Value>,
+    // One Claude tool record can release up to MAX_PENDING_BLOCKS at once.
+    // Move the already verified blocks here and page them before reading on.
+    ready: VecDeque<Value>,
+    draining: bool,
+    pub(crate) backpressured: bool,
     pub(crate) paused: Option<&'static str>,
     pub(crate) version: Option<String>,
     pub(crate) format_verified: bool,
@@ -172,10 +178,14 @@ impl Reader {
         self.skip_before = self.gaps.pop_front().expect("known conflict interval").1;
         // Neither an untrusted completion nor a later clean turn can settle
         // an incomplete turn. Use the same progress rule as a bounded exit.
-        self.finish();
-        self.publish_pending_progress();
+        self.release_verified_prefix();
         self.isolate_turn("waiting_for_clean_turn");
         true
+    }
+
+    fn release_verified_prefix(&mut self) {
+        self.finish();
+        self.publish_pending_progress();
     }
 
     fn isolate_turn(&mut self, reason: &'static str) {
@@ -230,7 +240,19 @@ impl Reader {
             .map_err(|_| "read_failed")?;
         let mut buf = Vec::new();
         let begin = self.offset;
+        self.backpressured = false;
         loop {
+            // Finishing a turn may emit a final and its end together. Leave
+            // the next complete record in the file until both slots exist.
+            let slots = if self.end.is_some() { 2 } else { 1 };
+            if !self.draining && self.events.len() + slots > MAX_EVENTS {
+                self.backpressured = true;
+                return Ok(());
+            }
+            if let Some(event) = self.ready.pop_front() {
+                self.publish(event);
+                continue;
+            }
             if self
                 .gaps
                 .front()
@@ -306,11 +328,18 @@ impl Reader {
     }
 
     fn publish(&mut self, mut event: Value) {
-        self.seq += 1;
+        let Some(seq) = self.seq.checked_add(1) else {
+            self.paused = Some(INVALID_SEQUENCE);
+            return;
+        };
+        self.seq = seq;
         event["seq"] = json!(self.seq);
         event["session_id"] = json!(self.session);
         event["committed_at_ms"] = json!(now_unix_ms());
         if self.events.len() == MAX_EVENTS {
+            // Retirement cannot wait on an absent client. Keep the terminal
+            // suffix including exited. Feed reports holes by sequence number.
+            debug_assert!(self.draining || self.exited);
             self.events.pop_front();
         }
         self.events.push_back(event);
@@ -337,7 +366,8 @@ impl Reader {
             self.stuck = false;
             return;
         }
-        if !self.stuck
+        if self.events.len() < MAX_EVENTS
+            && !self.stuck
             && !self.exited
             && self.paused.is_none()
             && self.turn.is_some()
@@ -355,6 +385,8 @@ impl Reader {
     // The descriptor was opened while ownership was verifiable. Read the
     // exit snapshot only, even if a replacement later appends to this inode.
     pub(crate) fn drain_exit(&mut self, file: &mut std::fs::File, end: u64) -> Check {
+        self.draining = true;
+        self.backpressured = false;
         let result = self.drain(file, end);
         self.exit(result.err());
         result
@@ -377,10 +409,13 @@ impl Reader {
                     return Err("missing_metadata");
                 }
                 // Without completion evidence this public item can only be progress.
-                self.publish_pending_progress();
+                self.release_verified_prefix();
                 return Ok(());
             }
             if self.offset > end || self.offset == before {
+                // The partial record cannot settle the turn. Only events
+                // from complete records before the boundary are eligible.
+                self.release_verified_prefix();
                 return Err("incomplete_exit");
             }
         }
@@ -388,9 +423,9 @@ impl Reader {
 
     pub(crate) fn exit(&mut self, error: Option<&str>) {
         if !self.exited {
+            self.exited = true;
             self.publish(exit_event(self.turn.as_deref(), error));
         }
-        self.exited = true;
     }
 }
 

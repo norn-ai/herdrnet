@@ -151,7 +151,7 @@ A stalled initial check and a pending metadata verification share a 10 second de
 
 ## Lifecycle
 
-The lifecycle tests cover default isolation, opt-in, revocation with a pending worker, generation mismatch after rebinding, eviction by count and bytes, and exit while a read is pending. The exit cases unlink the source while holding its descriptor. Both a late completion and a held completion must yield an ordered final reply, turn end and process exit.
+The lifecycle tests cover default isolation, opt-in, revocation with a pending worker, generation mismatch after rebinding, backpressure by count and bytes, and exit while a read is pending. The exit cases unlink the source while holding its descriptor. Both a late completion and a held completion must yield an ordered final reply, turn end and process exit.
 
 The original exit code pinned a descriptor while the process was alive and measured its length only at retirement. The new reader also retains the last length observed before the live identity recheck and confirmed by conflict checks. Local-only ticks never advance this limit. On clean retirement the worker freezes the current length before checking writers. It stages additional bytes for all three integrations and verifies writers again before publication. For agy, inspect the session presence lock at retirement. A different process with a writable descriptor and an exclusive lock on the same device and inode can now write the transcript. A writable descriptor alone does not establish an agy conflict. The transcript itself is still read only through the pinned descriptor. If contention is detected, drain only the last verified live prefix, including previously held final replies. Without a trusted prefix, a conflict still prevents reading. A final written after the last verified sample cannot be attributed safely during contention.
 
@@ -164,6 +164,54 @@ A replacement at the old pathname cannot change the exit snapshot. If a malforme
 All four `agent.events.*` methods stay local even with a machine-qualified target. A conversation clear invalidates the old binding before the next poll. The tracing test records the actual structured events for idle, pause, isolation and recovery. It checks the complete field sets and values, including fixed messages, terminal ID, CLI label, reason codes, recovery policy, byte offset and isolated turn count. Session IDs, turn IDs and text must stay out of diagnostics.
 
 Removing the non-Text check and the thread identity check separately caused the corresponding regression tests to fail on private text reaching the event queue. Both guards were restored before validation.
+
+### Bounded delivery and exit
+
+The live reader stops before another record when its 32-event queue lacks room. A final and its turn end need two slots. One Claude tool record can confirm up to 128 pending text blocks. The reader moves those blocks into a FIFO and pages them before advancing again. It defers a blocked notification if the queue is full.
+
+The feed retains up to 32 events and 1 MiB before hook enrichment. If the next event does not fit, the reader keeps it and stops scanning. Identity and writer checks continue. Read the stream and send the last processed sequence as `after_seq` with the same generation. Only this prefix can be reclaimed live. A stale generation, a cursor beyond the published sequence or a lower cursor cannot advance or reverse that position. Only one consumer should advance the cursor. The fastest reader can release events before another reader consumes them. The position disappears with the stream. Durable acknowledgement remains unavailable.
+
+A target-only read returns a snapshot and `cursor_status=after_seq_required`. Continued delivery requires one consumer to send the generation and the last processed sequence. A matching cursor within the published range returns `accepted`. A future cursor returns `ahead_of_stream` without releasing capacity.
+
+While the feed is blocked, the parser cursor stays fixed. Keep sampling writers on schedule. A change in length or recovery from contention requires an independent writer check before advancing the verified boundary. After a conflict, record the excluded range from the old boundary through the first clean sample before moving that boundary. Clean appends verified before the conflict and after recovery survive. Unverified bytes between the last clean sample and the first clean recovery sample remain disputed. Exclusion precedes numbering and therefore cannot create sequence gaps. The existing sampling limitation still applies.
+
+For a full cache, check for an evictable prefix before stamping or serializing the next payload. A pending event whose size exceeded the remaining byte budget needs one size calculation. Retry only when a cursor releases space or retirement starts. A debug microbenchmark replayed 25 blocked calls to `Feed::accept` with the same 900 KiB event, excluding writer checks, file access and the initial admission attempt. With 32 small cached events, the median changed from 23.29 ms on `9902e064` to 115 ns. With one 200 KiB cached event, it changed from 23.53 ms to 107 ns. These isolated measurements use a fixed clock. The regression test checks that the pending timestamp stays untouched on blocked retries.
+
+Check `backpressured` and `gaps` even on an empty read. Each gap is an inclusive sequence range after the requested cursor (zero by default). Status in `agent.events.info` uses the shared consumed position. A lagging reader can see an evicted prefix. A single event larger than the byte budget can leave an internal or trailing gap. Stream `last_seq` includes those events. A forced drain must still deliver `exited`. Its bounded suffix can displace unread events, even on a successful file drain. Releasing 17 held Codex turns live delivers sequences 1–32 and then 33–34. Immediate retirement without a consumer keeps 4–35 including exit and reports 1–3 missing.
+
+Sequence gaps describe known positions only. A worker that fails before returning its batch can leave `gaps` empty alongside `drain_complete=false` and `drain_error=reader_failed`. Its unpublished sequences are unknown. A binding change without retirement discards the old generation entirely. Handle a generation reset independently. When a known oversized event was skipped, a synthetic exit must follow the skipped sequence so the gap stays visible.
+
+If the verified prefix ends inside a record, ignore that partial record on both live conflict recovery and exit. Preserve complete earlier public text as progress unless a complete end was also verified. In that case preserve the final and end in order. The exit event still reports `drain_complete=false` and `drain_error=incomplete_exit`.
+
+### Sequence assignment and failure containment
+
+Every generation starts with a fresh feed. The reader starts at zero. Only `Reader::publish` increments the reader counter and writes `seq`, immediately before enqueueing. Parser staging and retries allocate no sequence.
+
+| Source | Publication point |
+| --- | --- |
+| Codex progress, asynchronous replies and command ends | Eligible completed item |
+| Codex pending final without settlement | Joined input, cancellation, conflict boundary or exit releases it as progress |
+| Codex final and `turn.ended` | `finish` on a new start, verified EOF or release of a verified prefix. Cancellation publishes its end after any progress. |
+| Claude text | Eligible end-turn text immediately, tool-confirmed blocks one per scan iteration from the FIFO |
+| agy text | Accepted planner response |
+| `stuck` | Main loop confirms blocked state and queue space |
+| `exited` | Reader exit after drain, including an incomplete drain. If no exit was retained, `Feed::ensure_exit` assigns the next sequence after the feed's accepted prefix. |
+
+Only the first conflict interval crossing a split record can release a held pair. It consumes the pending reply and end, then isolates the turn. Further intervals on that record cannot release them again. The record itself is skipped. Test with both 30 and 31 occupied slots and three intervals in one line.
+
+Rollback restores the counter and unpublished events together. A clean retry of an initial rejected batch can start at one because nothing was accepted. A process replacement retires the old generation. Rebinding creates a new feed. Cache retries reuse the original sequence. Hook enrichment changes no cursor.
+
+A live feed requires the next contiguous positive integer. Retirement may deliver a strictly increasing suffix with explicit gaps. An oversized event advances the published position with a gap. Missing, malformed, repeated or regressing sequences pause that generation with `invalid_event_sequence` and `recovery=new_binding`. Its cached prefix stays readable. A clean ownership sample cannot repair the numbering. Retirement emits an incomplete exit using the accepted prefix. Never invent a numeric gap for an unnumbered record.
+
+### Shared agy help state
+
+Production workers and capability queries use one process-wide instance. Tests inject an instance per fixture and share it across threads. Two distinct foreground PIDs using the same executable and launcher must issue one help probe. The second worker waits while the first holds the probe lock. Capability queries can read the previous command set during the probe and observe the added exclusions after it succeeds.
+
+The production entry points are also tested together. An isolated test process owns a foreground PTY and a writable presence lock under a temporary HOME. Two successive workers call `owned_transcript` for that process. After each call, `Feeds::info` must report the new subcommand absent from the seed list. The fake launcher must record exactly one invocation. The parent never refreshes its global registry.
+
+A launcher that prints valid help and then stalls must be killed at timeout. Its command must remain absent. The fixture would succeed on any subsequent execution, so both the immediate failure and the unchanged invocation count demonstrate suppression. Polling must discover the command after the two-second retry delay without changing the launcher. Invalid help must also suppress repeated execution, and a nonzero exit must leave the advertised commands unchanged.
+
+The focused test filter above includes `agent_replies_clear_when_the_session_changes` from the actions module in addition to tests whose names contain `transcript`. Use both filters when comparing counts across runners.
 
 ## Ownership and privacy regression checks
 

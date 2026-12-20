@@ -543,18 +543,24 @@ impl Feed {
         gaps
     }
 
-    fn advance_cursor(&mut self, generation: Option<&str>, after: Option<u64>) -> &'static str {
-        let Some(cursor) = after else {
-            return "after_seq_required";
-        };
-        if generation != Some(&self.generation) {
-            return "generation_mismatch";
+    fn advance_cursor(
+        &mut self,
+        generation: Option<&str>,
+        after: Option<u64>,
+    ) -> Option<&'static str> {
+        // A stale generation has no readable stream. The API reports agent_events_reset.
+        if generation.is_some_and(|g| g != self.generation) {
+            return None;
         }
+        let Some(cursor) = after else {
+            return Some("after_seq_required");
+        };
+        generation?;
         if cursor > self.through {
-            return "ahead_of_stream";
+            return Some("ahead_of_stream");
         }
         self.consumed = self.consumed.max(cursor);
-        "accepted"
+        Some("accepted")
     }
 
     fn ensure_exit(&mut self) {
@@ -861,7 +867,7 @@ impl App {
         if Binding::current(self.state.terminals.get(id)?, child)? != feed.binding {
             return None;
         }
-        let cursor = feed.advance_cursor(generation, after);
+        let cursor = feed.advance_cursor(generation, after)?;
         let mut status = feed.status(id);
         status["cursor_status"] = json!(cursor);
         status["gaps"] = json!(feed.gaps(after.unwrap_or_default()));
@@ -1993,11 +1999,17 @@ mod tests {
                 first["result"]["stream"]["cursor_status"],
                 "after_seq_required"
             );
-            let stale = read(
-                &mut app,
-                json!({"target":target,"generation":"wrong","after_seq":cap}),
-            );
-            assert_eq!(stale["error"]["code"], "agent_events_reset");
+            for after in [Some(cap), None] {
+                assert!(app.read_transcript(&id, after, Some("wrong")).is_none());
+                let mut params = json!({"target":target,"generation":"wrong"});
+                if let Some(seq) = after {
+                    params["after_seq"] = json!(seq);
+                }
+                let stale = read(&mut app, params);
+                assert_eq!(stale["error"]["code"], "agent_events_reset");
+                assert!(stale.get("result").is_none());
+                assert_eq!(app.transcripts.live[&id].consumed, 0);
+            }
             let ahead = read(
                 &mut app,
                 json!({"target":target,"generation":generation,"after_seq":cap+10}),

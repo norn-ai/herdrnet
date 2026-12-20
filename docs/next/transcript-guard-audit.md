@@ -633,7 +633,27 @@ The Linux baseline passed. Apply each mutation alone and run `cargo nextest run 
 
 The Linux baseline passed. The following 122 independent changes each failed at least one named test. Including K1 and K2 above gives 124 checks for this round. Numbers with no row are omitted deliberately. Duplicate probes and a redundant SQL conflict policy after exact receipt lookup do not count.
 
-Apply one change at a time to a disposable copy. Run `cargo nextest run --locked --bin herdr -E 'test(transcripts::durable)'` and `python3 -m unittest scripts.test_agent_event_sender` for the sender. The mutation runs used isolated test builds of the affected Rust modules with synthetic platform fixtures, and fresh Python modules. Transport stubs in the isolated builds exercise journal behavior. The unmodified repository suite covers real response encoding and the local method dispatch contracts.
+The original screening builds extracted Rust modules and replaced dependencies including the clock, terminal ID, parts of the platform layer, API types and response encoding. They omitted application wiring and some tests. The Python screen evaluated edited source in fresh modules. These builds can find useful counterexamples but cannot establish equivalence to the repository targets. A passing unmodified repository suite alone does not validate the mutations.
+
+### Direct verification at `10501bd0`
+
+The repeat audit covers K1–K2, the 122 rows below and DC1–DC7. Each run starts from an archive of this commit. Verify the original file against the commit, change one production operation on disk, run the witness, then restore the file before the next change. Independent copies can run concurrently. Keep the original test code, platform modules, dependencies, features and response encoders. Do not count build failures, timeouts, empty selections or unrelated test failures as detections.
+
+For Rust use the repository's full `herdr` binary test target with the named test filter. This compiles the normal unit-test configuration, including its existing test fixtures and conditional compilation. It does not exercise a deployed service. For Python start a new interpreter per variant with bytecode caching disabled in a fresh source tree. Run these commands with inherited `HERDR_*` variables unset. The debug information setting reduces artifact size while retaining debug assertions.
+
+```sh
+export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=1 CARGO_BUILD_JOBS=4
+cargo test --locked --bin herdr -- app::transcripts::durable pressure_recovers_unchanged agy_pressure_uses --test-threads=1
+python3 -B -m unittest -v scripts.test_agent_event_sender
+```
+
+Use the commands above on clean sources before and after each batch. For each Rust mutation replace the three filters with the witness name. For W22 run both `typed_ingress_rejects_free_text` and `managed_pty_recovers_offline`. Each Python mutation runs all four sender tests. The unmodified suite and the targeted mutation runs are separate checks.
+
+All 108 Rust mutations and 23 Python mutations were detected. Each of nine independent Rust copies passed 29 clean tests before and after the batch. The four sender tests also passed before and after mutation. Five additional probes for D19, D21, D22, D30 and N3 selected more direct witnesses and count only once per row. In D22 replace `AND reader=?` in the cursor lookup with `AND ? IS NOT NULL`. In D30 replace `WHERE e.log=?` in the event query with `WHERE ? IS NOT NULL`. Keeping the parameter bound makes both mutations reach the read. D22 allows an unknown reader and D30 returns foreign events in an otherwise empty log.
+
+W22 illustrates a separate mutation error. The original probe substituted a row-returning `SELECT` in `execute`. This produced `journal_invalid` during request creation and failed the typed ingress test for an unrelated reason. For W22 remove the complete `tx.execute("INSERT INTO pending VALUES(?,?,?)", params![log, id, body])?;` statement. Leave the event, receipt and withdrawal paths unchanged. The typed ingress test supplies the disconnect explicitly. The PTY test requires the worker to discover the pending request after reopening and append its withdrawal. With the insertion removed, the typed test passed and the PTY test read 601 instead of 602 at `worker.rs:764`.
+
+A detection identifies a test that distinguishes a mutation. Its failure mode matters. W23 exposed 64 events before confirmation, where the test requires zero. W10 and W11 instead reached `ownership_unverified` in place of `binding_changed`. W17 reached `checkpoint_changed` in place of `ownership_unverified`. These tests protect the rejection point even when another guard still blocks the operation. X3 triggered the reader's debug assertion on a full queue. S8 reached a directory read and raised `IsADirectoryError` instead of the expected validation error. Count S8 as a test error, separately from assertion failures. None of these observations establish how often the fault occurs in use.
 
 | ID | Mutation | Witness |
 | --- | --- | --- |
@@ -655,17 +675,17 @@ Apply one change at a time to a disposable copy. Run `cargo nextest run --locked
 | D16 | Allow acknowledgment regression | `out_of_order_and_cross_log_cursors_never_allow_reclamation` |
 | D17 | Use fastest reader for reclamation | `replay_after_disconnect_is_exact_even_after_ack_loss` |
 | D18 | Permit future checkpoint revision | `wrong_future_revision_cannot_skip_a_page` |
-| D19 | Drop transaction instead of committing | `missing_database_or_a_modified_record_is_never_served` |
+| D19 | Drop transaction instead of committing | `replay_after_disconnect_is_exact_even_after_ack_loss` |
 | D20 | Forget delivered high water | `only_whole_segments_can_be_reclaimed` |
-| D21 | Update the wrong stream head | `transaction_abort_never_advances_checkpoint_or_receipt` |
-| D22 | Use another reader's cursor | `out_of_order_and_cross_log_cursors_never_allow_reclamation` |
+| D21 | Update the wrong stream head | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| D22 | Remove reader isolation in the cursor lookup | `replay_after_disconnect_is_exact_even_after_ack_loss` |
 | D23 | Replace existing binding | `replay_after_disconnect_is_exact_even_after_ack_loss` |
 | D25 | Ignore effective uid | `foreign_owner_is_rejected_even_with_private_modes` |
 | D26 | Allow a non-regular database | `only_whole_segments_can_be_reclaimed` |
 | D27 | Allow stale checkpoint revision | `transaction_abort_never_advances_checkpoint_or_receipt` |
 | D28 | Return success on conflicting source | `replay_after_disconnect_is_exact_even_after_ack_loss` |
 | D29 | Reclaim partial segments | `only_whole_segments_can_be_reclaimed` |
-| D30 | Read another log's events | `only_whole_segments_can_be_reclaimed` |
+| D30 | Remove log isolation in the event query | `out_of_order_and_cross_log_cursors_never_allow_reclamation` |
 | D31 | Skip body versus receipt digest | `missing_database_or_a_modified_record_is_never_served` |
 | D32 | Ignore pinned device and inode | `home_alias_works_but_a_replaced_database_does_not` |
 | D33 | Skip database check on registration | `home_alias_works_but_a_replaced_database_does_not` |
@@ -673,27 +693,27 @@ Apply one change at a time to a disposable copy. Run `cargo nextest run --locked
 | D35 | Skip database check on replay | `home_alias_works_but_a_replaced_database_does_not` |
 | D36 | Skip database check on acknowledgment | `home_alias_works_but_a_replaced_database_does_not` |
 | D37 | Pass an unresolved home alias to SQLite | `home_alias_works_but_a_replaced_database_does_not` |
-| L1 | Publish before native confirmation | `restored_first_turn_survives_two_missing_reports_and_every_commit_boundary` |
+| L1 | Bypass the unconfirmed-session branch during file ingestion | `restored_first_turn_survives_two_missing_reports_and_every_commit_boundary` |
 | L2 | Ignore open descriptor device and inode | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
 | L3 | Allow replacement owner | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
 | L4 | Permit shrink below verified end | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
 | L5 | Allow limit past EOF | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
 | L6 | Skip anchor comparison | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
 | L7 | Skip unresolved Claude rewind | `claude_rewind_after_conflict_never_replays_the_disputed_range` |
-| L8 | Replace first unconfirmed boundary | `restored_first_turn_survives_two_missing_reports_and_every_commit_boundary` |
+| L8 | Omit the initial unconfirmed checkpoint | `restored_first_turn_survives_two_missing_reports_and_every_commit_boundary` |
 | L9 | Accept another session | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
 | L10 | Accept another ingress version | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
 | L11 | Ignore disconnected waiter | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
 | L12 | Omit request ID | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
 | L13 | Refreeze retirement on every page | `retirement_pages_a_frozen_tail_before_exit_and_never_appends_later_bytes` |
 | L14 | Discard held verified prefix after descriptor loss | `deferred_growth_never_commits_and_reopen_retains_a_verified_codex_answer` |
-| L15 | Ignore saved parser boundary | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
+| L15 | Skip the saved parser boundary on a live page | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
 | L16 | Read conflicted tail past verified end | `durable_exit_rechecks_stale_writers_and_preserves_the_verified_half_line` |
-| L17 | Skip post-read writer verification | `durable_exit_rechecks_stale_writers_and_preserves_the_verified_half_line` |
+| L17 | Skip post-read writer verification during retirement | `durable_exit_rechecks_stale_writers_and_preserves_the_verified_half_line` |
 | L18 | Commit growth in deferred sweep | `deferred_growth_never_commits_and_reopen_retains_a_verified_codex_answer` |
 | L19 | Report a partial drain as complete | `durable_exit_rechecks_stale_writers_and_preserves_the_verified_half_line` |
 | L20 | Drop verified pending answer at exit | `durable_exit_rechecks_stale_writers_and_preserves_the_verified_half_line` |
-| L21 | Hide conflicting writer at exit | `durable_exit_rechecks_stale_writers_and_preserves_the_verified_half_line` |
+| L21 | Omit the exit conflict fields while keeping the verified byte limit | `durable_exit_rechecks_stale_writers_and_preserves_the_verified_half_line` |
 | L23 | Allow unrestricted identifier bytes | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
 | L24 | Reopen withdrawn request | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
 | L25 | Allow empty or oversized IDs | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
@@ -721,7 +741,7 @@ Apply one change at a time to a disposable copy. Run `cargo nextest run --locked
 | W19 | Ignore waiter liveness | `managed_pty_recovers_offline_and_reopens_exclusively` |
 | W20 | Bypass open reconciliation | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
 | W21 | Skip automatic withdrawal | `managed_pty_recovers_offline_and_reopens_exclusively` |
-| W22 | Omit pending-request insertion | `typed_ingress_rejects_free_text_and_cannot_resurrect_a_request` |
+| W22 | Omit pending-request insertion | `managed_pty_recovers_offline_and_reopens_exclusively` |
 | W23 | Authorize files on missing session report | `managed_pty_recovers_offline_and_reopens_exclusively` |
 | X3 | Lose a full verified block page on retirement | `restored_exit_preserves_verified_claude_overflow_without_a_descriptor` |
 | X4 | Skip rotation reconciliation | `managed_pty_recovers_offline_and_reopens_exclusively` |
@@ -733,7 +753,7 @@ Apply one change at a time to a disposable copy. Run `cargo nextest run --locked
 | X12 | Consume before takeover baseline | `managed_pty_recovers_offline_and_reopens_exclusively` |
 | N1 | Add mutable turn to non-Codex source identity | `file_keys_follow_native_identity_and_reject_reattribution` |
 | N2 | Drop Codex turn ID | `file_keys_follow_native_identity_and_reject_reattribution` |
-| N3 | Drop native item ID | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
+| N3 | Drop native item ID | `file_keys_follow_native_identity_and_reject_reattribution` |
 | N4 | Drop Claude block index | `file_keys_follow_native_identity_and_reject_reattribution` |
 | N5 | Keep volatile fields in the canonical record | `file_keys_follow_native_identity_and_reject_reattribution` |
 | S1 | Accept unsupported action | `test_private_spool_and_metadata_are_checked_on_reopen` |
@@ -743,7 +763,7 @@ Apply one change at a time to a disposable copy. Run `cargo nextest run --locked
 | S5 | Skip directory type | `test_private_spool_and_metadata_are_checked_on_reopen` |
 | S6 | Ignore directory owner | `test_private_spool_and_metadata_are_checked_on_reopen` |
 | S7 | Ignore directory mode | `test_private_spool_and_metadata_are_checked_on_reopen` |
-| S8 | Skip file type | `test_private_spool_and_metadata_are_checked_on_reopen` |
+| S8 | Skip pending file type validation and reach `read_bytes` on a directory | `test_private_spool_and_metadata_are_checked_on_reopen` |
 | S9 | Ignore file owner | `test_private_spool_and_metadata_are_checked_on_reopen` |
 | S10 | Ignore file mode | `test_private_spool_and_metadata_are_checked_on_reopen` |
 | S11 | Skip spool content check | `test_private_spool_and_metadata_are_checked_on_reopen` |
@@ -758,7 +778,7 @@ Apply one change at a time to a disposable copy. Run `cargo nextest run --locked
 | S20 | Omit file sync | `test_receipt_cannot_cross_calls_and_spool_is_synced_first` |
 | S21 | Omit publication directory sync | `test_receipt_cannot_cross_calls_and_spool_is_synced_first` |
 | S22 | Trust pending bytes without revalidation | `test_private_spool_and_metadata_are_checked_on_reopen` |
-| S23 | Spool before field validation | `test_lost_response_legacy_ok_and_replay` |
+| S23 | Omit validation before spooling | `test_lost_response_legacy_ok_and_replay` |
 
 ### Power-loss durability
 
@@ -773,3 +793,62 @@ The clean store tests passed. Apply each change alone and run `cargo nextest run
 | DC5 | Omit the synchronous setting | `saved_position_survives_loss_of_unsynced_journal_deletion` lost the event on recovery |
 | DC6 | Request WAL with the existing single-database transfer contract | `reopening_reestablishes_delete_mode_before_accepting_events` |
 | DC7 | Accept SQLite declining the requested mode | `refused_journal_mode_cannot_authorize_a_writer` |
+
+## Journal availability, retention and outbox isolation
+
+The following probes edit production files on disk using the direct verification procedure above. Rust builds use separate full repository copies with the changes under review applied to `10501bd0`. Python runs use clean copies of the sender and its test module in a separate scripts directory. Compare each clean source file against the working tree before editing. Run one mutation at a time and restore the original bytes after each run. The Rust command uses a single witness filter per probe and the Python command runs all nine tests. Run the clean selections before and after each batch. The two lock checks use a second file descriptor and the writer-release check holds a real forked child before exec. The sender tests check the archived operation as well as continued delivery. Timeouts during compilation or ordinary test execution do not count as detections. JF16 specifically checks that an unresponsive channel cannot spend four seconds on the main loop.
+
+All 33 Rust and 17 Python mutations were detected. The clean Rust selection ran 39 tests per copy. The production edits were independent. JF3 changes the whole unavailable group. JF50 removes only `journal_invalid` from that group. JF8 causes an indexing panic and JF9 makes reopening fail with `writer_busy`. JF27 and JF29 leave the sampled terminal missing. JF20 and JF23 reach `writer_busy` instead of rejecting a mismatched identity before opening. JF24 exercises the second check directly with an incompatible ID. The initial application test used a five-second reply timeout. A parallel baseline under load exceeded it during the request path, so the fixture now waits for a response or channel closure. The separate bounded fence test remains in place. Repeated probes of the same change count once.
+
+| ID | Mutation | Failing test |
+| --- | --- | --- |
+| JF1 | Send source conflicts to generic rejection | `ingestion_errors_distinguish_repair_registration_review_and_retry` |
+| JF2 | Treat an unknown log as generic rejection | `ingestion_errors_distinguish_repair_registration_review_and_retry` |
+| JF3 | Treat journal faults as permanent refusals | `ingestion_errors_distinguish_repair_registration_review_and_retry` |
+| JF4 | Treat transient failures as permanent refusals | `ingestion_errors_distinguish_repair_registration_review_and_retry` |
+| JF5 | Load a non-null checkpoint at revision zero | `zero_revision_cannot_restore_a_forged_checkpoint` |
+| JF6 | Allow malformed nonzero checkpoints | `malformed_checkpoint_is_rejected_before_poll_and_on_exit` |
+| JF7 | Accept null as an initial state during retirement at any revision | `malformed_checkpoint_is_rejected_before_poll_and_on_exit` |
+| JF8 | Index an arbitrary checkpoint on exit | `malformed_checkpoint_is_rejected_before_poll_and_on_exit` |
+| JF9 | Rely on descriptor close alone to unlock | `forked_descriptor_cannot_hold_a_closed_writer_hostage` |
+| JF10 | Disable SQLite secure deletion | `acknowledged_payloads_are_scrubbed_and_the_latest_range_summary_survives` |
+| JF11 | Reclaim the latest range summary too | `acknowledged_payloads_are_scrubbed_and_the_latest_range_summary_survives` |
+| JF12 | Ignore the slowest reader when reclaiming ranges | `retain_decisions_until_all_readers_and_candidates_are_resolved` |
+| JF13 | Ignore the unresolved checkpoint suffix during reclamation | `retain_decisions_until_all_readers_and_candidates_are_resolved` |
+| JF14 | Hide thread termination in capability queries | `disconnected_worker_is_not_a_busy_worker` |
+| JF15 | Report a disconnected work queue as busy | `disconnected_worker_is_not_a_busy_worker` |
+| JF16 | Restore a four-second main-loop wait | `handoff_survives_contention_corruption_worker_exit_and_timeout` |
+| JF17 | Skip checking the pinned file at the fence | `app_drives_durable_sampling_dispatch_fence_and_release` |
+| JF18 | Forget the last successfully opened journal ID | `app_drives_durable_sampling_dispatch_fence_and_release` |
+| JF19 | Forget the inherited ID when reopening fails | `app_drives_durable_sampling_dispatch_fence_and_release` |
+| JF20 | Drop the incoming ID | `app_drives_durable_sampling_dispatch_fence_and_release` |
+| JF21 | Drop the incoming recovery error when there is no ID | `app_drives_durable_sampling_dispatch_fence_and_release` |
+| JF22 | Create a missing journal during degraded transfer | `app_drives_durable_sampling_dispatch_fence_and_release` |
+| JF23 | Skip the identity check before acquiring the lock | `app_drives_durable_sampling_dispatch_fence_and_release` |
+| JF24 | Skip checking the identity after acquisition | `replacement_reopens_the_checked_log_and_replays_an_unacknowledged_event` |
+| JF25 | Leave the worker queue open on release | `app_drives_durable_sampling_dispatch_fence_and_release` |
+| JF26 | Leave the worker handle attached on release | `app_drives_durable_sampling_dispatch_fence_and_release` |
+| JF27 | Remove journal polling from transcript polling | `app_drives_durable_sampling_dispatch_fence_and_release` |
+| JF28 | Keep the public target instead of resolving the terminal | `app_drives_durable_sampling_dispatch_fence_and_release` |
+| JF29 | Omit the pane snapshot for a polling tick | `app_drives_durable_sampling_dispatch_fence_and_release` |
+| JF30 | Disconnect application startup from the worker | `app_drives_durable_sampling_dispatch_fence_and_release` |
+| JF31 | Hide the initial transfer error or checking state | `app_drives_durable_sampling_dispatch_fence_and_release` |
+| JF32 | Drop the fence error from the outgoing transfer | `handoff_survives_contention_corruption_worker_exit_and_timeout` |
+| JF33 | Leave abandoned staging files in place | `test_publishing_barrier_serializes_cleanup_snapshot_and_last_enqueue` |
+| JF34 | Ignore abandoned default temporary names | `test_publishing_barrier_serializes_cleanup_snapshot_and_last_enqueue` |
+| JF35 | Remove the publication lock | `test_publishing_barrier_serializes_cleanup_snapshot_and_last_enqueue` |
+| JF36 | Remove sender exclusion | `test_single_sender_stops_with_pending_work_and_reclaims_abandoned_stage` |
+| JF37 | Run a fourth retry pass | `test_single_sender_stops_with_pending_work_and_reclaims_abandoned_stage` |
+| JF38 | Exit successfully with pending work after exhaustion | `test_single_sender_stops_with_pending_work_and_reclaims_abandoned_stage` |
+| JF39 | Ignore concurrent publication at sender shutdown | `test_publishing_barrier_serializes_cleanup_snapshot_and_last_enqueue` |
+| JF40 | Quarantine a service outage as a permanent refusal | `test_single_sender_stops_with_pending_work_and_reclaims_abandoned_stage` |
+| JF41 | Accept arbitrary rejection text in archive names | `test_quarantine_sync_and_invalid_reason` |
+| JF42 | Delete a refused operation instead of archiving it | `test_failed_quarantine_never_discards_the_pending_fact` |
+| JF43 | Skip directory synchronization after quarantine | `test_quarantine_sync_and_invalid_reason` |
+| JF44 | Stop at the first refused event | `test_permanent_errors_are_isolated_with_reason_and_do_not_block_followers` |
+| JF45 | Take an unlocked queue snapshot | `test_publishing_barrier_serializes_cleanup_snapshot_and_last_enqueue` |
+| JF46 | Publish without the staging lock | `test_publishing_barrier_serializes_cleanup_snapshot_and_last_enqueue` |
+| JF47 | Clean up without the staging lock | `test_publishing_barrier_serializes_cleanup_snapshot_and_last_enqueue` |
+| JF48 | Skip the final publication barrier | `test_publishing_barrier_serializes_cleanup_snapshot_and_last_enqueue` |
+| JF49 | Omit the reason from the archived filename | `test_permanent_errors_are_isolated_with_reason_and_do_not_block_followers` |
+| JF50 | Treat only `journal_invalid` as permanent rejection | `ingestion_errors_distinguish_repair_registration_review_and_retry` |

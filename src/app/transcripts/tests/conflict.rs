@@ -96,36 +96,6 @@ fn contested_first_batch_with_file_and_reader_cannot_drain() {
     }
 }
 
-// The registry is process-global. Give only this child a synthetic HOME.
-fn isolated_home(test: &str) -> Option<std::path::PathBuf> {
-    const CHILD: &str = "HERDR_CONFLICT_TEST_HOME";
-    if let Some(path) = std::env::var_os(CHILD) {
-        return Some(path.into());
-    }
-    let root = std::env::temp_dir()
-        .canonicalize()
-        .unwrap()
-        .join(generation());
-    fs::create_dir(&root).unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            &format!("app::transcripts::tests::conflict::{test}"),
-        ])
-        .env(CHILD, &root)
-        .env("HOME", &root)
-        .output()
-        .unwrap();
-    fs::remove_dir_all(root).unwrap();
-    let out = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && out.contains("1 passed"),
-        "{out}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    None
-}
-
 fn ticks(pid: u32) -> u64 {
     fs::read_to_string(format!("/proc/{pid}/stat"))
         .unwrap()
@@ -141,8 +111,7 @@ fn ticks(pid: u32) -> u64 {
 
 #[test]
 fn claude_rolls_back_text_and_tool_evidence_after_a_late_claim() {
-    let Some(home) = isolated_home("claude_rolls_back_text_and_tool_evidence_after_a_late_claim")
-    else {
+    let Some(home) = isolated_home() else {
         return;
     };
     let dir = home.join(".claude/sessions");
@@ -194,7 +163,7 @@ fn append(path: &Path, text: &str) {
 
 #[test]
 fn agy_exit_rechecks_presence_after_reading_a_new_tail() {
-    let Some(home) = isolated_home("agy_exit_rechecks_presence_after_reading_a_new_tail") else {
+    let Some(home) = isolated_home() else {
         return;
     };
     let dir = home.join(".gemini/antigravity-cli/presence");
@@ -927,7 +896,7 @@ fn pressure_recovers_unchanged_boundary_before_clean_growth() {
 
 #[test]
 fn agy_pressure_uses_the_live_lock_without_an_exit_scan() {
-    let Some(home) = isolated_home("agy_pressure_uses_the_live_lock_without_an_exit_scan") else {
+    let Some(home) = isolated_home() else {
         return;
     };
     let dir = home.join(".gemini/antigravity-cli/presence");

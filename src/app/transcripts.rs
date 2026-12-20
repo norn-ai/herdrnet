@@ -946,6 +946,33 @@ impl App {
 mod tests {
     #[cfg(target_os = "linux")]
     mod conflict;
+    // The registry is process-global. Give only this child a synthetic HOME.
+    pub(super) fn isolated_home() -> Option<std::path::PathBuf> {
+        const CHILD: &str = "HERDR_CONFLICT_TEST_HOME";
+        if let Some(path) = std::env::var_os(CHILD) {
+            return Some(path.into());
+        }
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(generation());
+        std::fs::create_dir_all(root.join(".claude/sessions")).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, &root)
+            .env("HOME", &root)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && out.contains("1 passed"),
+            "{out}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        None
+    }
+
     use super::*;
     use crate::{
         agent_resume::AgentSessionRef,
@@ -1201,6 +1228,9 @@ mod tests {
 
     #[test]
     fn empty_file_then_unverified_record_then_valid_input_keeps_one_reader() {
+        if isolated_home().is_none() {
+            return;
+        }
         use std::io::Write;
         let mut feed = checking_feed("claude");
         let path = std::env::temp_dir().join(generation());
@@ -1732,6 +1762,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn only_fresh_conflict_checks_admit_reads_but_identity_is_always_checked() {
+        if isolated_home().is_none() {
+            return;
+        }
         let start = Instant::now();
         let owner = TranscriptOwner {
             pid: std::process::id(),

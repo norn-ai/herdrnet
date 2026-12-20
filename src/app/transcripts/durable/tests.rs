@@ -269,6 +269,9 @@ fn checkpoint_detects_rewrite_truncation_and_foreign_owners() {
 }
 #[test]
 fn pending_claude_block_is_only_a_position_until_tool_proof() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
     let (root, mut db, log) = fixture();
     let path = root.join("source");
     let mut rows = candidate_rows("claude");
@@ -488,6 +491,9 @@ fn deferred_growth_never_commits_and_reopen_retains_a_verified_codex_answer() {
 
 #[test]
 fn claude_rewind_after_conflict_never_replays_the_disputed_range() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
     let (root, mut db, log) = fixture();
     let path = root.join("source");
     let mut rows = candidate_rows("claude");
@@ -536,6 +542,9 @@ fn claude_rewind_after_conflict_never_replays_the_disputed_range() {
 
 #[test]
 fn restored_exit_preserves_verified_claude_overflow_without_a_descriptor() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
     let (root, mut db, log) = fixture();
     let path = root.join("source");
     let sample = candidate_rows("claude");
@@ -722,6 +731,9 @@ fn checkpoint_size_at_observed_codex_volumes() {
 
 #[test]
 fn claude_history_survives_compact_checkpoints_and_repeated_old_rows() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
     for pinned in [true, false] {
         let (root, mut db, log) = fixture();
         let path = root.join("source");
@@ -830,3 +842,6 @@ fn claude_history_survives_compact_checkpoints_and_repeated_old_rows() {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[path = "growth.rs"]
+mod growth;

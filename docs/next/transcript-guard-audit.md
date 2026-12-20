@@ -795,11 +795,11 @@ The clean store tests passed. Apply each change alone and run `cargo nextest run
 | ID | Mutation | Witness |
 | --- | --- | --- |
 | DC1 | Restore synchronous FULL on the DELETE writer | `saved_position_survives_loss_of_unsynced_journal_deletion` recovered 0 after returning 1 |
-| DC2 | Query the current journal mode without setting DELETE | `reopening_reestablishes_delete_mode_before_accepting_events` |
+| DC2 | Query the current journal mode without setting DELETE | `configuration_restores_delete_on_a_private_connection` |
 | DC3 | Omit the explicit directory barrier for duplicate-only retries | `saved_position_survives_loss_of_unsynced_journal_deletion` returned 3 despite a failed flush |
 | DC4 | Ignore the commit error after journal deletion | `saved_position_survives_loss_of_unsynced_journal_deletion` required a retry |
 | DC5 | Omit the synchronous setting | `saved_position_survives_loss_of_unsynced_journal_deletion` lost the event on recovery |
-| DC6 | Request WAL with the existing single-database transfer contract | `reopening_reestablishes_delete_mode_before_accepting_events` |
+| DC6 | Request WAL with the existing single-database transfer contract | `configuration_restores_delete_on_a_private_connection` |
 | DC7 | Accept SQLite declining the requested mode | `refused_journal_mode_cannot_authorize_a_writer` |
 
 ## Journal availability, retention and outbox isolation
@@ -1037,3 +1037,53 @@ JT4 now checks the source notice separately from the transfer result. The fixtur
 | HR22 | Forget retirement history when reopening | `retire_only_the_named_reader_at_its_known_ack` |
 | HR23 | Commit deletion and reclamation before audit insertion | `retirement_audit_is_atomic_and_bounded` |
 | HR24 | Delete the entire source release and notification block (JT4) | `live_handoff_reopens_owned_journal_before_resuming_the_same_turn` |
+
+### Header admission, recovery rehearsal and outbox isolation
+
+Run the named tests on the complete repository targets. Use `cargo test --locked --bin herdr -- <witness> --test-threads=1` and `python3 -B -m unittest scripts.test_agent_event_sender.Sender.<witness>`. These probes used independent copies of the production files based on `6c61b69e` plus this patch, changing one behavior per run. All controls passed before and after their groups. Test assertions detected all 26 Rust and 13 Python variants. These counts include repeats of earlier controls.
+
+The old WAL-to-DELETE reopening expectation contradicted the refusal contract. DC2 now exercises mode configuration on a private connection set to MEMORY. DC6 detects an incompatible writer mode on creation. The earlier SC2 order probe is historical. Moving the second check can no longer reach a WAL database because the raw gate runs first. The isolated observer counts actual SQLite opens (zero required on unsupported headers). The inotify assertions include transient sidecar creation and removal. Dropping the locked recovery rehearsal or ignoring its verdict altered the original database despite a final identity rejection. The power-cut fixture restores the captured sidecar with mode 0600 so that it reaches SQLite recovery. Its simulated loss isolates the SQLite unlink barrier. A separate probe checks the additional application directory sync.
+
+The initial outbox digest mutation survived because the corrupted sample also failed metadata validation. The corrected sample is an otherwise valid event with the wrong digest. The tests also deliver an event published during a damaged snapshot and retain the exact bad bytes.
+
+| ID | Change | Failing test |
+| --- | --- | --- |
+| PF1 | Skip the raw check before read-only inspection | `wal_and_wal_sidecars_are_rejected_without_transient_files` |
+| PF2 | Skip the raw check after acquiring the writer lock | `wal_and_wal_sidecars_are_rejected_without_transient_files` |
+| PF3 | Ignore the SQLite signature | `preflight_checks_each_header_field_before_sqlite` |
+| PF4 | Ignore the format write byte at offset 18 | `preflight_checks_each_header_field_before_sqlite` |
+| PF5 | Ignore the format read byte at offset 19 | `preflight_checks_each_header_field_before_sqlite` |
+| PF6 | Ignore the big-endian header schema version | `preflight_checks_each_header_field_before_sqlite` |
+| PF7 | Accept a 99-byte header | `preflight_checks_each_header_field_before_sqlite` |
+| PF8 | Accept a stray WAL file | `wal_and_wal_sidecars_are_rejected_without_transient_files` |
+| PF9 | Accept a stray shared memory file | `wal_and_wal_sidecars_are_rejected_without_transient_files` |
+| PF10 | Ignore a substituted database inode during preflight | `preflight_checks_each_header_field_before_sqlite` |
+| PF11 | Open the original without rehearsing recovery | `successor_recovers_hot_rollback_before_identity_check` |
+| PF12 | Skip checking the recovered private copy | `successor_recovers_hot_rollback_before_identity_check` |
+| PF13 | Skip pinned ID comparison on the opened database | `foreign_v1_is_rejected_before_any_migration` |
+| PF14 | Accept schema 4 after recovery | `recovered_image_is_validated_even_when_the_header_passed` |
+| PF15 | Skip the base table check before migration | `cold_open_never_migrates_an_unrelated_version_one_database` |
+| PF16 | Skip the second main inode check after recovery rehearsal | `rollback_probe_rejects_a_substituted_main_or_journal` |
+| PF17 | Skip private file checks on the rollback journal | `rollback_probe_rejects_a_substituted_main_or_journal` |
+| PF18 | Only query journal mode (DC2) | `configuration_restores_delete_on_a_private_connection` |
+| PF19 | Request WAL on configuration (DC6) | `configuration_restores_delete_on_a_private_connection` |
+| PF20 | Skip exclusive writer acquisition | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| PF21 | Leave the rollback journal out of the private copy | `successor_recovers_hot_rollback_before_identity_check` |
+| PF22 | Skip the rollback inode recheck after recovering the copy | `rejected_header_never_opens_sqlite_and_recovery_rechecks_sidecar_identity` |
+| PF23 | Move the inspection gate after SQLite open | `rejected_header_never_opens_sqlite_and_recovery_rechecks_sidecar_identity` |
+| PF24 | Move the writer gate after SQLite open | `rejected_header_never_opens_sqlite_and_recovery_rechecks_sidecar_identity` |
+| PF25 | Restore FULL instead of EXTRA in the VFS deletion model (DC1) | `saved_position_survives_loss_of_unsynced_journal_deletion` |
+| PF26 | Remove the pinned directory sync before returning event positions | `fresh_receipts_require_the_pinned_directory_after_commit` |
+| PB1 | Abort the snapshot at the first invalid file | `test_corrupt_local_file_never_blocks_followers_or_concurrent_arrivals` |
+| PB2 | Skip the final check for concurrent arrivals after a damaged snapshot | `test_corrupt_local_file_never_blocks_followers_or_concurrent_arrivals` |
+| PB3 | Hide local file errors from the caller | `test_private_spool_and_metadata_are_checked_on_reopen` |
+| PB4 | Parse local files without ownership and digest validation | `test_corrupt_local_file_never_blocks_followers_or_concurrent_arrivals` |
+| PB5 | Ignore the pending file digest | `test_private_spool_and_metadata_are_checked_on_reopen` |
+| PB6 | Trust an existing name without checking its contents | `test_existing_damaged_file_cannot_count_as_durable_publication` |
+| PB7 | Skip republication if the duplicate disappeared | `test_disappearing_duplicate_is_published_again` |
+| PB8 | Accept request IDs outside the receiver's u64 range | `test_corrupt_local_file_never_blocks_followers_or_concurrent_arrivals` |
+| PB9 | Delete damaged pending facts | `test_corrupt_local_file_never_blocks_followers_or_concurrent_arrivals` |
+| PB10 | Accept a status other than saved | `test_only_a_matching_positive_commit_receipt_releases_the_event` |
+| PB11 | Stop after quarantining one permanent error | `test_permanent_errors_are_isolated_with_reason_and_do_not_block_followers` |
+| PB12 | Skip file type, owner and access checks | `test_corrupt_local_file_never_blocks_followers_or_concurrent_arrivals` |
+| PB13 | Skip validation of parsed pending metadata | `test_private_spool_and_metadata_are_checked_on_reopen` |

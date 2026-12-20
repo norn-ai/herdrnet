@@ -130,16 +130,13 @@ fn interactive_args<'a>(
     commands: &std::collections::BTreeSet<String>,
 ) -> bool {
     let command = |word: &[u8]| std::str::from_utf8(word).is_ok_and(|s| commands.contains(s));
-    let mut flags = true;
+    // Go can consume a literal -- as the preceding option's value.
+    // Keep checking both modes and subcommands through the end of argv.
     for arg in args {
         // Do not infer flag arity. An unknown option may take a value
         // before a command, and a command-like value is ambiguous too.
         if command(arg) {
             return false;
-        }
-        if arg == b"--" {
-            flags = false;
-            continue;
         }
         let Some(flag) = arg.strip_prefix(b"--").or_else(|| arg.strip_prefix(b"-")) else {
             continue;
@@ -149,9 +146,6 @@ fn interactive_args<'a>(
         let value = parts.next();
         if value.is_some_and(command) {
             return false;
-        }
-        if !flags {
-            continue;
         }
         match name {
             b"p" | b"print" | b"prompt" => return false,
@@ -716,7 +710,7 @@ mod tests {
         assert!(!interactive("--unknown value -print=sample"));
         assert!(interactive("--remote-control --server --model acp-plus"));
         assert!(interactive("--unknown=value ordinary"));
-        assert!(interactive("-- --print"));
+        assert!(!interactive("-- --print"));
         assert!(!interactive("-- --print agentview"));
         assert!(!interactive("--model x --hub=True"));
     }
@@ -755,6 +749,34 @@ mod tests {
     }
 
     #[test]
+    fn agy_double_dash_cannot_hide_noninteractive_modes() {
+        let interactive =
+            |args: &str| interactive_agy(format!("agy\0{}\0", args.replace(' ', "\0")).as_bytes());
+        for arg in [
+            "--log-file -- --print hello",
+            "-i -- --remote-agent",
+            "--model -- -p x",
+            "-- --print",
+            "-- -- --hub=true",
+            "-i help",
+            "--project server",
+            "--add-dir plugins",
+        ] {
+            assert!(!interactive(arg), "{arg}");
+        }
+        for prefix in ["-", "--"] {
+            for mode in ["p", "print", "prompt", "hub", "remote-agent"] {
+                for suffix in ["", "=true"] {
+                    let arg = format!("--future -- {prefix}{mode}{suffix}");
+                    assert!(!interactive(&arg), "{arg}");
+                }
+            }
+        }
+        assert!(interactive("-- --hub=false --remote-agent=0"));
+        assert!(interactive("-- --remote-control -i ordinary"));
+    }
+
+    #[test]
     fn agy_mode_must_be_a_verified_interactive_launch() {
         for argv in [
             b"agy\0".as_slice(),
@@ -762,7 +784,7 @@ mod tests {
             b"agy\0--dangerously-skip-permissions\0--conversation=main\0",
             b"agy\0--unknown\0sample\0--other=value\0--settings={}\0--model=abc\0",
             b"agy\0-i\0sample\0--remote-control\0--print-timeout=3\0",
-            b"agy\0--hub=false\0--remote-agent=0\0--\0--print\0",
+            b"agy\0--hub=false\0--remote-agent=0\0--\0ordinary\0",
         ] {
             assert!(interactive_agy(argv), "{argv:?}");
         }

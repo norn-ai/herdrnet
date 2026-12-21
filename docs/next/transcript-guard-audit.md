@@ -1508,3 +1508,28 @@ transfer. A separate socket test closes the dispatch channel to force
 Settlement adds one further check. Removing the reset of the idle observation
 on suspension failed `stopped_agent_is_not_an_exit` with a retained sample.
 A resumed background job cannot use the foreground pane's status for settlement.
+
+### Per-stream recovery and handoff identity
+
+Five independent omissions failed their controls on Linux. Removing the
+page recovery category failed `read_reports_the_last_sample_even_without_events`.
+Skipping the per-log confirmation and skipping the transition to recovered
+each failed `interrupted_transfer_verifies_each_stream`. Dropping the exit
+reason failed `binding_change_closes_old_stream_once`. Keeping a growing
+complete record deferred failed `slash_exit_and_pane_close_drain_before_binding_changes`.
+Partial records still exercise L18. Restoring a freshly allocated terminal
+ID reproduced a mismatch in `live_handoff_reopens_owned_journal_before_resuming_the_same_turn`
+on the original code.
+
+### Settlement during replacement and exit
+
+Four Linux controls passed. Six independent deletions failed.
+
+| Omission | Test |
+| --- | --- |
+| Close at a background Stop before the next planner reply | `agy_background_report_cannot_replace_foreground_final` |
+| Preserve the original background parent | `agy_background_report_cannot_replace_foreground_final` |
+| Settle evidence at exit | `exit_uses_evidence_before_idle` |
+| Save outstanding inputs separately from a rewound cursor | `rewind_retains_latest_unsettled_inputs` |
+| Publish the aligned prompt IDs | `prompt_ids_follow_native_inputs_across_replay` |
+| Keep the prompt token at native input acceptance | `prompt_ids_follow_native_inputs_across_replay` |

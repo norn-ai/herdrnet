@@ -509,12 +509,25 @@ impl App {
             .and_then(|wait| wait.submission_deadline);
         #[cfg(not(windows))]
         let submit_deadline = None;
-        match self.submit_agent_prompt(
-            resolved.ws_idx,
-            resolved.pane_id,
-            &params.text,
-            submit_deadline,
-        ) {
+        #[cfg(target_os = "linux")]
+        let text = if self
+            .lookup_runtime_sender(resolved.ws_idx, resolved.pane_id)
+            .and_then(|rt| rt.child_pid())
+            .is_some_and(|child| self.journal_tracks(child))
+            && !params.text.starts_with('/')
+        {
+            use sha2::{Digest, Sha256};
+            format!(
+                "[herdr-prompt:{:x}] {}",
+                Sha256::digest(id.as_bytes()),
+                params.text
+            )
+        } else {
+            params.text
+        };
+        #[cfg(not(target_os = "linux"))]
+        let text = params.text;
+        match self.submit_agent_prompt(resolved.ws_idx, resolved.pane_id, &text, submit_deadline) {
             Ok(submission) => Ok((id, submission.agent, submission.completion)),
             Err(err) => Err(err.encode(id, &params.target)),
         }

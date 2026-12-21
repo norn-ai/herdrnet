@@ -141,7 +141,19 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     let should_quit = Arc::new(AtomicBool::new(false));
 
     let mut imports = HashMap::new();
+    let mut ids = std::collections::HashSet::new();
     for (pane, fd) in received.manifest.panes.into_iter().zip(received.fds) {
+        if imports.contains_key(&pane.pane_id)
+            || pane
+                .terminal_id
+                .as_ref()
+                .is_some_and(|id| id.as_str().is_empty() || !ids.insert(id.clone()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid or duplicate handoff identity",
+            ));
+        }
         let pane_id = pane.pane_id;
         imports.insert(
             pane_id,

@@ -442,7 +442,21 @@ impl Active {
     }
 }
 type Takeovers = HashMap<u32, Option<u64>>;
+fn recovery(reason: &str) -> &'static str {
+    match reason {
+        "agent_suspended"
+        | "awaiting_metadata_timeout"
+        | "writer_busy"
+        | "retry_storage"
+        | "checkpoint_changed"
+        | "takeover_pending"
+        | "waiting_for_idle" => "retry",
+        "source_changed" => "new_binding",
+        other => crate::transcript::recovery(other),
+    }
+}
 struct Session {
+    recovered: std::collections::HashSet<String>,
     verified: std::collections::BTreeSet<String>,
     db: Store,
     active: HashMap<String, Active>,
@@ -481,6 +495,7 @@ impl Session {
     }
     fn resume(db: Store, expected: bool) -> Result<Self> {
         let mut s = Self {
+            recovered: Default::default(),
             retirements: db.retirements()?,
             verified: Default::default(),
             db,
@@ -525,6 +540,12 @@ impl Session {
             }
         }
         Ok(())
+    }
+    fn interrupted(&self) -> bool {
+        matches!(
+            self.transfer,
+            Some("handoff_interrupted" | "release_unconfirmed")
+        )
     }
     fn load_page(&mut self) -> Result<()> {
         let Some(cursor) = self.next.as_ref() else {
@@ -622,6 +643,13 @@ impl Session {
                         self.verified.insert(a.identity.cli.clone());
                     }
                 }
+                page["recovery"] = json!(page["paused"].as_str().map(recovery));
+                page["continuity_verified"] = json!(
+                    page["gap_from_byte"].is_null()
+                        && (!self.interrupted()
+                            || self.recovered.contains(&p.log_id)
+                            || self.db.checkpoint(&p.log_id)?.1["closed"] == true)
+                );
                 Ok(page)
             }
             Method::AgentJournalAck(p) => self.db.ack(&p.log_id, &p.reader, p.through),
@@ -729,6 +757,7 @@ impl Session {
             round: self.round,
             writers: Default::default(),
         };
+        let interrupted = self.interrupted();
         let mut states = Vec::new();
         for (log, a) in &mut self.active {
             if a.lane.closed && a.error.is_none() {
@@ -767,6 +796,17 @@ impl Session {
                     }
                     a.step(&mut self.db, log, pane, &sweep)
                 })();
+                if interrupted
+                    && !a.lane.closed
+                    && !a.lane.scan.deferred
+                    && !a.lane.scan.contested
+                    && a.lane.scan.verified_end.is_some()
+                    && a.lane.scan.file.is_some()
+                    && (result.is_ok()
+                        || matches!(result,Err(Failure(reason)) if recovery(reason)=="next_turn"))
+                {
+                    self.recovered.insert(log.clone());
+                }
                 a.error = result.err().map(|e| e.0);
                 a.retry = None;
                 if let Some(reason) = a.error {
@@ -782,15 +822,20 @@ impl Session {
                     }
                     if matches!(
                         reason,
-                        "history_conflict"
-                            | "source_changed"
-                            | "file_truncated"
-                            | "binding_changed"
+                        "history_conflict" | "source_changed" | "file_truncated"
                     ) {
                         if let Err(e) = self.db.mark_gap(log, reason) {
                             a.error = Some(e.0);
                         }
                     }
+                }
+            }
+            if a.error == Some("binding_changed") && !a.lane.closed {
+                if let Err(e) =
+                    a.lane
+                        .close_unread(&mut self.db, log, &a.identity.binding(), "binding_changed")
+                {
+                    a.error = Some(e.0);
                 }
             }
             if !matches!(a.error, Some("awaiting_metadata" | "checking")) {
@@ -813,7 +858,20 @@ impl Session {
                 Some("history_conflict" | "source_changed" | "binding_changed" | "file_truncated")
             )
             .then(|| a.lane.saved["position"].as_u64().unwrap_or(0));
-            states.push(json!({"log_id":log,"cli":a.identity.cli,"session_id":(!a.identity.session.is_empty()).then_some(&a.identity.session),"paused":paused,"elapsed_ms":elapsed.map(|d|d.as_millis()),"gap_from_byte":gap,"position":a.lane.saved["position"],"pending":a.lane.saved["pending"]}));
+            states.push(json!({"log_id":log,"cli":a.identity.cli,"session_id":(!a.identity.session.is_empty()).then_some(&a.identity.session),"paused":paused,"recovery":paused.map(recovery),"continuity_verified":gap.is_none() && (!interrupted || self.recovered.contains(log)),"elapsed_ms":elapsed.map(|d|d.as_millis()),"gap_from_byte":gap,"position":a.lane.saved["position"],"pending":a.lane.saved["pending"]}));
+        }
+        if interrupted
+            && self.next.is_none()
+            && !states.is_empty()
+            && states
+                .iter()
+                .all(|state| state["continuity_verified"] == true)
+        {
+            if let Err(e) = self.db.finish_recovery() {
+                return json!({"error":e.0});
+            }
+            self.transfer = Some("recovered");
+            self.recovered.clear();
         }
         self.active
             .retain(|_, entry| !entry.lane.closed || entry.error.is_some());
@@ -954,6 +1012,7 @@ pub(in crate::app::transcripts) struct Journal {
     notice: Arc<std::sync::OnceLock<&'static str>>,
     panes: Arc<Mutex<Panes>>,
     takeovers: Arc<Mutex<Takeovers>>,
+    tracked: Arc<Mutex<std::collections::HashSet<u32>>>,
     status: Arc<Mutex<Value>>,
     scheduled: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
@@ -1092,6 +1151,7 @@ impl Journal {
         let panes = self.panes.clone();
         let takeovers = self.takeovers.clone();
         let status = self.status.clone();
+        let tracked = self.tracked.clone();
         let scheduled = self.scheduled.clone();
         let notice = self.notice.clone();
         let active = self.active.clone();
@@ -1208,6 +1268,17 @@ impl Journal {
                         continue;
                     }
                 }
+                let publish_targets = |s: &Session| {
+                    let children = s
+                        .active
+                        .values()
+                        .filter(|a| !a.lane.closed)
+                        .map(|a| a.identity.child)
+                        .collect();
+                    if let Ok(mut tracked) = tracked.lock() {
+                        *tracked = children;
+                    }
+                };
                 match job {
                     Work::Notice(_) => continue,
                     Work::Release(_) => break,
@@ -1218,6 +1289,7 @@ impl Journal {
                         let info = s.poll(&snapshot);
                         let gates = s.takeovers();
                         *takeovers.lock().unwrap() = gates;
+                        publish_targets(s);
                         if let Ok(mut state) = status.lock() {
                             *state = info
                         }
@@ -1238,6 +1310,7 @@ impl Journal {
                         if opening && result.is_ok() {
                             let gates = s.takeovers();
                             *takeovers.lock().unwrap() = gates;
+                            publish_targets(s);
                         }
                         if let Ok(mut status) = status.lock() {
                             if retiring && result.is_ok() {
@@ -1341,6 +1414,13 @@ impl App {
         j.expected = id;
         j.transfer_error = issue;
         self
+    }
+    pub(crate) fn journal_tracks(&self, child: u32) -> bool {
+        self.transcripts
+            .journal
+            .tracked
+            .lock()
+            .is_ok_and(|s| s.contains(&child))
     }
     pub(crate) fn start_journal(&mut self) {
         self.transcripts
@@ -1546,6 +1626,7 @@ exit 0"#,
                     )
                     .unwrap();
                 let reported = close == "exit observed";
+                let sampled = s.active[&log].lane.scan.checked_round.unwrap();
                 if !reported && !successor && close != "stopped" {
                     fs::OpenOptions::new()
                         .append(true)
@@ -1553,7 +1634,7 @@ exit 0"#,
                         .unwrap()
                         .write_all(lines(&rows[1..]).as_bytes())
                         .unwrap();
-                    // Capture the verified boundary while the writer still owns the file.
+                    // File growth before /exit can occur in the same conflict sweep.
                     s.active
                         .get_mut(&log)
                         .unwrap()
@@ -1569,7 +1650,7 @@ exit 0"#,
                             ),
                             true,
                             false,
-                            &Sweep::new(Instant::now()),
+                            &Sweep::new(sampled),
                         )
                         .unwrap();
                 }
@@ -1880,6 +1961,14 @@ exit 0"#,
     fn duplicate_process_registration_is_rejected() {
         resumption("duplicate");
     }
+    #[test]
+    fn binding_change_closes_old_stream_once() {
+        resumption("change");
+    }
+    #[test]
+    fn interrupted_transfer_verifies_each_stream() {
+        resumption("transfer");
+    }
     fn resumption(mode: &str) {
         platform::AgyHelp::with_foreground_agy(std::thread::current().name().unwrap(), || {
             let home = std::env::home_dir().unwrap();
@@ -1912,6 +2001,52 @@ exit 0"#,
                 s.poll(&Panes::from([("pane".into(), p.clone())]));
             };
             poll(&mut s, &p);
+            if mode == "change" {
+                p.epoch += 1;
+                poll(&mut s, &p);
+                drop(s);
+                let mut s = Session::open(&home.join("journal")).unwrap();
+                poll(&mut s, &p);
+                let page = s.db.read(&log, "reader", None).unwrap();
+                let events = page["events"].as_array().unwrap();
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e["event"]["type"] == "exited")
+                        .count(),
+                    1,
+                    "{page}"
+                );
+                let exit = &events.last().unwrap()["event"];
+                assert_eq!(exit["reason"], "binding_changed");
+                assert_eq!(exit["turn_id"], "0");
+                return;
+            }
+            if mode == "transfer" {
+                for expected in [false, true] {
+                    if !expected {
+                        s.db.mark_transfer().unwrap();
+                    }
+                    drop(s);
+                    s = Session::resume(Store::open(&home.join("journal")).unwrap(), expected)
+                        .unwrap();
+                    let read = || {
+                        serde_json::from_value::<Request>(json!({"method":"agent.events","id":"q","params":{"log_id":log,"reader":"reader"}})).unwrap().method
+                    };
+                    assert_eq!(
+                        s.api(read(), &Panes::new()).unwrap()["continuity_verified"],
+                        false
+                    );
+                    let state = s.poll(&Panes::from([("pane".into(), p.clone())]));
+                    assert_eq!(state["streams"][0]["continuity_verified"], true, "{state}");
+                    assert_eq!(
+                        s.api(read(), &Panes::new()).unwrap()["continuity_verified"],
+                        true
+                    );
+                    assert_eq!(state["transfer"], "recovered");
+                }
+                return;
+            }
             if mode == "duplicate" {
                 let open = Method::AgentJournalOpen(crate::api::schema::JournalOpen {
                     target: "pane".into(),
@@ -3814,6 +3949,10 @@ mod recovery_tests {
             .method
         };
         for reason in [
+            "missing_block",
+            "missing_identity",
+            "unknown_phase",
+            "agent_suspended",
             "waiting_for_clean_turn",
             "invalid_record",
             "session_mismatch",
@@ -3828,6 +3967,18 @@ mod recovery_tests {
             let page = s.api(read(), &Panes::new()).unwrap();
             assert_eq!(page["events"], json!([]));
             assert_eq!(page["paused"], info["streams"][0]["paused"]);
+            assert_eq!(page["recovery"], info["streams"][0]["recovery"]);
+            assert_eq!(
+                page["recovery"],
+                match reason {
+                    "missing_block"
+                    | "missing_identity"
+                    | "unknown_phase"
+                    | "waiting_for_clean_turn" => "next_turn",
+                    "agent_suspended" | "awaiting_metadata" => "retry",
+                    _ => "new_binding",
+                }
+            );
             assert_eq!(
                 page["paused"],
                 if reason == "awaiting_metadata" {
@@ -4097,7 +4248,11 @@ assert not list(box.root.glob("*.json"))
         let page = s.db.read(&log, "reader", None).unwrap();
         assert_eq!(page["gap_from_byte"], 47);
         assert_eq!(page["paused"], "binding_changed");
-        assert_eq!(page["events"], json!([]));
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+        let exit = &page["events"][0]["event"];
+        assert_eq!(exit["type"], "exited");
+        assert_eq!(exit["reason"], "binding_changed");
+        assert_eq!(exit["gap_from_byte"], 47);
         assert_eq!(s.db.import_epoch(&id), Ok(None));
     }
     #[test]

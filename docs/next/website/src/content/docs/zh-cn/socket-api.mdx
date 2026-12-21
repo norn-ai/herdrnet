@@ -675,6 +675,10 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 挂起时的 `agent_suspended` 状态跨重启和交接保留。进程在前台或后台恢复后，核验进程、会话和文件归属，再继续读取原日志。前台恢复后，匹配的权限请求可在下一次采样前到达。请复用原 `instance` 和读者。同一进程和会话另用新实例打开会返回 `instance_conflict`，防止重复发布。
 
+`agent.events` 的 `result.stream.recovery` 与 `paused` 同级，`journal.streams[]` 返回相同字段。`null` 表示未暂停，`next_turn` 允许用新输入解除隔离，`retry` 表示等下一次采样，`new_binding` 需要重新绑定或人工处理。仍需通过正常提交检查。遇到 `handoff_interrupted` 或 `release_unconfirmed` 时，逐流检查布尔值 `continuity_verified`。活跃流核验归属和检查点后可独立继续读取。缺口仍需核对。加载完成且各流核验通过后，`journal.transfer` 变为 `recovered`。即使读取页暂停也要处理终止事件。
+
+存活期间绑定改变会以唯一的 `exited` 关闭旧流，携带 `reason="binding_changed"`、`drain_complete=false` 和 `gap_from_byte`，进程可能仍在运行。文件增长会在当前检查周期内重新核验归属。热交接清单的 `panes[].terminal_id` 保留原 PTY 的 `agent.get` 返回值 `result.agent.terminal_id`。冷恢复或更换 PTY 时分配新 ID。
+
 `agent.events` 即使返回空页，也包含 `result.stream.paused`。它是字符串或 `null`，与 `journal.streams[].paused` 使用同一次采样，包括 `waiting_for_clean_turn`、`invalid_record`、`oversized_record` 和 `session_mismatch`。单次请求的 `journal_gap` 或 `source_conflict` 不会设置全局 `journal.error`。持久流中的 Codex 轮次被隔离时，只发一次 `turn.ended`，带 `reason="unconfirmed"`、`evidence="isolated"` 和该轮的 `inputs`。尚无会话记录读取器时退出，`source_id=["exit",session]`，事件没有 `session_id`，带 `drain_complete=false` 和 `gap_from_byte`。
 
 重启后，仍处于隔离状态的读取器报告 `waiting_for_clean_turn`，直到出现新的有效输入。诊断详情不会持久化。
@@ -720,9 +724,13 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 第 2 代持久日志可用时，交互式 Claude 和 agy 声明 `complete="status"`、`final="turn.ended.final"`、`continuation="turn.started.continues_turn_id"`、`background="turn.ended.background_pending"` 和 `end_reasons=["completed","cancelled","unconfirmed"]`，省略 `complete_paused`。已核验的正文立即作为进展发布。
 
-`evidence="status_idle"` 要求两次采样的空闲状态、会话、轮次和已验证的文件末尾一致。待答请求、半行、未读字节或读取失败会阻止确认。Claude 核对 `end_turn` 和同一记录链上允许结束的 Stop 摘要。agy 使用官方 Stop 核对无工具调用的回答，包括带截断标记的回答。后台工作本身不阻止结算。`background_pending` 为真时，后面可能还有工作。续写轮以 `inputs=[]` 开始，`turn.started` 和 `turn.ended` 通过 `continues_turn_id` 引用原轮。Claude 在出现完成或取消证据前收到的排队输入、agy 在工具步骤中收到的输入可并入续写轮。后续回复带同一 `turn_id` 和已并入的输入，例如 `inputs=["joined"]`。轮末结算这些输入。
+`evidence="status_idle"` 要求两次采样的空闲状态、会话、轮次和已验证的文件末尾一致。待答请求、半行、未读字节或读取失败会阻止确认。Claude 核对 `end_turn` 和同一记录链上允许结束的 Stop 摘要。agy 使用官方 Stop 核对无工具调用的回答，包括带截断标记的回答。agy 后台命令可能让屏幕保持工作状态。后台 Stop 后的新规划回复开启续写轮，原轮以原回答为最终回复（`evidence="background_stop"`）。`background_pending` 为真时，后面可能还有工作。续写轮以 `inputs=[]` 开始，`turn.started` 和 `turn.ended` 通过 `continues_turn_id` 引用原轮。Claude 在出现完成或取消证据前收到的排队输入、agy 在工具步骤中收到的输入可并入续写轮。后续回复带同一 `turn_id` 和已并入的输入，例如 `inputs=["joined"]`。轮末结算这些输入。
 
-`exited` 终止该进程全部未结算输入。可选的 `inputs` 仅涵盖 Claude 或 agy 尚未结束的轮次。Codex 退出或 `turn_id=null` 时，即使没有列表，也要按进程核对全部未结算输入。
+退出时，已有完成或取消证据的轮次先发布 `turn.ended`（`evidence="exit"`），再发布 `exited`。后者只终止未结算输入，包括 Codex 的未结束轮次。绑定变化结束旧流时采用同一规则。
+
+在已登记持久日志的终端上，每次 `agent.prompt` 使用唯一的顶层请求 `id`。服务端给普通对话文本加上可见前缀 `[herdr-prompt:HEX] `，HEX 是请求 ID 的 UTF-8 字节的 SHA-256 小写十六进制摘要。该前缀保留给 API，斜杠命令原样提交。`turn.started`、`turn.ended` 和 `exited` 含 `inputs` 时，同时带有等长数组 `prompt_ids`。第 i 项是 `inputs[i]` 对应的请求摘要，未标记的终端输入为 `null`。按原生输入 ID 去重。空续写轮以两个空数组开始。原生记录必须保留标记。日志不复制输入正文。
+
+使用 `agent.control` 且 `params.operation="agent.prompt"` 时，用最外层请求 `id` 计算相同的摘要。热交接后沿用原 `params.terminal_id`。实例条件不符时返回 `instance_mismatch`，不向终端写入。接管时 `waiting_for_idle` 对应 `recovery="retry"`。交接中断时在提交前检查 `continuity_verified`。即使存在缺口，也要继续处理流中的终止事件。
 
 Claude 在确认完成前写入的排队输入并入当前轮，确认完成后写入的另起一轮。新一轮可以用 `evidence="next_input"` 结束上一轮。中断记录或模型取消步骤可证明取消。无法证明完成或取消时，上一轮以 `unconfirmed` 结束。隔离记录时也会用 `evidence="isolated"` 结束未决轮次。`cancelled` 和 `unconfirmed` 的 `final` 均为 null。Claude 或 agy 进程退出时，若仍有未结算的轮次，日志会在已验证的回复之后发布一次 `exited`，终止其 `turn_id` 对应的全部未决 `inputs`。
 

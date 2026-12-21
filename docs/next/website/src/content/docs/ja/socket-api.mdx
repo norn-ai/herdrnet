@@ -663,6 +663,8 @@ Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世�
 
 `agent.events` は空のページでも `result.stream.paused` を返します。この文字列または `null` は `journal.streams[].paused` と同じ観測値で、`waiting_for_clean_turn`、`invalid_record`、`oversized_record`、`session_mismatch` も含みます。個別の要求の `journal_gap` や `source_conflict` は全体の `journal.error` に反映されません。永続ログで Codex の進行中のターンを隔離すると、`reason="unconfirmed"`、`evidence="isolated"` とその `inputs` を持つ `turn.ended` が一度だけ発行されます。読み取り開始前の終了は `source_id=["exit",session]` で、イベントに `session_id` はなく、`drain_complete=false` と `gap_from_byte` を含みます。
 
+再起動後も隔離中のリーダーは新しい有効な入力まで `waiting_for_clean_turn` を報告します。診断の詳細は保存されません。
+
 `super_journal_requires_review` は手動確認が必要なことを示し、書き込みロックの連続競合時間をリセットします。ポーリングとリクエストは同じ再試行間隔を使います。データベースとロールバックジャーナルに変更がなければ拒否結果を再利用し、外部の super-journal は開きません。修復後は自動的に再試行します。
 
 送信側は明示的に拒否されたイベントを隔離して保持し、後続の送信を続けます。待機操作のリクエスト ID がなければ `invalid_fact` と処置 `rejected` が返ります。旧版の `invalid_request` は応答 ID が一致し処置が正確に `rejected` の場合だけ個別の拒否として扱います。プロトコルエラー、`unsupported_ingest_version`、サービス停止時は受領確認の再試行枠を消費せずキュー全体を停止します。

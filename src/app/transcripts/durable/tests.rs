@@ -28,6 +28,28 @@ fn codex_isolation_terminates_the_open_turn_only_once() {
     }
 }
 
+#[test]
+fn restored_isolation_stays_visible_without_diagnostic_history() {
+    for cli in ["agy", "claude", "codex"] {
+        let mut r = Reader::new(cli, "main", 0);
+        let bytes = if cli == "codex" {
+            lines(&crate::transcript::tests::codex())
+        } else {
+            lines(&candidate_rows(cli))
+        };
+        r.resume_after_conflict(0, bytes.len() as u64);
+        r.poll(std::io::Cursor::new(&bytes), false, false);
+        assert_eq!(r.readiness(), Some("waiting_for_clean_turn"));
+        let mut restored: Reader = serde_json::from_value(json!(r)).unwrap();
+        restored.poll(std::io::Cursor::new(&bytes), false, false);
+        assert_eq!(
+            restored.readiness(),
+            Some("waiting_for_clean_turn"),
+            "{cli}"
+        );
+    }
+}
+
 fn fixture() -> (std::path::PathBuf, Store, String) {
     let path = std::env::temp_dir().join(generation());
     let mut db = Store::open(&path).unwrap();

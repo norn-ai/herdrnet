@@ -1009,6 +1009,8 @@ On process exit, the durable stream drains only the prefix verified while the or
 
 `agent.events` returns `result.stream.paused` even on empty pages. This nullable string reports the stream pause sampled for `journal.streams[].paused`, including `waiting_for_clean_turn`, `invalid_record`, `oversized_record` and `session_mismatch`. A request error such as `journal_gap` or `source_conflict` does not set the journal-wide `journal.error`. In a durable Codex stream, isolation closes an open turn once with `turn.ended`, `reason="unconfirmed"`, `evidence="isolated"` and its `inputs`. An exit without a transcript reader has `source_id=["exit",session]`, no `event.session_id`, `drain_complete=false` and `gap_from_byte`.
 
+After a restart, a reader still in isolation reports `waiting_for_clean_turn` until a clean input starts. Diagnostic details are not persisted.
+
 `super_journal_requires_review` requires operator review and resets the continuous writer contention timer. Polls and calls share the opening backoff. The worker remembers a refusal for unchanged database and rollback journal files and never opens the external super-journal. After repair, polling retries automatically.
 
 The sender retains a rejected fact in quarantine and continues with later facts. A missing request ID on a waiting operation returns `invalid_fact` with disposition `rejected`. For an older journal, only a matching request ID and the exact `rejected` disposition make `invalid_request` a per-fact refusal. Protocol errors, `unsupported_ingest_version` and server outages pause the queue without consuming the receipt budget.

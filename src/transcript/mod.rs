@@ -191,7 +191,7 @@ impl Reader {
                 self.evidence.before_tool.clear();
             }
         } else if self.isolating {
-            self.paused = self.issues.last_reason;
+            self.paused = self.issues.last_reason.or(Some("waiting_for_clean_turn"));
         }
     }
 

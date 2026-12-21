@@ -1407,3 +1407,4 @@ Each pre-fix control failed with the listed behavior and passed after correction
 | IS2 | Preserve the pause during a deferred writer check | `deferred_checks_keep_the_last_pause` |
 | IS3 | Keep request errors out of journal capability state | `a_broken_receipt_does_not_disable_other_logs` |
 | IS4 | Terminate a Codex turn before dropping its isolated inputs | `codex_isolation_terminates_the_open_turn_only_once` |
+| IS5 | Restore the isolation pause when transient diagnostics have been discarded | `restored_isolation_stays_visible_without_diagnostic_history` |

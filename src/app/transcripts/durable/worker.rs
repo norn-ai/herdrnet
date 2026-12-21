@@ -1962,6 +1962,16 @@ exit 0"#,
         assert_eq!(s.poll(&panes)["streams"][0]["paused"], "waiting_for_idle");
         let idle = |panes: &mut Panes| panes.get_mut("pane").unwrap().status.idle = Some(2);
         idle(&mut panes);
+        // Even if the last foreground session and idle proof are still visible,
+        // the background job cannot accept input on this terminal.
+        panes.get_mut("pane").unwrap().exited = true;
+        for _ in 0..2 {
+            s.poll(&panes);
+            assert_eq!(read(&mut s)["paused"], "waiting_for_idle");
+            assert_eq!(s.takeovers()[&std::process::id()], None);
+        }
+        panes.get_mut("pane").unwrap().exited = false;
+
         s.poll(&panes);
         assert_eq!(read(&mut s)["paused"], "waiting_for_idle");
         drop(s);
@@ -2443,10 +2453,37 @@ exit 0"#,
             let mut s = Session::open(&root).unwrap();
             s.poll(&panes);
             let page = s.db.read(log, "r", None).unwrap();
+            if case == "new" {
+                let p = panes.get_mut("pane").unwrap();
+                p.exited = true;
+                p.session = None;
+                let state = s.poll(&panes);
+                assert!(state["streams"][0]["paused"].is_null(), "{state}");
+                let p = panes.get_mut("pane").unwrap();
+                p.exited = false;
+                p.session = Some("main".into());
+                s.poll(&panes);
+            }
             if !matches!(case, "new" | "resumed") {
                 assert_eq!(page["paused"], "history_conflict", "{case}");
                 assert_eq!(page["last_seq"], 0);
                 assert_eq!(page["gap_from_byte"], 0);
+                if case == "existing" {
+                    let Method::AgentJournalOpen(mut next) = open(JournalStart::Process) else {
+                        unreachable!()
+                    };
+                    next.instance = "replacement".into();
+                    next.session_id = Some("main".into());
+                    let result = s.api(Method::AgentJournalOpen(next), &panes).unwrap();
+                    s.poll(&panes);
+                    assert!(
+                        s.db.read(result["log_id"].as_str().unwrap(), "r", None)
+                            .unwrap()["last_seq"]
+                            .as_u64()
+                            .unwrap()
+                            > 0
+                    );
+                }
             } else {
                 assert_eq!(page["last_seq"], 5, "{page}");
                 let Method::AgentJournalOpen(mut explicit) = open(JournalStart::Process) else {

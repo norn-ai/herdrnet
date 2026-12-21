@@ -1555,3 +1555,16 @@ Using foreground status during background execution failed
 `bg_keeps_reading_the_original_owner` with exit 101. The fixture supplies
 matching reply proof and two idle polls from the unrelated foreground job.
 The original guard passed and kept the native stream readable.
+
+### Fresh registration and takeover
+
+Two independent substitutions failed with exit 101. The unchanged code
+passed both tests with the same isolated PTY fixtures.
+
+| Change | Detecting test |
+| --- | --- |
+| Require a foreground session report for an already bound background process | `fresh_binding_preserves_boundary_across_restart` |
+| Use the pane idle sample instead of the verified lane status for takeover | `takeover_signals_idle_without_publishing_the_old_turn` |
+
+The fresh fixture also reopens a permanent history conflict using an
+explicit session and verifies that the replacement publishes the transcript.

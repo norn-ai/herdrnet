@@ -1479,3 +1479,5 @@ Each pre-fix control failed with the listed behavior and passed after correction
 | IS16 | Include the state sequence in the worker's sample pair | `takeover_signals_idle_without_publishing_the_old_turn` |
 
 On 6B, seven unmodified controls passed. All 16 single changes failed their respective tests in separate processes. IS5 was also exercised through the takeover restart fixture. The test-only switches were removed before CI.
+
+IS17. Returning `rejected` for unresolved ownership failed both `pending_ownership_retries_until_a_verified_scan` and `python_sender_distinguishes_a_rejected_fact_from_a_busy_journal`. The Python sender quarantined a valid pending fact.

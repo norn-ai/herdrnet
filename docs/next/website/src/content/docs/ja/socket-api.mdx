@@ -685,6 +685,8 @@ Claude、Codex、agy ごとに `integrations[cli].ready` を確認します。�
 
 送信側は明示的に拒否されたイベントを隔離して保持し、後続の送信を続けます。待機操作のリクエスト ID がなければ `invalid_fact` と処置 `rejected` が返ります。旧版の `invalid_request` は応答 ID が一致し処置が正確に `rejected` の場合だけ個別の拒否として扱います。プロトコルエラー、`unsupported_ingest_version`、サービス停止時は受領確認の再試行枠を消費せずキュー全体を停止します。
 
+`agent.ingest` の `ownership_unverified` と `message="retry"` では事実を保留し、セッション識別、最初の読み取り成功または一時停止の解除後に同じ ID で再試行します。セッションの不一致が確定すると `invalid_source` と `message="rejected"` を返します。
+
 起動時の `journal_checking` では永続化機能は無効です。ディレクトリがない場合の `journal_not_open` では最初の `agent.events.open` が可能です。既存のディレクトリにデータベースがなければ `journal_missing` を返します。50 ミリ秒以内の解放確認は `journal.release=confirmed`、要求がキューで処理待ちの場合は `pending` です。後者で記録がなくても排他ロック取得と ID 照合に成功すれば `journal.transfer=recovered` となり、手動対応は不要です。解放失敗は `failed`、通知の欠落は `unknown` です。
 
 進捗を確認してから `confirm=true` を指定してください。省略すると `invalid_request`、false では `confirmation_required` を返します。取り消しはできません。同じユーザーのローカルクライアントを引き続き信頼します。登録解除のたびにログを記録し、`journal.recent_retirements` に最新 32 件の接続元の `uid` と `pid`、Unix 時刻（ミリ秒）`at_ms`、`log_id`、`reader`、`through`、新しい下限 `floor`、回収イベント数 `reclaimed` を保持します。

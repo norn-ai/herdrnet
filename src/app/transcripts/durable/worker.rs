@@ -623,6 +623,9 @@ impl Session {
                     .get_mut(&p.log_id)
                     .ok_or(Failure("unknown_log"))?;
                 let i = &active.identity;
+                if !i.session.is_empty() && p.session_id != i.session {
+                    return Err(Failure("invalid_source"));
+                }
                 if i.session.is_empty()
                     || (i.fresh.is_some() && (active.lane.rev == 0 || active.error.is_some()))
                 {
@@ -667,7 +670,8 @@ impl Session {
                 action: JournalAction::RequestOpen,
             };
             match self.api(Method::AgentIngest(request), panes) {
-                Ok(_) | Err(Failure("source_conflict" | "journal_gap")) => {}
+                Ok(_)
+                | Err(Failure("source_conflict" | "journal_gap" | "ownership_unverified")) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -916,7 +920,11 @@ fn respond(tx: Reply, id: String, result: Result<Value>) {
             id,
             reason,
             match reason {
-                "writer_busy" | "retry_storage" | "journal_busy" | "checkpoint_changed" => "retry",
+                "writer_busy"
+                | "retry_storage"
+                | "journal_busy"
+                | "checkpoint_changed"
+                | "ownership_unverified" => "retry",
                 "source_conflict" => "review",
                 "unknown_log" => "register",
                 "writer_lock_stalled"
@@ -3681,6 +3689,62 @@ mod recovery_tests {
     }
 
     #[test]
+    fn pending_ownership_retries_until_a_verified_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::open(&dir.path().join("db")).unwrap();
+        let log = s.db.register("instance", "r", &identity()).unwrap()["log_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        s.load(&log, identity()).unwrap();
+        let fact = |session: &str| {
+            Method::AgentIngest(Ingest {
+                version: 1,
+                log_id: log.clone(),
+                session_id: session.into(),
+                id: "id".into(),
+                turn_id: "turn".into(),
+                action: JournalAction::Completed,
+                request_id: None,
+            })
+        };
+        for (name, rev, error) in [
+            ("", 0, None),
+            ("main", 0, None),
+            ("main", 1, Some("awaiting_records")),
+            ("main", 1, Some("agent_suspended")),
+        ] {
+            let a = s.active.get_mut(&log).unwrap();
+            a.identity.fresh = Some(Boundary {
+                at: std::time::SystemTime::now(),
+                prefix: None,
+            });
+            a.identity.session = name.into();
+            a.lane.rev = rev;
+            a.error = error;
+            let (tx, rx) = mpsc::channel();
+            respond(tx, "q".into(), s.api(fact("main"), &Panes::new()));
+            let resp: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+            assert_eq!(
+                resp["error"],
+                json!({"code":"ownership_unverified","message":"retry"})
+            );
+            if !name.is_empty() {
+                assert_eq!(
+                    s.api(fact("foreign"), &Panes::new()),
+                    Err(Failure("invalid_source"))
+                );
+            }
+        }
+        assert_eq!(s.db.read(&log, "r", None).unwrap()["last_seq"], 0);
+        s.active.get_mut(&log).unwrap().error = None;
+        for _ in 0..2 {
+            assert_eq!(s.api(fact("main"), &Panes::new()).unwrap()["seq"], 1);
+        }
+        assert_eq!(s.db.read(&log, "r", None).unwrap()["last_seq"], 1);
+    }
+
+    #[test]
     fn python_sender_distinguishes_a_rejected_fact_from_a_busy_journal() {
         use std::{
             io::{BufRead, BufReader, Write},
@@ -3712,6 +3776,9 @@ from scripts import agent_event_sender as sender
 box=sender.Outbox(sys.argv[2],sys.argv[1])
 fact=dict(log_id=sys.argv[3],session_id="main",turn_id="turn",id="fact",action="completed")
 box.put(fact)
+assert not box.flush(timeout=5)
+assert len(list(box.root.glob("*.json")))==1
+assert not list(box.root.glob("*.quarantine"))
 assert not box.flush(timeout=5)
 assert len(list(box.root.glob("*.json")))==1
 assert not list(box.root.glob("*.quarantine"))
@@ -3748,7 +3815,20 @@ assert not list(box.root.glob("*.json"))
             BufReader::new(&stream).read_line(&mut line).unwrap();
             let req: Request = serde_json::from_str(&line).unwrap();
             let (tx, rx) = mpsc::channel();
+            if count == 1 {
+                session
+                    .active
+                    .get_mut(&log)
+                    .unwrap()
+                    .identity
+                    .session
+                    .clear();
+            }
             let result = session.api(req.method, &Panes::new());
+            if count == 1 {
+                assert_eq!(result, Err(Failure("ownership_unverified")));
+                session.active.get_mut(&log).unwrap().identity.session = "main".into();
+            }
             if count == 0 {
                 assert_eq!(result, Err(Failure("writer_busy")));
                 lock.execute_batch("ROLLBACK").unwrap();
@@ -3758,7 +3838,7 @@ assert not list(box.root.glob("*.json"))
             count += 1;
         }
         assert!(client.wait().unwrap().success());
-        assert_eq!(count, 4);
+        assert_eq!(count, 5);
         assert_eq!(
             session.db.read(&log, "reader", None).unwrap()["last_seq"],
             1

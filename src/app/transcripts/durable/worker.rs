@@ -109,11 +109,8 @@ impl Active {
         {
             return self.lane.retire(db, log, &b, sweep);
         }
-        if let Some(p) = pane {
-            if p.epoch != i.epoch || p.session.as_ref().is_some_and(|s| s != &i.session) {
-                return Err(Failure("binding_changed"));
-            }
-        }
+        // /exit can clear the binding and advance the epoch in the same
+        // sample. Drain the original stream before checking a live binding.
         if self.lane.retiring.is_some()
             || pane.is_some_and(|p| p.exited)
             || boot()? != i.boot
@@ -121,6 +118,11 @@ impl Active {
             || platform::journal_birth(i.pid) != Some(i.start_ticks)
         {
             return self.lane.retire(db, log, &b, sweep);
+        }
+        if let Some(p) = pane {
+            if p.epoch != i.epoch || p.session.as_ref().is_some_and(|s| s != &i.session) {
+                return Err(Failure("binding_changed"));
+            }
         }
         if i.start == JournalStart::Takeover && self.lane.rev == 0 {
             return Err(Failure("takeover_pending"));
@@ -1024,6 +1026,141 @@ mod tests {
     use super::*;
     use crate::transcript::tests::{candidate_rows, lines};
     use std::fs;
+
+    #[test]
+    fn slash_exit_and_pane_close_drain_before_binding_changes() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let Some(home) = crate::app::transcripts::tests::isolated_home() else {
+            return;
+        };
+        let presence = home.join(".gemini/antigravity-cli/presence");
+        fs::create_dir_all(&presence).unwrap();
+        fs::File::create(presence.join("main.lock")).unwrap();
+        for cli in ["claude", "agy"] {
+            for close in ["pane close", "/exit", "exit observed"] {
+                let mut s = Session::open(&home.join(generation())).unwrap();
+                let mut agent = Command::new("/bin/sh")
+                    .args(["-c", r#"read -r line && test "$line" = /exit"#])
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let pid = agent.id();
+                let child = if close == "pane close" {
+                    pid
+                } else {
+                    std::process::id()
+                };
+                let identity = Identity {
+                    child,
+                    born: platform::journal_birth(child).unwrap(),
+                    pid,
+                    start_ticks: platform::journal_birth(pid).unwrap(),
+                    boot: boot().unwrap(),
+                    epoch: 1,
+                    cli: cli.into(),
+                    session: "main".into(),
+                    start: JournalStart::Process,
+                };
+                let value = serde_json::to_value(&identity).unwrap();
+                let log = s.db.register("instance", "reader", &value).unwrap()["log_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                s.load(&log, value).unwrap();
+                let rows = candidate_rows(cli);
+                let path = home.join("transcript");
+                fs::write(&path, lines(&rows[..1])).unwrap();
+                let file = fs::File::open(&path).unwrap();
+                let meta = file.metadata().unwrap();
+                let owner = TranscriptOwner {
+                    pid,
+                    born: identity.start_ticks,
+                    device: meta.dev(),
+                    inode: meta.ino(),
+                    since: 0,
+                };
+                s.active
+                    .get_mut(&log)
+                    .unwrap()
+                    .lane
+                    .page(
+                        &mut s.db,
+                        &log,
+                        &identity.binding(),
+                        (owner, file, meta.len()),
+                        true,
+                        false,
+                        &Sweep::new(Instant::now()),
+                    )
+                    .unwrap();
+                let reported = close == "exit observed";
+                // Leave one input unsettled. In the other cases only the exit
+                // drain can see the final reply.
+                if !reported {
+                    fs::OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .unwrap()
+                        .write_all(lines(&rows[1..]).as_bytes())
+                        .unwrap();
+                }
+                let mut panes = Panes::new();
+                if close == "pane close" {
+                    agent.kill().unwrap();
+                } else {
+                    agent.stdin.take().unwrap().write_all(b"/exit\n").unwrap();
+                    panes.insert(
+                        "shell".into(),
+                        Pane {
+                            child,
+                            epoch: 2,
+                            session: None,
+                            cli: None,
+                            exited: reported,
+                            held: false,
+                            waiting: HashMap::new(),
+                            imported_without_epoch: false,
+                        },
+                    );
+                }
+                // The terminal can report exit before the PID disappears from /proc.
+                if reported {
+                    s.poll(&panes);
+                }
+                let status = agent.wait().unwrap();
+                if reported {
+                    assert!(!s.active.contains_key(&log));
+                }
+                assert_eq!(status.success(), close != "pane close");
+                s.poll(&panes);
+                s.poll(&panes);
+                let page = s.db.read(&log, "reader", None).unwrap();
+                let events = page["events"].as_array().unwrap();
+                assert!(page["paused"].is_null(), "{cli} {close}: {page}");
+                let (exit, prefix) = events.split_last().unwrap();
+                if reported {
+                    assert!(prefix.is_empty());
+                    assert_eq!(
+                        exit["event"]["turn_id"],
+                        if cli == "claude" { "input" } else { "0" }
+                    );
+                } else {
+                    assert!(
+                        prefix.iter().any(|e| e["event"]["text"] == "Choose?"),
+                        "{cli} {close}: {page}"
+                    );
+                }
+                assert!(prefix.iter().all(|e| e["event"]["type"] != "exited"));
+                assert_eq!(exit["event"]["type"], "exited");
+                assert_eq!(exit["event"]["drain_complete"], true);
+                assert!(exit["event"]["drain_error"].is_null());
+                assert!(!s.active.contains_key(&log));
+            }
+        }
+    }
 
     #[test]
     fn managed_pty_recovers_offline_and_reopens_exclusively() {
@@ -2434,7 +2571,15 @@ mod recovery_tests {
     fn imported_epoch_requires_one_exact_live_binding() {
         let root = tempfile::tempdir().unwrap();
         let mut s = Session::open(&root.path().join("db")).unwrap();
-        let v = identity();
+        // An ordinary epoch mismatch requires a still-live process.
+        let pid = std::process::id();
+        let born = platform::journal_birth(pid).unwrap();
+        let mut v = identity();
+        v["child"] = json!(pid);
+        v["born"] = json!(born);
+        v["pid"] = json!(pid);
+        v["start_ticks"] = json!(born);
+        v["boot"] = json!(boot().unwrap());
         let id: Identity = serde_json::from_value(v.clone()).unwrap();
         let log = s.db.register("first", "reader", &v).unwrap()["log_id"]
             .as_str()
@@ -2442,10 +2587,10 @@ mod recovery_tests {
             .to_string();
         assert_eq!(s.db.import_epoch(&id), Ok(Some(1)));
         for (key, value) in [
-            ("child", json!(2)),
-            ("born", json!(2)),
-            ("pid", json!(2)),
-            ("start_ticks", json!(2)),
+            ("child", json!(pid + 1)),
+            ("born", json!(born + 1)),
+            ("pid", json!(pid + 1)),
+            ("start_ticks", json!(born + 1)),
             ("boot", json!("other")),
             ("cli", json!("agy")),
             ("session", json!("other")),
@@ -2471,7 +2616,7 @@ mod recovery_tests {
         s.load(&log, v).unwrap();
         let mut pane = Pane {
             imported_without_epoch: true,
-            child: 1,
+            child: pid,
             epoch: 7,
             cli: Some("codex".into()),
             session: None,

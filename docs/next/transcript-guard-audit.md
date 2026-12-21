@@ -1258,3 +1258,22 @@ The following 21 Linux mutations exclude the corrected RV19 experiment. Each row
 CF1 produced 2,870 differences in 9,696 comparisons. The fixed preview matched the Unix pager on every case. The matrix crosses eight page sizes, four initial lengths, three record sequences and 101 cuts of the last record. It includes a main file ending 17 bytes into a page, torn pages and repeated page numbers. SQLite issues page-aligned truncations during this playback. The arbitrary byte boundary inside a replayed page is exercised directly through xTruncate and View reads by `holes_and_truncated_replay_pages_match_a_real_file`. The production-path test `short_hot_identity_rejection_preserves_every_file` also lost the journal under CF1. Two additional super-journal cases verify the different Unix decisions and the preview's refusal to follow either external path.
 
 CF2 returned `journal_missing` to the successor. With the guard present a real foreground PTY binding receives a log ID. CF3 through CF6 reached quarantine on attempt eight. CF7 exhausted a four-response fixture on the fifth RPC, before any real sleep. The intact sender spends one request on an invalid receipt and three on transient failures with one- and two-second delays.
+
+## Exit and binding changes in the same poll
+
+A foreground agent can exit while its shell remains open. The same pane sample can report process exit, a new conversation epoch and a cleared session. The worker drains the original pinned descriptor before applying the live binding check. An already retiring stream continues its frozen drain. A changed binding on a live process still records a gap. Existing persisted gaps keep their original semantics.
+
+The isolated worker test exercises Claude and agy records with a foreground fixture that reads `/exit`, a terminal exit observation before the child is reaped, and pane removal with a terminated child. Repeated polls must produce exactly one `exited` event after the final reply. For an unanswered input the event must carry its turn ID. The live epoch test now uses the test process's actual boot and start identities so process loss cannot mask the binding check.
+
+| ID | Mutation | Witness |
+| --- | --- | --- |
+| CF22 | Check the changed epoch before process exit | `slash_exit_and_pane_close_drain_before_binding_changes` |
+| CF23 | Ignore the terminal exit observation while the PID is still visible | `slash_exit_and_pane_close_drain_before_binding_changes` |
+| CF24 | Ignore disappearance of the foreground process while the shell remains alive | `slash_exit_and_pane_close_drain_before_binding_changes` |
+| CF25 | Discard the pinned file before draining the tail | `slash_exit_and_pane_close_drain_before_binding_changes` |
+| CF26 | Skip retirement when the pane has disappeared | `slash_exit_and_pane_close_drain_before_binding_changes` |
+| CF27 | Omit the live binding check | `imported_epoch_requires_one_exact_live_binding` |
+| CF28 | Drop the unsettled turn ID from the exit | `slash_exit_and_pane_close_drain_before_binding_changes` |
+| CF29 | Report an incomplete drain for a clean exit | `slash_exit_and_pane_close_drain_before_binding_changes` |
+
+All eight individual mutations failed. CF22 and CF24 left the log paused at `binding_changed` with no events. CF25 lost the tail and CF26 produced an empty page. CF27 reported `ownership_unverified` in place of `binding_changed`. A separate socket check used disposable servers with synthetic foreground processes, Claude registrations and agy presence locks. Sending `/exit` through `pane.send_input` and closing via `pane.close` each yielded a single exit with the original unanswered turn ID, `drain_complete=true` and a null drain error for both formats.

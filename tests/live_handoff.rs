@@ -2809,23 +2809,33 @@ fn live_handoff_after_restored_failure_rolls_back_old_server() {
 #[cfg(target_os = "linux")]
 #[test]
 fn live_handoff_reopens_owned_journal_before_resuming_the_same_turn() {
-    check_journal_transfer(false, false);
+    check_journal_transfer(false, false, None);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn live_handoff_recovers_pending_journal_release_after_old_process_exits() {
-    check_journal_transfer(true, false);
+    check_journal_transfer(true, false, None);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn live_handoff_first_round_returns_to_original_journal() {
-    check_journal_transfer(false, true);
+    check_journal_transfer(false, true, None);
 }
 
 #[cfg(target_os = "linux")]
-fn check_journal_transfer(delay_release: bool, downgrade: bool) {
+#[test]
+fn suspended_journal_resumes_in_foreground_after_handoff() {
+    check_journal_transfer(false, false, Some("fg"));
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn suspended_journal_resumes_in_background_after_handoff() {
+    check_journal_transfer(false, false, Some("bg"));
+}
+#[cfg(target_os = "linux")]
+fn check_journal_transfer(delay_release: bool, downgrade: bool, resume: Option<&str>) {
     use serde_json::json;
     let _lock = test_lock();
     let base = unique_test_dir();
@@ -2868,10 +2878,17 @@ fn check_journal_transfer(delay_release: bool, downgrade: bool) {
         call("workspace.create", json!({"cwd":base,"focus":true}))["root_pane"]["pane_id"].clone();
     let pane_id = pane.as_str().unwrap();
     let script = base.join("fixture");
+    if resume.is_some() {
+        assert!(std::process::Command::new("mkfifo")
+            .arg(base.join("fixture-input"))
+            .status()
+            .unwrap()
+            .success());
+    }
     fs::write(
         &script,
         format!(
-            "exec 3>>{}\necho online\nread -r input\n",
+            "exec 3>>{}\necho $$ > fixture-pid\nif test -p fixture-input; then exec 0<>fixture-input; fi\necho online\nread -r input\n",
             rollout.display()
         ),
     )
@@ -2955,6 +2972,27 @@ fn check_journal_transfer(delay_release: bool, downgrade: bool) {
     };
     reply("first");
     assert_eq!(wait(1)["events"][0]["event"]["text"], "first");
+    let suspended = || {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let page = wait(1);
+            if page["paused"] == "agent_suspended" {
+                break;
+            }
+            assert!(Instant::now() < until, "{page} {}", info());
+            thread::sleep(Duration::from_millis(30));
+        }
+    };
+    if resume.is_some() {
+        let pid: i32 = fs::read_to_string(base.join("fixture-pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(registered["binding"]["pid"], pid);
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        suspended();
+    }
     // A reserved SQLite lock allows the identity read but delays the
     // release marker until the old process has exited on its own.
     let blocker = delay_release.then(|| {
@@ -3033,9 +3071,38 @@ fn check_journal_transfer(delay_release: bool, downgrade: bool) {
     }
     wait_for_writer();
     let page = wait(1);
-    assert_eq!(agent_info(&api, pane_id)["terminal_id"], terminal);
+    if resume.is_none() {
+        assert_eq!(agent_info(&api, pane_id)["terminal_id"], terminal);
+    }
     assert_eq!(page["events"][0]["seq"], 1);
     assert_eq!(info()["journal_id"], identity);
+    if let Some(command) = resume {
+        suspended();
+        call(
+            "pane.send_input",
+            json!({"pane_id":pane,"text":command,"keys":["Enter"]}),
+        );
+        if command == "fg" {
+            wait_for_agent(&api, pane_id, "resumed Codex", |r| {
+                r["result"]["agent"]["agent"] == "codex"
+            });
+            call(
+                "pane.report_agent_session",
+                json!({"pane_id":pane,"agent":"codex","source":"herdr:codex","seq":4,"agent_session_id":"main","session_start_source":"startup"}),
+            );
+        }
+        reply("second");
+        let page = wait(2);
+        assert_eq!(page["log_id"], log);
+        assert_eq!(page["events"][1]["event"]["text"], "second");
+        assert!(page["paused"].is_null(), "{page}");
+        if command == "fg" {
+            wait_for_agent(&api, pane_id, "restored terminal", |r| {
+                r["result"]["agent"]["terminal_id"] == terminal
+            });
+        }
+        return;
+    }
     assert_eq!(open()["log_id"], log);
     reply("second");
     assert_eq!(wait(2)["events"][1]["event"]["text"], "second");

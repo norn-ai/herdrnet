@@ -1,6 +1,6 @@
 //! One in-flight file check per terminal. The server loop owns publication,
 //! and validates the terminal binding again before accepting worker output.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod durable;
 use super::App;
 use crate::{
@@ -40,7 +40,7 @@ fn generation() -> String {
 
 #[derive(Default)]
 pub(super) struct Feeds {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     journal: durable::Journal,
     registered: HashSet<TerminalId>,
     next: Option<Instant>,
@@ -746,7 +746,7 @@ impl Feeds {
     }
     pub(super) fn info(&self) -> Value {
         let info = self.info_with_help(&platform::AGY_HELP);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let info = {
             let mut v = info;
             v["journal"] = self.journal.info();
@@ -788,7 +788,9 @@ impl Feeds {
                 crate::wall_clock::now_unix_ms()
             )
         });
-        let linux = platform::TRANSCRIPT_OWNERSHIP;
+        let codex = platform::transcript_ownership("codex");
+        let claude = platform::transcript_ownership("claude");
+        let agy = platform::transcript_ownership("agy");
         let active: Vec<_> = self.live.iter().map(|(id, f)| f.status(id)).collect();
         let now = Instant::now();
         let failures = |cli: &str| {
@@ -809,26 +811,26 @@ impl Feeds {
                 "codex":{
                     "format":"event_msg.item_completed", "owner_evidence":"writable_transcript",
                     "failures":failures("codex"),
-                    "ownership":linux, "public_messages":linux,
+                    "ownership":codex, "public_messages":codex,
                     "identity":["thread_id","turn_id","item.id"],
                     "progress":["commentary","delivery=async","final_answer before joined input"],
                     "final":"final_answer + task_complete", "complete":"task_complete",
                     "cancel":"turn_aborted", "tools":"CommandExecution", "answerable":[]
                 },
                 "claude":{
-                    "format":"assistant.text", "failures":failures("claude"), "ownership":linux,
+                    "format":"assistant.text", "failures":failures("claude"), "ownership":claude,
                     "mode":"interactive","owner_evidence":"interactive_session_registry",
-                    "public_messages":linux, "complete_paused":"status_evidence_and_transcript_drain_pending",
+                    "public_messages":claude, "complete_paused":"status_evidence_and_transcript_drain_pending",
                     "identity":["sessionId","uuid","apiBlockIndex"],
-                    "progress":linux, "final":false, "complete":false, "cancel":false,
+                    "progress":claude, "final":false, "complete":false, "cancel":false,
                     "tools":false, "answerable":[]
                 },
                 "agy":{
-                    "format":"PLANNER_RESPONSE.content", "failures":failures("agy"), "ownership":linux,
+                    "format":"PLANNER_RESPONSE.content", "failures":failures("agy"), "ownership":agy,
                     "mode":"interactive","owner_evidence":"writable_presence_lock",
                     "excluded_launch_modes":help.excluded_launch_modes(),
-                    "public_messages":linux, "complete_paused":"status_evidence_and_transcript_drain_pending",
-                    "identity":["session","step_index"], "progress":linux, "final":false,
+                    "public_messages":agy, "complete_paused":"status_evidence_and_transcript_drain_pending",
+                    "identity":["session","step_index"], "progress":agy, "final":false,
                     "complete":false, "cancel":false, "tools":false, "tool_start":false,
                     "answerable":[]
                 }
@@ -838,7 +840,7 @@ impl Feeds {
 }
 
 impl App {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn dispatch_journal(
         &mut self,
         request: crate::api::schema::Request,
@@ -851,7 +853,7 @@ impl App {
             return;
         }
         self.transcripts.next = Some(now + Duration::from_millis(250));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.poll_journal();
         let feeds = &mut self.transcripts;
         let sweep = feeds.sweep(now);
@@ -1645,7 +1647,7 @@ mod tests {
             .unwrap();
             let response = read(&mut app, json!({"generation":generation,"after_seq":0}));
             let events = &response["result"]["stream"]["events"];
-            if platform::TRANSCRIPT_OWNERSHIP {
+            if platform::transcript_ownership("codex") {
                 assert_eq!(events[0]["phase"], "final", "{response}");
                 assert_eq!(events[0]["text"], "done");
                 assert_eq!(events[1]["type"], "turn.ended");

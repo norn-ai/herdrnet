@@ -1,3 +1,6 @@
+use crate::platform::transcript_files::{matches, open_checked, read_registration, rollout_names};
+#[cfg(test)]
+use std::io::Read;
 pub(super) mod agy_help;
 
 use super::foreground_process_group_id;
@@ -5,9 +8,7 @@ use crate::platform::{AgyHelp, TranscriptOwner, AGY_HELP};
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::Read,
     os::unix::fs::MetadataExt,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
@@ -54,31 +55,6 @@ pub(crate) fn journal_process(pid: u32, start: u64) -> Result<JournalProcess, &'
     }
 }
 
-fn matches(path: &Path, home: &Path, cli: &str, id: &str) -> bool {
-    let Ok(relative) = path.strip_prefix(home) else {
-        return false;
-    };
-    let Some(relative) = relative.to_str() else {
-        return false;
-    };
-    let parts: Vec<_> = relative.split('/').collect();
-    match (cli, parts.as_slice()) {
-        ("codex", [".codex", "sessions", _, _, _, name]) => {
-            name.starts_with("rollout-") && name.ends_with(&format!("-{id}.jsonl"))
-        }
-        ("claude", [".claude", "projects", _, name]) => *name == format!("{id}.jsonl"),
-        (
-            "agy",
-            [".gemini", "antigravity-cli", "brain", session, ".system_generated", "logs", "transcript.jsonl"],
-        ) => *session == id,
-        _ => false,
-    }
-}
-
-fn read_registration(registry: impl Read) -> Option<serde_json::Value> {
-    serde_json::from_reader(std::io::BufReader::new(registry.take(65536))).ok()
-}
-
 // Claude closes the transcript between writes. Its interactive session
 // registry binds the foreground PID and kernel start ticks to the session.
 fn claude_path(home: &Path, pid: u32, born: u64, id: &str) -> Option<PathBuf> {
@@ -110,19 +86,6 @@ fn open_regular(path: &Path) -> Option<(File, fs::Metadata)> {
         return None;
     }
     open_checked(path, fs::metadata("/proc/self").ok()?.uid())
-}
-
-fn open_checked(path: &Path, uid: u32) -> Option<(File, fs::Metadata)> {
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != uid {
-        return None;
-    }
-    Some((file, meta))
 }
 
 fn descriptor_inode(info: &str) -> Option<u64> {
@@ -551,45 +514,6 @@ fn inherited_before_exec(
             .and_then(fork_parent)
             == Some(owner.pid)
         && birth(owner.pid) == Some(owner.born)
-}
-
-// A missing rollout has no fd to locate it. Inspect names only, never
-// contents, once per conflict round and only for Codex panes without a verified fd.
-fn rollout_names(home: &Path) -> Option<Vec<String>> {
-    let root = home.join(".codex/sessions");
-    if fs::symlink_metadata(&root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        return Some(Vec::new());
-    }
-    if root.canonicalize().ok()? != root {
-        return None;
-    }
-    let mut dirs = vec![root];
-    for _ in 0..3 {
-        let mut next = Vec::new();
-        for dir in dirs {
-            for entry in fs::read_dir(dir).ok()? {
-                let entry = entry.ok()?;
-                let kind = entry.file_type().ok()?;
-                if kind.is_symlink() {
-                    return None;
-                }
-                if kind.is_dir() {
-                    next.push(entry.path());
-                }
-            }
-        }
-        dirs = next;
-    }
-    let mut names = Vec::new();
-    for dir in dirs {
-        for entry in fs::read_dir(dir).ok()? {
-            let name = entry.ok()?.file_name().into_string().ok()?;
-            if name.starts_with("rollout-") {
-                names.push(name);
-            }
-        }
-    }
-    Some(names)
 }
 
 fn descriptor_index() -> Option<DescriptorIndex> {

@@ -225,6 +225,11 @@ fn publish(source: &Path, root: &Path) -> Result<()> {
     let (from, to) = (name(source)?, name(root)?);
     // SAFETY: the two terminated path strings live through this synchronous syscall.
     if unsafe {
+        #[cfg(target_os = "macos")]
+        {
+            libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL)
+        }
+        #[cfg(target_os = "linux")]
         libc::renameat2(
             libc::AT_FDCWD,
             from.as_ptr(),

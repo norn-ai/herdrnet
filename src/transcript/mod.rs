@@ -112,7 +112,7 @@ impl Reader {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn unresolved(&self) -> Option<u64> {
         self.evidence
             .before_tool
@@ -204,7 +204,7 @@ impl Reader {
         true
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn silent_tail(&self, file: &std::fs::File, end: u64) -> bool {
         if self.paused.is_some() {
             return false;
@@ -490,7 +490,7 @@ impl Reader {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn flush_verified(&mut self, mut drain: impl FnMut(&mut Self)) {
         // At most one already-authorized Claude tool group remains.
         while let Some(event) = self.ready.pop_front() {

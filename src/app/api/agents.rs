@@ -1316,9 +1316,9 @@ mod tests {
             let caps = &info["integrations"][cli];
             assert_eq!(
                 caps["public_messages"],
-                crate::platform::TRANSCRIPT_OWNERSHIP
+                crate::platform::transcript_ownership(cli)
             );
-            assert_eq!(caps["progress"], crate::platform::TRANSCRIPT_OWNERSHIP);
+            assert_eq!(caps["progress"], crate::platform::transcript_ownership(cli));
             assert_eq!(caps["mode"], "interactive");
             assert!(caps.get("cli_version").is_none());
             assert!(caps.get("build_sha256").is_none());

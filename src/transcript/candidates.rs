@@ -20,7 +20,7 @@ pub(super) struct Evidence {
     history: ClaudeHistory,
     blocks: HashSet<(String, u64)>,
     #[serde(skip)]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     new_ids: Vec<(String, Option<u64>)>,
     #[serde(skip)]
     pub(super) before_tool: Vec<Value>,
@@ -43,7 +43,7 @@ impl Reader {
         if !self.seen.insert(id.clone()) {
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.cli == "claude" && self.decisions.is_some() {
             self.evidence.new_ids.push((id.clone(), None));
         }
@@ -161,7 +161,7 @@ impl Reader {
         if !self.evidence.blocks.insert((uuid.into(), index)) {
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.decisions.is_some() {
             self.evidence.new_ids.push((uuid.into(), Some(index)));
         }
@@ -252,7 +252,7 @@ impl Reader {
 
 // The durable reader needs every past ID to reject late duplicates. Keep
 // them in memory, but serialize only additions since the last safe cursor.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Reader {
     pub(crate) fn claude_checkpoint(
         &mut self,

@@ -1,3 +1,9 @@
+mod transcript;
+pub(crate) use transcript::{
+    journal_birth, journal_boot, journal_peer, journal_process, owned_transcript,
+    resumed_transcript, JournalProcess, WriterChecks,
+};
+
 use std::ffi::OsStr;
 use std::io::Write;
 use std::os::fd::RawFd;

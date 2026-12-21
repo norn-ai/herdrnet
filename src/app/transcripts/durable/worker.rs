@@ -48,6 +48,9 @@ impl Identity {
         {
             return Err(Failure("binding_mismatch"));
         }
+        if !platform::transcript_ownership(cli) {
+            return Err(Failure("ownership_unverified"));
+        }
         let pid = platform::foreground_process_group_id(p.child)
             .ok_or(Failure("ownership_unverified"))?;
         let born = |pid| platform::journal_birth(pid).ok_or(Failure("ownership_unverified"));
@@ -78,6 +81,11 @@ impl Identity {
             && p.session.as_ref().is_none_or(|s| s == &self.session)
     }
 }
+#[cfg(target_os = "macos")]
+fn boot() -> Result<String> {
+    platform::journal_boot().ok_or(Failure("ownership_unverified"))
+}
+#[cfg(target_os = "linux")]
 fn boot() -> Result<String> {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map_err(|_| Failure("ownership_unverified"))
@@ -1192,7 +1200,7 @@ impl App {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::transcript::tests::{candidate_rows, lines};
@@ -3145,6 +3153,16 @@ mod fault_tests {
             Ok(Some(id))
         );
         assert_eq!(app.transcripts.info()["durable_accept"], true);
+        #[cfg(target_os = "macos")]
+        {
+            let info = app.transcripts.info();
+            for (cli, supported) in [("claude", true), ("codex", true), ("agy", false)] {
+                for flag in ["ownership", "public_messages"] {
+                    assert_eq!(info["integrations"][cli][flag], supported);
+                }
+            }
+            assert_eq!(info["integrations"]["agy"]["complete"], false);
+        }
         app.transcripts.journal.close();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3651,6 +3669,7 @@ assert not list(box.root.glob("*.json"))
         assert_eq!(s.db.import_epoch(&id), Ok(None));
     }
     #[test]
+    #[cfg(target_os = "linux")]
     fn boot_identity_comes_from_running_kernel() {
         assert_eq!(
             boot().unwrap(),

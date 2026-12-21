@@ -163,6 +163,35 @@ fn validate_existing(conn: &Connection, expected: Option<&str>) -> Result<u32> {
 #[path = "preview.rs"]
 mod preview;
 
+#[cfg(test)]
+thread_local! { pub(super) static PREVIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+// Cache only a refusal, never permission to recover. The worker checks the
+// lock and both descriptors again on each probe, including after a repair.
+#[derive(Clone, Copy, PartialEq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    length: u64,
+    changed: (i64, i64),
+    modified: (i64, i64),
+}
+impl FileStamp {
+    fn read(file: &File) -> Result<Self> {
+        let m = file.metadata().map_err(|_| Failure("retry_storage"))?;
+        Ok(Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            length: m.len(),
+            changed: (m.ctime(), m.ctime_nsec()),
+            modified: (m.mtime(), m.mtime_nsec()),
+        })
+    }
+}
+thread_local! {
+    static REVIEW: std::cell::Cell<Option<[FileStamp;2]>> = const { std::cell::Cell::new(None) };
+}
+
 // The identity page can itself be uncommitted. Preview rollback
 // first so that rejecting a foreign identity never consumes its journal.
 fn check_rollback(file: &File, path: &Path, expected: Option<&str>) -> Result<()> {
@@ -171,7 +200,18 @@ fn check_rollback(file: &File, path: &Path, expected: Option<&str>) -> Result<()
         return Ok(());
     }
     let rollback = read_file(&journal)?;
-    preview::validate(file, &rollback, expected)?;
+    let stamps = [FileStamp::read(file)?, FileStamp::read(&rollback)?];
+    if REVIEW.get() == Some(stamps) {
+        return Err(Failure("super_journal_requires_review"));
+    }
+    REVIEW.set(None);
+    #[cfg(test)]
+    PREVIEWS.set(PREVIEWS.get() + 1);
+    let result = preview::validate(file, &rollback, expected);
+    if result == Err(Failure("super_journal_requires_review")) {
+        REVIEW.set(Some(stamps));
+    }
+    result?;
     same_file(&rollback, &journal)?;
     same_file(file, path)
 }
@@ -453,6 +493,17 @@ impl Store {
         }
         Ok(epoch)
     }
+    pub fn resume_epoch(&self, log: &str, original: &Value, epoch: u64) -> Result<()> {
+        self.check_file()?;
+        let mut next = original.clone();
+        next["epoch"] = json!(epoch);
+        let changed=self.conn.execute("UPDATE streams SET binding=? WHERE log=? AND binding=? AND fault IS NULL AND json_extract(checkpoint,'$.closed') IS NOT 1",params![next.to_string(),log,original.to_string()])?;
+        if changed != 1 {
+            return Err(Failure("binding_changed"));
+        }
+        Ok(())
+    }
+
     pub fn bindings(&self, after: &str) -> Result<Vec<(String, Value)>> {
         let mut q = self.conn.prepare("SELECT log,binding FROM streams INDEXED BY open_logs WHERE log>? AND json_extract(checkpoint,'$.closed') IS NOT 1 ORDER BY log LIMIT 32")?;
         let mut out = Vec::new();

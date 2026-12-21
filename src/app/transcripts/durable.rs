@@ -110,6 +110,12 @@ impl Lane {
             "rotation":self.rotation,"retiring":self.retiring,"closed":self.closed,"contested":self.scan.contested,"records":records,
             "pending":pending,"position":pending.unwrap_or(reader.offset),"reader":snapshot,
             "parsed":reader.offset,"anchor":boundary});
+        if let Some(gap) = events
+            .last()
+            .and_then(|fact| fact.event["gap_from_byte"].as_u64())
+        {
+            state["gap_from_byte"] = json!(gap);
+        }
         // Unclassified candidates are never serialized. Reparse the unresolved
         // suffix from the preceding safe checkpoint on restart.
         if rewind {
@@ -229,8 +235,10 @@ impl Lane {
 }
 
 fn ingest(db: &mut Store, p: Ingest, session: &str, waiting: bool) -> Result<Value> {
-    if p.version != 1
-        || session != p.session_id
+    if p.version != 1 {
+        return Err(Failure("unsupported_ingest_version"));
+    }
+    if session != p.session_id
         || [&p.id, &p.turn_id].iter().any(|s| {
             s.is_empty()
                 || s.len() > 256
@@ -247,7 +255,7 @@ fn ingest(db: &mut Store, p: Ingest, session: &str, waiting: bool) -> Result<Val
         JournalAction::RequestOpen | JournalAction::RequestWithdraw
     ) && p.request_id.is_none()
     {
-        return Err(Failure("invalid_request"));
+        return Err(Failure("invalid_fact"));
     }
     if action == JournalAction::RequestOpen
         && (!waiting
@@ -315,11 +323,11 @@ impl Lane {
             }
             let conflict =
                 self.scan.contested || sweep.writers.verify(&b.cli, &b.session, owner).is_err();
-            let limit = if conflict {
-                self.scan.verified_end.unwrap_or(0)
-            } else {
-                end
-            };
+            // A resumed writer can append and exit between polls. Neither
+            // the pinned inode nor an empty writer index proves ownership
+            // beyond the last length sampled with the original process alive.
+            let limit = self.scan.verified_end.unwrap_or(0);
+            let excluded = current > limit;
             let before = reader.offset;
             let mut candidate = reader.clone();
             candidate.decisions = Some(Vec::new());
@@ -339,6 +347,8 @@ impl Lane {
             let reason = reader.paused.or_else(|| {
                 if reader.offset != limit {
                     Some("incomplete_exit")
+                } else if excluded {
+                    Some("ownership_unverified")
                 } else if !reader.format_verified && !reader.idle_claude_history() {
                     Some("missing_metadata")
                 } else {
@@ -347,10 +357,13 @@ impl Lane {
             });
             reader.release_verified_prefix();
             reader.exit_journal(reason);
-            if conflict {
-                if let Some(e) = reader.events.back_mut() {
+            if let Some(e) = reader.events.back_mut() {
+                if conflict {
                     e["writer_issue"] = json!("writer_conflict");
-                    e["tail_excluded"] = json!(limit < end);
+                }
+                if excluded {
+                    e["tail_excluded"] = json!(true);
+                    e["gap_from_byte"] = json!(reader.offset.min(limit));
                 }
             }
             self.closed = true;

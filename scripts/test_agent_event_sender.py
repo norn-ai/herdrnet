@@ -489,6 +489,52 @@ class Sender(unittest.TestCase):
                 self.assertEqual(subprocess.run(args + ["--resume"], capture_output=True).returncode, 73)
             self.assertEqual(subprocess.run(args + ["--resume"], capture_output=True).returncode, 0)
 
+    def test_rejected_ingest_does_not_block_thirteen_later_events(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = sender.Outbox(d, "/synthetic")
+            for i in range(14):
+                box.put(dict(log_id="a", turn_id="b", id=str(i), session_id="s", action="completed"))
+            for path in box.root.glob("*.json"):
+                if json.loads(path.read_text())["id"] == "0":
+                    os.utime(path, (1, 1))
+            delivered = []
+            with patch.object(sender.socket, "socket") as connection:
+                client = connection.return_value.__enter__.return_value
+
+                def reply(_):
+                    packet = json.loads(client.sendall.call_args.args[0])
+                    event = packet["params"]
+                    if event["id"] == "0":
+                        response = {"error": {"code": "invalid_request", "message": "rejected"}}
+                    else:
+                        delivered.append(event["id"])
+                        receipt = dict(status="saved", log_id="a", action="completed", seq=len(delivered))
+                        response = {"result": {"stream": receipt}}
+                    return json.dumps(dict(response, id=packet["id"])).encode() + b"\n"
+
+                client.recv.side_effect = reply
+                self.assertEqual(box.deliver(), 0)
+            self.assertCountEqual(delivered, map(str, range(1, 14)))
+            archived, = box.root.glob("*.rejected.invalid_request.quarantine")
+            self.assertEqual(json.loads(archived.read_text())["id"], "0")
+
+    def test_only_correlated_ingest_rejection_can_quarantine(self):
+        for matching, message in [(True, "unknown method"), (False, "rejected")]:
+            with tempfile.TemporaryDirectory() as d:
+                box = sender.Outbox(d, "/synthetic")
+                event = dict(log_id="a", turn_id="b", id="c", session_id="s", action="completed")
+                box.put(event)
+                path, = box.root.glob("*.json")
+                key = sender.hashlib.sha256(json.dumps(dict(event, version=1), sort_keys=True).encode()).hexdigest()
+                response = dict(id=key if matching else "", error=dict(code="invalid_request", message=message))
+                with patch.object(sender.socket, "socket") as connection:
+                    client = connection.return_value.__enter__.return_value
+                    client.recv.return_value = json.dumps(response).encode() + b"\n"
+                    for _ in range(sender.RECEIPT_LIMIT):
+                        self.assertEqual(box.deliver(), 75)
+                self.assertEqual(list(box.root.glob("*.json")), [path])
+                self.assertFalse(list(box.root.glob("*.quarantine")))
+
     def test_incomplete_or_unavailable_reply_never_spends_receipt_budget(self):
         for chunks in [
             [b""],

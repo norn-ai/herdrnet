@@ -1227,6 +1227,32 @@ Each row changes one production site. The Rust cases use the full binary or live
 
 VB1, VB2 and VB3 first differed from the reference file at offsets 1536, 1024 and 543 respectively. RV19 now needs both substitutions because either zero fill masks the other. The nonzero initializer keeps the Rust slice initialized. The short read left five bytes of 0xaa. VB1 separately exercises direct view reads with a nonzero buffer. VB6 aborted only the isolated test process with SIGABRT. VB4 returned success after a caught fault. LEG1 produced `instance_conflict` on the original instance. M10 checks the actual deferred set before another pass. M11 checks membership directly so the mutation cannot strand the test in a loop.
 
+## Process ownership, outbox and recovery follow-up
+
+The Linux audit on the durable branch ran 39 single changes. All controls passed and all 39 changes failed. A separate source tree selected one change per process. The 14 callback bypasses deliberately let the injected panic reach the C boundary in a child with core dumps disabled. All 14 children aborted. The shared no-op implementation covers sync, lock and unlock. The production binary had no fault injection symbol. Four Python changes used private module copies and temporary outboxes.
+
+| ID | Removed or changed guard | Failing test |
+| --- | --- | --- |
+| FU1 | Read the current file length at retirement | `finished_successor_cannot_extend_retired_stream` |
+| FU2 | Ignore growth during a failed retirement transaction | `writer_wait_cannot_extend_retired_stream` |
+| FU3–4 | Omit the replay gap or the exit gap | `finished_successor_cannot_extend_retired_stream` |
+| FU5 | Treat a pane exit notification as proof of death | `stopped_agent_is_not_an_exit` |
+| FU6 | Ignore the zombie state | `slash_exit_and_pane_close_drain_before_binding_changes` |
+| FU7–8 | Forget the stopped state or skip updating the in-memory epoch | `foreground_return_continues_the_same_stream` |
+| FU9–14 | Preserve an earlier lock clock, omit action required, stop polling, bypass the deadline, ignore a cached refusal or omit its storage | `super_journal_backs_off_and_restarts_the_lock_clock` |
+| FU15–17 | Return a protocol code for a rejected fact, reject an unsupported version as a fact, or treat a busy journal as rejection | `python_sender_distinguishes_a_rejected_fact_from_a_busy_journal` |
+| FU18–20 | Accept changed receipt bytes, allow an unoffered acknowledgment or bypass the writer lock | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| FU21 | Skip persisting the resumed epoch | `foreground_return_continues_the_same_stream` |
+| FU22–35 | Bypass panic containment in full, open, access, delete, read, write, truncate, size, close, noop, reserved, control, sector and device respectively | `all_fourteen_preview_callbacks_contain_panics` |
+| FU36–37 | Ignore the response ID or the disposition on a legacy invalid request | `test_only_correlated_ingest_rejection_can_quarantine` |
+| FU38 | Retry a correlated rejection indefinitely | `test_rejected_ingest_does_not_block_thirteen_later_events` |
+| FU39 | Charge a server outage to one receipt | `test_incomplete_or_unavailable_reply_never_spends_receipt_budget` |
+| FU40 (6B) | Keep the original epoch when a suspended process returns before its first session binding | `fresh_binding_preserves_boundary_across_restart` |
+
+On 6B, FU40 also reproduced a missing first binding before the epoch adjustment. The stored session was null instead of `main`.
+
+The CF rows below describe the earlier revision. FU9–14 supersede the manual polling policy of CF11–12. The callback test in FU22–35 replaces the narrower CF15–18 fixture. CF22–29 now require actual process loss or a zombie. The old exit fixture verifies replies during live ownership and FU1–4 check the separate case of unverified growth. Earlier live feed checks remain independent of the durable stream.
+
 ## Rollback, handoff and outbox closing checks
 
 The following 21 Linux mutations exclude the corrected RV19 experiment. Each row was exercised separately on the binary, CLI or sender tests. The original failing fixtures also serve as witnesses for restoring the old behavior. The callback tests injected a panic inside the function called through the SQLite method table and bypassed the unwind guard on one call per process. Each of the four processes terminated with SIGABRT.

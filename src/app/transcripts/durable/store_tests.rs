@@ -36,6 +36,39 @@ fn events() -> Vec<Fact> {
         .collect()
 }
 #[test]
+fn late_detach_checks_the_replacement_before_flushing_buffered_replies() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let binding = json!({"child":5,"pid":6,"boot":"same","born":42,"start_ticks":7,"cli":"agy","session":"main"});
+    let register = |db: &mut Store, name: &str| {
+        db.register(name, "r", &binding).unwrap()["log_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let old = register(&mut db, "first");
+    let reply = |id| {
+        Fact::new(
+            json!(["file", "agy", "main", "reply", null, id, null]),
+            json!({"type":"reply","id":id}),
+        )
+    };
+    db.save(&old, 0, &json!({}), &[reply(1)]).unwrap();
+    db.mark_gap(&old, "source_changed").unwrap();
+    let new = register(&mut db, "second");
+    db.save(&new, 0, &json!({}), &[reply(1), reply(2)]).unwrap();
+    assert_eq!(db.read(&new, "r", None).unwrap()["last_seq"], 1);
+    let exit = Fact::new(
+        json!(["exit", "main"]),
+        json!({"type":"exited","reason":"detached"}),
+    );
+    db.save(&old, 1, &json!({"closed":true}), &[reply(2), exit])
+        .unwrap();
+    let page = db.read(&old, "r", None).unwrap();
+    assert_eq!(page["last_seq"], 2, "{page}");
+    assert_eq!(page["events"][1]["event"]["type"], "exited");
+}
+#[test]
 fn replay_after_disconnect_is_exact_even_after_ack_loss() {
     let tmp = Temp::new();
     let mut db = tmp.open();

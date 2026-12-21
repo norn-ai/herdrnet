@@ -445,7 +445,8 @@ impl Store {
             })
     }
     pub fn pending(&self) -> Result<Vec<(String, Value)>> {
-        let mut q = self.conn.prepare("SELECT log,body FROM pending")?;
+        let mut q = self.conn.prepare("SELECT log,body FROM pending WHERE EXISTS (
+ SELECT 1 FROM streams INDEXED BY open_logs WHERE log=pending.log AND json_extract(checkpoint,'$.closed') IS NOT 1)" )?;
         let mut out = Vec::new();
         for row in q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
             let (log, body) = row?;
@@ -786,6 +787,33 @@ impl Store {
         }
         serde_json::from_value(value).map_err(|_| invalid())
     }
+    // Resolve all open requests in the same transaction as the terminal
+    // checkpoint. Use the stored hook identity, even after event reclamation.
+    fn withdrawals(tx: &Transaction<'_>, log: &str) -> Result<Vec<Fact>> {
+        let mut q = tx.prepare("SELECT body FROM pending WHERE log=? ORDER BY id")?;
+        let mut out = Vec::new();
+        for row in q.query_map([log], |r| r.get::<_, String>(0))? {
+            let mut event = parse(row?)?;
+            if event["type"] != "integration"
+                || event["action"] != "request_open"
+                || !event["request_id"].is_u64()
+            {
+                return Err(Failure("journal_invalid"));
+            }
+            event["action"] = json!("request_withdraw");
+            event["observed_at_ms"] = json!(crate::wall_clock::now_unix_ms());
+            let key = json!([
+                "hook",
+                event["session_id"],
+                event["turn_id"],
+                event["id"],
+                event["action"]
+            ]);
+            out.push(Fact::new(key, event));
+        }
+        Ok(out)
+    }
+
     fn commit(
         &mut self,
         log: &str,
@@ -826,9 +854,15 @@ impl Store {
                 return Err(Failure("source_conflict"));
             }
         }
+        let closing = checkpoint.is_some_and(|(_, state)| state["closed"] == true);
+        let withdrawals = if closing {
+            Self::withdrawals(&tx, log)?
+        } else {
+            Vec::new()
+        };
         let previous_high = high;
         let mut positions = Vec::new();
-        for f in facts {
+        for f in withdrawals.iter().chain(facts) {
             let key = f.key.to_string();
             if f.key[0] == "file" && f.event["type"] != "exited" {
                 let mut duplicate = false;
@@ -942,6 +976,13 @@ impl Store {
                 positions.push(seq);
                 continue;
             }
+            // Allow exact receipt replay above. A new fact must never
+            // follow exited, including a queued hook delivered after close.
+            if checkpoint.is_none() && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM streams INDEXED BY open_logs WHERE log=? AND json_extract(checkpoint,'$.closed') IS NOT 1)",
+                [log],|r|r.get::<_,bool>(0))? {
+                return Err(Failure("stream_closed"));
+            }
             high = high.checked_add(1).ok_or(Failure("sequence_exhausted"))?;
             tx.execute(
                 "INSERT INTO event_times VALUES(?,?,?,?,?)",
@@ -1029,6 +1070,8 @@ impl Store {
         if checkpoint.is_some_and(|(_, state)| state["closed"] == true) {
             self.related_logs.remove(log);
         }
+        // Callers only receive positions corresponding to supplied facts.
+        positions.drain(..withdrawals.len());
         Ok(positions)
     }
     pub fn save(&mut self, log: &str, rev: u64, state: &Value, facts: &[Fact]) -> Result<Vec<u64>> {

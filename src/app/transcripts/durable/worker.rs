@@ -10,6 +10,11 @@ use std::{
         Mutex,
     },
 };
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct PendingHook {
+    owner: Option<Identity>,
+    deadline_ms: i64,
+}
 type Reply = mpsc::Sender<String>;
 #[derive(Clone)]
 struct Pane {
@@ -247,6 +252,53 @@ impl Active {
                 .is_some_and(Reader::awaiting_clean_input)
     }
 
+    // A Claude hook can itself be blocking creation of the first record.
+    // Prove the live interactive registration independently of the scan.
+    // This never establishes a file checkpoint or authorizes transcript reads.
+    fn verified_startup_hook(&self) -> bool {
+        let i = &self.identity;
+        let scan = &self.lane.scan;
+        let Some(reason @ ("awaiting_records" | "awaiting_metadata")) = self.error else {
+            return false;
+        };
+        if !matches!(i.cli.as_str(), "claude" | "codex")
+            || i.session.is_empty()
+            || self.page_recovery(reason) != "next_turn"
+            || self.lane.retiring.is_some()
+            || boot().ok().as_ref() != Some(&i.boot)
+            || platform::journal_birth(i.child) != Some(i.born)
+            || platform::journal_process(i.pid, i.start_ticks)
+                != Ok(platform::JournalProcess::Running)
+            || platform::foreground_process_group_id(i.child) != Some(i.pid)
+        {
+            return false;
+        }
+        let checks = platform::WriterChecks::default();
+        if i.cli == "claude"
+            && checks
+                .verify_claude_session(&i.session, i.pid, i.start_ticks)
+                .is_err()
+        {
+            return false;
+        }
+        match platform::owned_transcript(i.child, &i.cli, &i.session, &checks) {
+            Err("awaiting_records") if i.cli == "claude" => {
+                self.lane.rev == 0
+                    && i.fresh.as_ref().is_none_or(|b| b.prefix.is_none())
+                    && scan.owner.is_none()
+                    && scan.verified_end.is_none()
+                    && platform::foreground_process_group_id(i.child) == Some(i.pid)
+                    && platform::journal_birth(i.pid) == Some(i.start_ticks)
+            }
+            Ok((owner, _, end)) => {
+                (owner.pid, owner.born) == (i.pid, i.start_ticks)
+                    && scan.owner == Some(owner)
+                    && scan.verified_end == Some(end)
+                    && checks.verify(&i.cli, &i.session, owner).is_ok()
+            }
+            _ => false,
+        }
+    }
     fn page_recovery(&self, reason: &str) -> &'static str {
         let scan = &self.lane.scan;
         // A first prompt can create the transcript or complete startup metadata.
@@ -757,12 +809,12 @@ impl Session {
                 if let Some(saved) = saved_ingest(&self.db, &p)? {
                     return Ok(saved);
                 }
-                self.ingest_live(p, panes)
+                self.ingest_live(p, panes, false)
             }
             _ => Err(Failure("invalid_request")),
         }
     }
-    fn ingest_live(&mut self, p: Ingest, panes: &Panes) -> Result<Value> {
+    fn ingest_live(&mut self, p: Ingest, panes: &Panes, reconciling: bool) -> Result<Value> {
         if !self.active.contains_key(&p.log_id) {
             let binding = self.db.binding(&p.log_id)?;
             if self.db.checkpoint(&p.log_id)?.1["closed"] == true {
@@ -798,7 +850,10 @@ impl Session {
             }));
         }
         // The persisted revision may predate a suspension or restart.
-        if active.pending_ownership() {
+        // A pending row already proves this request was journaled. Its
+        // liveness can end before the first transcript record. External
+        // ingest still requires a verified scan, including for retries.
+        if !reconciling && active.pending_ownership() {
             return Err(Failure("pending_ownership"));
         }
         let waiting = panes
@@ -829,8 +884,8 @@ impl Session {
 
     fn reconcile_one(&mut self, request: Ingest, panes: &Panes) -> Result<Value> {
         // Reconciliation is a liveness check, never a replay of request_open.
-        match self.ingest_live(request.clone(), panes) {
-            Err(Failure("agent_exited" | "stream_closed")) => {}
+        match self.ingest_live(request.clone(), panes, true) {
+            Err(Failure("agent_exited")) => {}
             result => return result,
         }
         let session = request.session_id.clone();
@@ -849,16 +904,17 @@ impl Session {
                 && i.pid == owner.pid
                 && i.start_ticks == owner.start_ticks
                 && i.cli == owner.cli
-                && (i.session.is_empty() || owner.session.is_empty() || i.session == owner.session)
+                && i.session == owner.session
                 && i.epoch == owner.epoch
         }) else {
-            return if self.next.is_some() {
-                Err(Failure("checking"))
-            } else {
-                Ok(())
-            };
+            return Err(Failure("pending_ownership"));
         };
-        if a.pending_ownership() {
+        let needs_proof = a.pending_ownership()
+            || (a.identity.cli == "claude"
+                && (a.error.is_some()
+                    || a.lane.scan.owner.is_none()
+                    || a.reported == Some("not_sampled")));
+        if needs_proof && !a.verified_startup_hook() {
             return Err(Failure("pending_ownership"));
         }
         let key = format!("request-{id}");
@@ -1249,7 +1305,7 @@ pub(in crate::app::transcripts) struct Journal {
     notice: Arc<std::sync::OnceLock<&'static str>>,
     panes: Arc<Mutex<Panes>>,
     takeovers: Arc<Mutex<Takeovers>>,
-    reports: Arc<Mutex<std::collections::BTreeMap<u64, Identity>>>,
+    reports: Arc<Mutex<std::collections::BTreeMap<u64, PendingHook>>>,
     tracked: Arc<Mutex<PromptTargets>>,
     status: Arc<Mutex<Value>>,
     scheduled: Arc<AtomicBool>,
@@ -1518,8 +1574,11 @@ impl Journal {
                         continue;
                     }
                 }
-                for (id, owner) in batch {
-                    if s.record_hook(id, &owner).is_ok() {
+                for (id, report) in batch {
+                    let Some(owner) = report.owner else { continue };
+                    if report.deadline_ms > crate::wall_clock::now_unix_ms()
+                        && s.record_hook(id, &owner).is_ok()
+                    {
                         reports.lock().unwrap().remove(&id);
                     }
                 }
@@ -1761,13 +1820,35 @@ impl App {
         if self.journal_tracks(pane.child) == Some(false) {
             return;
         }
-        let session = reported.or(pane.session.as_deref());
-        let Ok(owner) = Identity::process(pane, session, JournalStart::Process) else {
-            return;
-        };
+        let owner = reported
+            .or(pane.session.as_deref())
+            .and_then(|session| Identity::capture(pane, session, JournalStart::Process).ok());
         *j.panes.lock().unwrap() = panes;
-        j.reports.lock().unwrap().insert(id, owner);
+        // Bound admission only. Once journaled, the hook keeps its original
+        // answer deadline. Carry the admission deadline across live handoff.
+        let deadline_ms = crate::wall_clock::now_unix_ms().saturating_add(5000);
+        j.reports
+            .lock()
+            .unwrap()
+            .insert(id, PendingHook { owner, deadline_ms });
         self.poll_journal();
+    }
+    pub(crate) fn expired_journal_hooks(&self) -> std::collections::HashSet<u64> {
+        let now = crate::wall_clock::now_unix_ms();
+        let mut expired = std::collections::HashSet::new();
+        self.transcripts
+            .journal
+            .reports
+            .lock()
+            .unwrap()
+            .retain(|id, r| {
+                if now < r.deadline_ms {
+                    return true;
+                }
+                expired.insert(*id);
+                false
+            });
+        expired
     }
     pub(crate) fn export_hook_reports(&self) -> Option<Value> {
         let batch = self.transcripts.journal.reports.lock().unwrap();
@@ -2599,7 +2680,7 @@ exit 0"#,
                         ..id.clone()
                     },
                 ] {
-                    s.record_hook(4, &other).unwrap();
+                    assert!(s.record_hook(4, &other).is_err());
                 }
                 assert!(s.db.pending().unwrap().is_empty());
                 s.record_hook(5, &id).unwrap();
@@ -5265,9 +5346,16 @@ mod recovery_tests {
             }
             s.reconcile_requests(&Panes::new()).unwrap();
             let page = s.db.read(&log, "r", None).unwrap();
-            assert_eq!(page["last_seq"], high + 1);
+            let withdrawn = if matches!(case, "closed" | "conflict") {
+                assert_eq!(page["last_seq"], high);
+                assert_eq!(page["events"][high as usize - 1]["event"]["type"], "exited");
+                high - 1
+            } else {
+                assert_eq!(page["last_seq"], high + 1);
+                high + 1
+            };
             assert_eq!(
-                page["events"][high as usize]["event"]["action"],
+                page["events"][withdrawn as usize - 1]["event"]["action"],
                 "request_withdraw"
             );
             assert_eq!(
@@ -5276,7 +5364,7 @@ mod recovery_tests {
                     &Panes::new()
                 )
                 .unwrap()["seq"],
-                high + 1
+                withdrawn
             );
         }
     }

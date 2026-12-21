@@ -614,6 +614,7 @@ impl Session {
             }
             if !permanent && a.retry.is_none_or(|at| at <= now) {
                 let pane = panes.values().find(|p| p.child == a.identity.child);
+                let mut initial = false;
                 let result = (|| {
                     if matches!(
                         a.error,
@@ -629,6 +630,9 @@ impl Session {
                         }
                         a.lane = loaded;
                     }
+                    // page() persists even an empty snapshot. Check the revision
+                    // after any reload, before this scan creates the checkpoint.
+                    initial = a.lane.rev == 0;
                     a.step(&mut self.db, log, pane, &sweep)
                 })();
                 if interrupted
@@ -638,7 +642,11 @@ impl Session {
                     && a.lane.scan.verified_end.is_some()
                     && a.lane.scan.file.is_some()
                     && (result.is_ok()
-                        || matches!(result,Err(Failure(reason)) if recovery(reason)=="next_turn"))
+                        || matches!(result,Err(Failure(reason)) if recovery(reason)=="next_turn")
+                        || (initial
+                            && a.lane.scan.verified_end == Some(0)
+                            && matches!(result, Err(Failure("awaiting_records")))
+                            && a.page_recovery("awaiting_records") == "next_turn"))
                 {
                     self.recovered.insert(log.clone());
                 }
@@ -1835,6 +1843,10 @@ exit 0"#,
         resumption("change");
     }
     #[test]
+    fn interrupted_transfer_does_not_admit_old_empty_or_truncated_checkpoints() {
+        resumption("old_checkpoint");
+    }
+    #[test]
     fn interrupted_transfer_verifies_each_stream() {
         resumption("transfer");
     }
@@ -1983,6 +1995,9 @@ exit 0"#,
                 row["created_at"] = json!("2099-01-01T00:00:00Z");
             }
             fs::write(&path, lines(&rows[..1])).unwrap();
+            if mode == "old_checkpoint" {
+                fs::write(&path, "").unwrap();
+            }
             let id = Identity::capture(&p, "main", JournalStart::Process).unwrap();
             let log = s.db.register("instance", "reader", &json!(id)).unwrap()["log_id"]
                 .as_str()
@@ -2010,6 +2025,31 @@ exit 0"#,
                 p.session = None;
             }
             poll(&mut s, &p);
+            if mode == "old_checkpoint" {
+                for truncated in [false, true] {
+                    if truncated {
+                        fs::write(&path, lines(&rows[..1])).unwrap();
+                        poll(&mut s, &p);
+                        assert!(s.active[&log].lane.scan.verified_end.unwrap() > 0);
+                        fs::write(&path, "").unwrap();
+                    }
+                    assert!(s.active[&log].lane.rev > 0);
+                    s.db.mark_transfer().unwrap();
+                    drop(s);
+                    s = Session::resume(Store::open(&home.join("journal")).unwrap(), false)
+                        .unwrap();
+                    poll(&mut s, &p);
+                    let page = s.api(read(&log), &Panes::new()).unwrap();
+                    assert_eq!(page["continuity_verified"], false, "{page}");
+                    assert_eq!(s.transfer, Some("handoff_interrupted"));
+                    if truncated {
+                        assert_eq!(s.db.fault(&log).unwrap(), Some("file_truncated"));
+                    } else {
+                        assert_eq!(page["paused"], "awaiting_records");
+                    }
+                }
+                return;
+            }
             if mode == "official" {
                 for other in [
                     Identity {

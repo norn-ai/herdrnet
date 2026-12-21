@@ -3403,6 +3403,17 @@ fn check_degraded_handoff(error: &str, wal: bool) {
 #[cfg(target_os = "linux")]
 #[test]
 fn handoff_keeps_resumed_claude_on_the_live_pane_after_cold_restore() {
+    cold_claude_restore(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_transfer_allows_first_prompt_with_empty_claude_file() {
+    cold_claude_restore(true);
+}
+
+#[cfg(target_os = "linux")]
+fn cold_claude_restore(interrupted: bool) {
     use serde_json::json;
     let _lock = test_lock();
     let base = unique_test_dir();
@@ -3455,9 +3466,16 @@ fn handoff_keeps_resumed_claude_on_the_live_pane_after_cold_restore() {
             .as_str()
             .unwrap()
             .to_owned();
+        let script = if interrupted {
+            r#"echo $$ > active-pid; echo online; read -r line; echo "$line" > first-input; read -r next"#
+        } else if source == "resume" {
+            "echo online; while [ ! -f redraw ]; do sleep 0.05; done; echo ready; read line"
+        } else {
+            "echo online; read line"
+        };
         call(
             "pane.send_input",
-            json!({"pane_id":pane,"text":format!("HERDR_AGENT=claude /bin/sh -c 'echo online; read line' claude {args}"),"keys":["Enter"]}),
+            json!({"pane_id":pane,"text":format!("HERDR_AGENT=claude /bin/sh -c '{script}' claude {args}"),"keys":["Enter"]}),
         );
         wait_for_agent(&api, &pane, "Claude fixture", |r| {
             r["result"]["agent"]["agent"] == "claude"
@@ -3472,9 +3490,83 @@ fn handoff_keeps_resumed_claude_on_the_live_pane_after_cold_restore() {
     // Cold restore starts a shell but retains its previous session ID.
     let first = start();
     let old = launch("", "startup");
+    if interrupted {
+        let seed=call("agent.events.open",json!({"target":old,"instance":"seed","session_id":"main","reader":"a","start":"process"}))["stream"].clone();
+        call(
+            "agent.events.close",
+            json!({"instance":"seed","log_id":seed["log_id"]}),
+        );
+    }
     call("server.stop", json!({}));
     finish(first);
+    if interrupted {
+        let db = rusqlite::Connection::open_with_flags(
+            config.join("agent-events/events.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        db.execute("INSERT OR REPLACE INTO transfer VALUES(1,'released')", [])
+            .unwrap();
+        fs::remove_file(base.join("active-pid")).unwrap();
+    }
     let server = start();
+    if interrupted {
+        let journal = || call("agent.events.info", json!({}))["info"]["journal"].clone();
+        let until = Instant::now() + Duration::from_secs(10);
+        while journal()["transfer"] != "handoff_interrupted" {
+            assert!(Instant::now() < until, "{}", journal());
+            thread::sleep(Duration::from_millis(30));
+        }
+        let pane = launch("", "startup");
+        let pid: u32 = fs::read_to_string(base.join("active-pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let born = stat.split_whitespace().nth(21).unwrap();
+        fs::create_dir_all(base.join(".claude/sessions")).unwrap();
+        fs::write(base.join(format!(".claude/sessions/{pid}.json")),json!({"pid":pid,"procStart":born,"sessionId":"main","entrypoint":"cli","kind":"interactive","cwd":"/fixture"}).to_string()).unwrap();
+        let file = base.join(".claude/projects/-fixture/main.jsonl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "").unwrap();
+        let opened = call(
+            "agent.events.open",
+            json!({"target":pane,"instance":"empty","session_id":"main","reader":"a","start":"process"}),
+        );
+        let log = &opened["stream"]["log_id"];
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let page = call("agent.events", json!({"log_id":log,"reader":"a"}))["stream"].clone();
+            if page["paused"] == "awaiting_records" {
+                assert_eq!(page["recovery"], "next_turn", "{page}");
+                assert_eq!(page["continuity_verified"], true, "{page} {}", journal());
+                if journal()["transfer"] == "recovered" {
+                    break;
+                }
+            }
+            assert!(Instant::now() < until, "{page} {}", journal());
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(
+            call("agent.prompt", json!({"target":pane,"text":"hello"}))["marked"],
+            true
+        );
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(input) = fs::read_to_string(base.join("first-input")) {
+                if input.contains("hello") {
+                    assert!(input.contains("[h:"), "{input}");
+                    break;
+                }
+            }
+            assert!(Instant::now() < until, "first prompt never reached Claude");
+            thread::sleep(Duration::from_millis(30));
+        }
+        call("server.stop", json!({}));
+        finish(server);
+        return;
+    }
     let dormant = pane_info(&old);
     assert_eq!(dormant["agent_session"]["value"], "main", "{dormant}");
     assert!(dormant["agent"].is_null(), "{dormant}");
@@ -3556,6 +3648,9 @@ fn handoff_keeps_resumed_claude_on_the_live_pane_after_cold_restore() {
     append(
         json!({"type":"system","subtype":"stop_hook_summary","parentUuid":"last","preventedContinuation":false}),
     );
+    // A blank imported screen is deliberately not idle evidence. Model
+    // the CLI repainting its prompt when the resumed turn completes.
+    fs::write(base.join("redraw"), "").unwrap();
     let after = wait(3);
     let events = after["events"].as_array().unwrap();
     assert_eq!(events.len(), 3, "{after}");

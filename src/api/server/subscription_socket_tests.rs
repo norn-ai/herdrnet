@@ -374,8 +374,11 @@ from scripts import agent_event_sender as sender
 import sys
 box=sender.Outbox(sys.argv[2],sys.argv[1])
 box.put(dict(log_id="stream",session_id="s",turn_id="t",id="id",action="completed"))
-assert not box.flush(timeout=5)
-assert len(list(box.root.glob("*.json")))==1
+pending=list(box.root.glob("*.json"))
+assert sender.RECEIPT_LIMIT==8
+for _ in range(sender.RECEIPT_LIMIT):
+    assert not box.flush(timeout=5)
+assert len(pending)==1 and list(box.root.glob("*.json"))==pending
 assert not list(box.root.glob("*.quarantine"))
 "#,
         ])
@@ -383,13 +386,15 @@ assert not list(box.root.glob("*.quarantine"))
         .arg(dir.path().join("pending"))
         .spawn()
         .unwrap();
-    handle_connection(
-        listener.accept().unwrap(),
-        &tx,
-        &EventHub::default(),
-        &Arc::new(AtomicBool::new(true)),
-        None,
-    )
-    .unwrap();
+    for _ in 0..8 {
+        handle_connection(
+            listener.accept().unwrap(),
+            &tx,
+            &EventHub::default(),
+            &Arc::new(AtomicBool::new(true)),
+            None,
+        )
+        .unwrap();
+    }
     assert!(child.wait().unwrap().success());
 }

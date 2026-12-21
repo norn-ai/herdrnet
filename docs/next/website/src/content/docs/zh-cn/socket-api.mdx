@@ -647,7 +647,7 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 回退第一轮前保存日志库 ID、流 ID 和读者确认位置。切回时直接使用能重新核验缺失对话代次的版本，等待持久化能力恢复并核对日志身份。写锁竞争期间 `journal_id` 可能仅为预期值。能核实进程、原生会话、唯一匹配的数据库代次和文件连续性时，重开原实例，从上次确认位置续读。降级期间写入且仍保留的文件记录可以补采，从未入队的 hook 事实无法重建。
 
-无法确认连续性时，旧流以补读不完整结束。旧版已持久化的 `paused=binding_changed` 在升级后仍会保留，重开原实例可能返回 `instance_conflict`。先查看消费页的 `gap_from_byte` 并对账。需要新开实例时，`start=process` 可能重读旧日志前缀，须跨日志按 `source_id` 去重。`start=takeover` 会跳过全部已有字节，包括缺口内的内容。
+本地调用 `agent.events.close`，传 `params={"log_id":"L","instance":"I"}`。匹配时始终返回 `result.stream={"log_id":"L","instance":"I","closed":true}`，可重复调用。错误为 `unknown_log` 或 `instance_mismatch`。主动关闭以一条未完整补读的 `exited`（`reason="detached"`、`gap_from_byte`）结束，保留读者、游标和按原回收规则可回放的事件。同一进程和会话仍能发布时（含挂起），另一实例会收到 `instance_conflict`。关闭或永久源故障后，核对缺口并用新实例按 `start=process` 重开。旧流回执在回收后仍能阻止重复发布。用 `start=takeover` 会跳过包括缺口在内的已有字节。
 
 写入权交接成功后报告 `journal.transfer=verified`。出现 `release_unconfirmed` 或 `handoff_interrupted` 时需要核查连续性。退出时没有原文件描述符，退出事件会标记 `drain_complete=false`，退出事件和重放页均返回缺口起点 `gap_from_byte`，上界未知。已提交事件仍可重读。启动时 `journal.loading` 表示还有待恢复的活动流。
 
@@ -657,7 +657,9 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 只有原进程存活时核验过的前缀能发布事件。退出时用独立的解析器检查后续字节，不推进读取游标。完整且不影响事件或待处理工作的记录（如 Claude 最后的 `cost-state`）允许 `drain_complete=true`。无法核实归属的回复或不完整的尾部会标记 `tail_excluded=true`、`drain_complete=false` 和 `gap_from_byte`，回放页报告相同缺口。
 
-挂起时的 `agent_suspended` 状态跨重启和交接保留。进程在前台或后台恢复后，核验进程、会话和文件归属，再继续读取原日志。前台恢复后，匹配的权限请求可在下一次采样前到达。请复用原 `instance` 和读者。同一进程和会话另用新实例打开会返回 `instance_conflict`，防止重复发布。
+挂起时的 `agent_suspended` 状态跨重启和交接保留。进程在前台或后台恢复后，核验进程、会话和文件归属，再继续读取原日志。前台恢复后，匹配的权限请求可在下一次采样前到达。请复用原 `instance` 和读者。
+
+未关闭的流首次采样前返回 `paused="not_sampled"` 和 `recovery="retry"`，此时请暂缓输入。以读取页为准，info 可能晚一个采样周期才显示 `source_conflict` 等状态。退出时末行未写完会保守报告缺口。
 
 `agent.events` 的 `result.stream.recovery` 与 `paused` 同级，`journal.streams[]` 返回相同字段。`null` 表示未暂停，`next_turn` 允许用新输入解除隔离，`retry` 表示等下一次采样，`new_binding` 需要重新绑定或人工处理。仍需通过正常提交检查。遇到 `handoff_interrupted` 或 `release_unconfirmed` 时，逐流检查布尔值 `continuity_verified`。活跃流核验归属和检查点后可独立继续读取。缺口仍需核对。加载完成且各流核验通过后，`journal.transfer` 变为 `recovered`。即使读取页暂停也要处理终止事件。
 

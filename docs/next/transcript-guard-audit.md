@@ -1460,3 +1460,18 @@ Four Linux controls passed. Six independent deletions failed.
 | Save outstanding inputs separately from a rewound cursor | `rewind_retains_latest_unsettled_inputs` |
 | Publish the aligned prompt IDs | `prompt_ids_follow_native_inputs_across_replay` |
 | Keep the prompt token at native input acceptance | `prompt_ids_follow_native_inputs_across_replay` |
+### Journal admission and delivery regression checks
+
+Each of these five independent deletions failed its named test with exit 101.
+The unchanged implementation passed all five checks.
+
+| Removed behavior | Detecting test |
+| --- | --- |
+| Reserve the second slot before isolating a pending Codex reply at a gap | `gap_waits_for_two_free_codex_slots` |
+| Set the active stream error on conflicting ingest | `conflicting_ingest_pauses_only_its_own_stream` |
+| Contain `source_conflict` during reconciliation | `reconciliation_contains_stream_errors` |
+| Contain `journal_gap` during reconciliation | `reconciliation_contains_stream_errors` |
+| Classify `server_unavailable` separately for the full receipt budget | `python_outbox_survives_unavailable_api_dispatch` |
+
+The reconciliation test injects both failures at the result boundary because
+the read path detects gaps independently of the current ingest implementation.

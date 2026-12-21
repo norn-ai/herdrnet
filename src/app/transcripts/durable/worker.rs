@@ -228,7 +228,8 @@ impl Active {
 }
 fn recovery(reason: &str) -> &'static str {
     match reason {
-        "agent_suspended"
+        "not_sampled"
+        | "agent_suspended"
         | "awaiting_metadata_timeout"
         | "writer_busy"
         | "retry_storage"
@@ -237,6 +238,12 @@ fn recovery(reason: &str) -> &'static str {
         | "waiting_for_idle" => "retry",
         "source_changed" => "new_binding",
         other => crate::transcript::recovery(other),
+    }
+}
+fn reconcile_result(result: Result<Value>) -> Result<()> {
+    match result {
+        Ok(_) | Err(Failure("source_conflict" | "journal_gap")) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 struct Session {
@@ -332,12 +339,12 @@ impl Session {
                 log.to_owned(),
                 Active {
                     identity,
+                    reported: (!lane.closed).then_some("not_sampled"),
                     suspended: lane.saved["suspended"] == true,
                     lane,
                     error,
                     retry: None,
                     waiting_since: None,
-                    reported: None,
                 },
             );
         }
@@ -375,6 +382,9 @@ impl Session {
             Method::AgentJournalRead(p) => {
                 let mut page = self.db.read(&p.log_id, &p.reader, p.after_seq)?;
                 if page["paused"].is_null() {
+                    if self.next.is_some() && !self.active.contains_key(&p.log_id) {
+                        self.load(&p.log_id, self.db.binding(&p.log_id)?)?;
+                    }
                     page["paused"] = json!(self.active.get(&p.log_id).and_then(|a| a.reported));
                 }
                 page["recovery"] = json!(page["paused"].as_str().map(recovery));
@@ -387,6 +397,19 @@ impl Session {
                 Ok(page)
             }
             Method::AgentJournalAck(p) => self.db.ack(&p.log_id, &p.reader, p.through),
+            Method::AgentJournalClose(p) => {
+                let log = &p.log_id;
+                self.db.verify_instance(log, &p.instance)?;
+                let mut lane = Lane::load(&self.db, log)?;
+                if !lane.closed {
+                    let identity: Identity = serde_json::from_value(self.db.binding(log)?)
+                        .map_err(|_| Failure("journal_invalid"))?;
+                    lane.close_unread(&mut self.db, log, &identity.binding(), "detached")?;
+                }
+                self.active.remove(log);
+                self.recovered.remove(log);
+                Ok(json!({"log_id":log,"instance":p.instance,"closed":true}))
+            }
             Method::AgentJournalRetireReader(p) => {
                 if !p.confirm {
                     return Err(Failure("confirmation_required"));
@@ -459,10 +482,7 @@ impl Session {
                 request_id: event["request_id"].as_u64(),
                 action: JournalAction::RequestOpen,
             };
-            match self.api(Method::AgentIngest(request), panes) {
-                Ok(_) | Err(Failure("source_conflict" | "journal_gap")) => {}
-                Err(e) => return Err(e),
-            }
+            reconcile_result(self.api(Method::AgentIngest(request), panes))?;
         }
         Ok(())
     }
@@ -1530,6 +1550,32 @@ exit 0"#,
     fn interrupted_transfer_verifies_each_stream() {
         resumption("transfer");
     }
+    #[test]
+    fn close_is_conditional_and_reopen_skips_old_receipts() {
+        resumption("close");
+    }
+    #[test]
+    fn permanent_fault_allows_process_recovery_without_duplicates() {
+        resumption("fault");
+    }
+    #[test]
+    fn first_read_waits_for_worker_sample() {
+        resumption("unsampled");
+    }
+    #[test]
+    fn reconciliation_contains_stream_errors() {
+        for code in ["source_conflict", "journal_gap"] {
+            assert_eq!(reconcile_result(Err(Failure(code))), Ok(()), "{code}");
+        }
+        assert_eq!(
+            reconcile_result(Err(Failure("retry_storage"))),
+            Err(Failure("retry_storage"))
+        );
+    }
+    #[test]
+    fn conflicting_ingest_pauses_only_its_own_stream() {
+        resumption("conflict");
+    }
     fn resumption(mode: &str) {
         platform::AgyHelp::with_foreground_agy(std::thread::current().name().unwrap(), || {
             let home = std::env::home_dir().unwrap();
@@ -1561,7 +1607,96 @@ exit 0"#,
             let poll = |s: &mut Session, p: &Pane| {
                 s.poll(&Panes::from([("pane".into(), p.clone())]));
             };
+            let method = |m: &str, params: Value| {
+                serde_json::from_value::<Request>(json!({"method":m,"params":params,"id":"check"}))
+                    .unwrap()
+                    .method
+            };
+            let read = |log: &str| method("agent.events", json!({"log_id":log,"reader":"reader"}));
+            if mode == "unsampled" {
+                let page = s.api(read(&log), &Panes::new()).unwrap();
+                assert_eq!(page["paused"], "not_sampled");
+                assert_eq!(page["recovery"], "retry");
+                poll(&mut s, &p);
+                assert!(s.api(read(&log), &Panes::new()).unwrap()["paused"].is_null());
+                return;
+            }
             poll(&mut s, &p);
+            if mode == "conflict" {
+                for id in [11, 12] {
+                    p.waiting.insert(id, Arc::new(AtomicBool::new(true)));
+                }
+                let panes = Panes::from([("pane".into(), p)]);
+                let ask = |id: u64| {
+                    method(
+                        "agent.ingest",
+                        json!({"log_id":log,"session_id":"main","turn_id":"t","id":"ask","action":"request_open","version":1,"request_id":id}),
+                    )
+                };
+                s.api(ask(11), &panes).unwrap();
+                assert_eq!(s.api(ask(12), &panes), Err(Failure("source_conflict")));
+                assert_eq!(s.active[&log].error, Some("source_conflict"));
+                assert_eq!(s.reconcile_requests(&panes), Ok(()));
+                assert!(s.poll(&panes)["error"].is_null());
+                return;
+            }
+            if matches!(mode, "fault" | "close") {
+                let panes = Panes::from([("pane".into(), p.clone())]);
+                fs::write(&path, lines(&rows[..3])).unwrap();
+                poll(&mut s, &p);
+                let old = s.api(read(&log), &panes).unwrap();
+                assert_eq!(old["last_seq"], 2);
+                s.db.ack(&log, "reader", 1).unwrap();
+                if mode == "fault" {
+                    fs::write(&path, "").unwrap();
+                    poll(&mut s, &p);
+                    assert_eq!(s.db.fault(&log).unwrap(), Some("file_truncated"));
+                } else {
+                    let close = |instance: &str| {
+                        method(
+                            "agent.events.close",
+                            json!({"log_id":log,"instance":instance}),
+                        )
+                    };
+                    assert_eq!(
+                        s.api(close("other"), &panes),
+                        Err(Failure("instance_mismatch"))
+                    );
+                    let result = s.api(close("instance"), &panes).unwrap();
+                    assert_eq!(
+                        result,
+                        json!({"log_id":log,"instance":"instance","closed":true})
+                    );
+                    drop(s);
+                    s = Session::open(&home.join("journal")).unwrap();
+                    assert_eq!(s.api(close("instance"), &panes).unwrap(), result);
+                    let page = s.api(read(&log), &panes).unwrap();
+                    assert_eq!(page["ack"], 1);
+                    assert_eq!(page["events"][0], old["events"][1]);
+                    assert_eq!(page["events"][1]["event"]["reason"], "detached");
+                }
+                fs::write(&path, lines(&rows)).unwrap();
+                let open = || {
+                    method(
+                        "agent.events.open",
+                        json!({"target":"pane","instance":"new","reader":"reader","session_id":"main","start":"process"}),
+                    )
+                };
+                let new = s.api(open(), &panes).unwrap()["log_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert_ne!(new, log);
+                poll(&mut s, &p);
+                drop(s);
+                s = Session::open(&home.join("journal")).unwrap();
+                assert_eq!(s.api(open(), &panes).unwrap()["log_id"], new);
+                poll(&mut s, &p);
+                let page = s.api(read(&new), &panes).unwrap();
+                assert_eq!(page["last_seq"], 2, "{page}");
+                assert_eq!(page["events"][1]["event"]["text"], "Choose?");
+                return;
+            }
             if mode == "change" {
                 p.epoch += 1;
                 poll(&mut s, &p);
@@ -2507,6 +2642,14 @@ mod fault_tests {
             j.start_with_clock(root.clone(), move || {
                 base + Duration::from_millis(ticks.load(Ordering::Acquire) as u64)
             });
+            let context = || {
+                format!(
+                    "notice={byte} held={held} clock_ms={} elapsed={:?} info={}",
+                    clock.load(Ordering::Acquire),
+                    base.elapsed(),
+                    j.info()
+                )
+            };
             for at in [0, 250, 750, 1750, 3750, 7750, 10000] {
                 clock.store(at, Ordering::Release);
                 let error = if at < 10000 {
@@ -2514,9 +2657,14 @@ mod fault_tests {
                 } else {
                     "writer_lock_stalled"
                 };
-                assert_eq!(j.fence(Duration::from_secs(5)), Err(Failure(error)));
+                assert_eq!(
+                    j.fence(Duration::from_secs(5)),
+                    Err(Failure(error)),
+                    "{}",
+                    context()
+                );
             }
-            assert_eq!(j.info()["retry_delay_ms"], 8000);
+            assert_eq!(j.info()["retry_delay_ms"], 8000, "{}", context());
             if byte == RELEASED {
                 db.mark_transfer().unwrap();
             }
@@ -2531,19 +2679,28 @@ mod fault_tests {
             if held {
                 assert_eq!(
                     j.fence(Duration::from_secs(5)),
-                    Err(Failure("writer_lock_stalled"))
+                    Err(Failure("writer_lock_stalled")),
+                    "{}",
+                    context()
                 );
                 let status = j.info();
-                assert_eq!(status["elapsed_ms"], 10000);
-                assert_eq!(status["retry_delay_ms"], 250);
+                assert_eq!(status["elapsed_ms"], 10000, "{}", context());
+                assert_eq!(status["retry_delay_ms"], 250, "{}", context());
                 drop(holder);
                 clock.store(10249, Ordering::Release);
                 assert_eq!(
                     j.fence(Duration::from_secs(5)),
-                    Err(Failure("writer_lock_stalled"))
+                    Err(Failure("writer_lock_stalled")),
+                    "{}",
+                    context()
                 );
                 clock.store(10250, Ordering::Release);
-                assert_eq!(j.fence(Duration::from_secs(5)), Ok(Some(id)));
+                assert_eq!(
+                    j.fence(Duration::from_secs(5)),
+                    Ok(Some(id)),
+                    "{}",
+                    context()
+                );
                 j.close();
                 continue;
             }
@@ -2553,13 +2710,21 @@ mod fault_tests {
                 if j.supported(&info) {
                     break info;
                 }
-                assert!(start.elapsed() < Duration::from_secs(3), "{info}");
+                assert!(
+                    start.elapsed() < Duration::from_secs(3),
+                    "{info} {}",
+                    context()
+                );
                 std::thread::yield_now();
             };
             eprintln!("notice={byte} ready_us={}", start.elapsed().as_micros());
-            assert_eq!(status["journal_id"], id);
-            assert!(status["retry_delay_ms"].is_null());
-            assert!(matches!(Store::open(&root), Err(Failure("writer_busy"))));
+            assert_eq!(status["journal_id"], id, "{}", context());
+            assert!(status["retry_delay_ms"].is_null(), "{}", context());
+            assert!(
+                matches!(Store::open(&root), Err(Failure("writer_busy"))),
+                "{}",
+                context()
+            );
             j.close();
         }
     }

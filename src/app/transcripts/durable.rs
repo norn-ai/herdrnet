@@ -420,7 +420,7 @@ impl Lane {
         let gap = self.saved["position"].as_u64().unwrap_or(0);
         if let Some(fact) = facts.last_mut() {
             fact.event["gap_from_byte"] = json!(gap);
-            if reason == "binding_changed" {
+            if matches!(reason, "binding_changed" | "detached") {
                 fact.event["reason"] = json!(reason);
             }
         }

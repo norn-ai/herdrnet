@@ -261,6 +261,32 @@ impl Lane {
     }
 }
 
+fn hook_fact(p: &Ingest, action: &JournalAction) -> Fact {
+    Fact::new(
+        json!(["hook", p.session_id, p.turn_id, p.id, action]),
+        json!({"type":"integration","session_id":p.session_id,"turn_id":p.turn_id,"id":p.id,"action":action,"request_id":p.request_id}),
+    )
+}
+
+fn saved_ingest(db: &Store, p: &Ingest) -> Result<Option<Value>> {
+    if p.version != 1 {
+        return Ok(None);
+    }
+    // A request may have been withdrawn after it opened. Return the latest
+    // disposition even after event reclamation, but only for an exact fact.
+    let saved = |action: &JournalAction| -> Result<Option<Value>> {
+        Ok(db
+            .receipt(&p.log_id, &hook_fact(p, action))?
+            .map(|seq| json!({"status":"saved","log_id":p.log_id,"seq":seq,"action":action})))
+    };
+    if p.action == JournalAction::RequestOpen {
+        if let Some(receipt) = saved(&JournalAction::RequestWithdraw)? {
+            return Ok(Some(receipt));
+        }
+    }
+    saved(&p.action)
+}
+
 fn ingest(db: &mut Store, p: Ingest, session: &str, waiting: bool) -> Result<Value> {
     if p.version != 1 {
         return Err(Failure("unsupported_ingest_version"));
@@ -276,7 +302,7 @@ fn ingest(db: &mut Store, p: Ingest, session: &str, waiting: bool) -> Result<Val
     {
         return Err(Failure("invalid_source"));
     }
-    let mut action = p.action;
+    let mut action = p.action.clone();
     if matches!(
         action,
         JournalAction::RequestOpen | JournalAction::RequestWithdraw
@@ -293,9 +319,9 @@ fn ingest(db: &mut Store, p: Ingest, session: &str, waiting: bool) -> Result<Val
     {
         action = JournalAction::RequestWithdraw
     }
-    let key = json!(["hook", session, p.turn_id, p.id, action]);
-    let body = json!({"type":"integration","observed_at_ms":crate::wall_clock::now_unix_ms(),"session_id":session,"turn_id":p.turn_id,"id":p.id,"action":action,"request_id":p.request_id});
-    let seq = db.append(&p.log_id, &Fact::new(key, body))?;
+    let mut fact = hook_fact(&p, &action);
+    fact.event["observed_at_ms"] = json!(crate::wall_clock::now_unix_ms());
+    let seq = db.append(&p.log_id, &fact)?;
     Ok(json!({"status":"saved","log_id":p.log_id,"seq":seq,"action":action}))
 }
 

@@ -281,7 +281,9 @@ class Outbox:
             if "error" in response:
                 error = response["error"]
                 disposition = error.get("message") if isinstance(error, dict) else None
-                if disposition == "retry" and error.get("code") == "ownership_unverified":
+                code = error.get("code") if isinstance(error, dict) else None
+                if ((disposition == "retry" and code == "ownership_unverified")
+                        or (disposition in ("retry", "unavailable") and isinstance(code, str) and code.startswith("journal_"))):
                     deferred.update((ownership, path))
                     continue
                 if disposition in ("retry", "unavailable"):

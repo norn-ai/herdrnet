@@ -9,6 +9,11 @@ from scripts import agent_event_sender as sender
 
 class Sender(unittest.TestCase):
     def test_pending_ownership_only_blocks_the_same_log(self):
+        for code, disposition in [("ownership_unverified","retry"), ("journal_gap","unavailable"), ("journal_invalid","unavailable"), ("journal_busy","retry")]:
+            with self.subTest(code=code):
+                self.check_stream_isolation(code, disposition)
+
+    def check_stream_isolation(self, code, disposition):
         with tempfile.TemporaryDirectory() as d:
             box = sender.Outbox(Path(d) / "pending", "/synthetic")
             for n, log in enumerate(["waiting", "waiting", "ready"]):
@@ -19,7 +24,7 @@ class Sender(unittest.TestCase):
             def send(_, event, timeout):
                 attempts.append(event["id"])
                 if len(attempts) == 1:
-                    return {"error": {"code": "ownership_unverified", "message": "retry"}}
+                    return {"error": {"code": code, "message": disposition}}
                 return {"result": {"stream": dict(status="saved", seq=len(attempts), log_id=event["log_id"], action="completed")}}
             with patch.object(sender, "request", side_effect=send):
                 self.assertFalse(box.flush())

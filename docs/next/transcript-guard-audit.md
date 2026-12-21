@@ -1581,3 +1581,20 @@ The macOS 27.2.1 rerun of `320dc69e` passed 4,136 of 4,137 tests with six skippe
 | Closed peer | `pending_release_requires_exclusive_reopen_and_matching_identity`, `timeout_failure_still_reads_buffered_release_without_blocking` | Inject EINVAL after peer close. Preserve P, F and R. Distinguish EOF and bound the wait on a live silent peer. Only an exclusive reopen of the expected journal proves ownership. |
 
 Run the native controls on macOS. Linux exercises the injected error and ordinary Unix handoff. Cross-compilation alone cannot validate Darwin socket behavior or vnode visibility. The macOS implementation provides no agy ownership evidence.
+
+### Handoff, settlement and hook retry controls
+
+On Linux each of the following 20 Rust substitutions failed its focused test after the unmodified control passed. The temporary builds selected a single change per process. The sender control also failed for three error responses when the per-log deferral was removed.
+
+| Substitution | Detecting test |
+| --- | --- |
+| Require timeout configuration before reading buffered bytes | `timeout_failure_still_reads_buffered_release_without_blocking` |
+| Allow another planner response to replace the foreground candidate during background work | `agy_background_report_before_second_stop_is_progress` |
+| Skip the local receipt check for a final reply | `late_detach_checks_the_replacement_before_flushing_buffered_replies` |
+| Remove the 40-bit counter limit | `prompt_counter_stops_at_forty_bits` |
+| Treat an unknown child as unregistered, or omit the terminal, child or registration recheck separately | `restored_prompt_waits_for_registration_before_first_sample` |
+| Allow startup metadata for a CLI other than Claude, or remove continuity admission before the first file exists | `startup_session_before_first_record_allows_one_input` |
+| Remove the process-start, suspension, closure or competing-writer check separately, or require a file owner for the first Codex input | `missing_rollout_admission_requires_a_live_foreground_process` |
+| Skip receipt lookup, reload a closed stream, omit withdrawal or forbid withdrawal after a source conflict | `saved_hooks_replay_and_pending_permissions_withdraw_after_termination` |
+| Propagate a local rejection to the entire reconciliation pass | `reconciliation_skips_a_stream_with_a_local_fault` |
+| Stop sending other logs on journal gap, invalid journal or busy journal | `test_pending_ownership_only_blocks_the_same_log` |

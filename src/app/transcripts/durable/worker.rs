@@ -497,22 +497,11 @@ fn recovery(reason: &str) -> &'static str {
     }
 }
 fn reconcile_result(result: Result<Value>) -> Result<()> {
+    // Propagate writer failures. A stream rejection must not prevent
+    // reconciliation of other logs in the same snapshot.
     match result {
-        Ok(_)
-        | Err(Failure(
-            "source_conflict"
-            | "journal_gap"
-            | "pending_ownership"
-            | "ownership_unverified"
-            | "stream_closed"
-            | "agent_exited"
-            | "stream_fault"
-            | "history_conflict"
-            | "source_changed"
-            | "file_truncated"
-            | "binding_changed",
-        )) => Ok(()),
-        Err(e) => Err(e),
+        Err(e @ Failure("writer_busy" | "retry_storage")) => Err(e),
+        _ => Ok(()),
     }
 }
 struct Session {
@@ -753,72 +742,92 @@ impl Session {
                 )
             }
             Method::AgentIngest(p) => {
-                if !self.active.contains_key(&p.log_id) {
-                    self.load(&p.log_id, self.db.binding(&p.log_id)?)?;
+                if let Some(saved) = saved_ingest(&self.db, &p)? {
+                    return Ok(saved);
                 }
-                let active = self
-                    .active
-                    .get_mut(&p.log_id)
-                    .ok_or(Failure("unknown_log"))?;
-                let i = &active.identity;
-                if !i.session.is_empty() && p.session_id != i.session {
-                    return Err(Failure("invalid_source"));
-                }
-                if active.lane.closed {
-                    return Err(Failure("stream_closed"));
-                }
-                if let Some(reason) = active
-                    .error
-                    .filter(|reason| recovery(reason) == "new_binding")
-                {
-                    return Err(Failure(if reason == "source_conflict" {
-                        "stream_fault"
-                    } else {
-                        reason
-                    }));
-                }
-                if boot()? != i.boot
-                    || platform::journal_process(i.pid, i.start_ticks).map_err(Failure)?
-                        == platform::JournalProcess::Gone
-                {
-                    return Err(Failure("agent_exited"));
-                }
-                if i.session.is_empty()
-                    // The persisted revision may predate a suspension or restart.
-                    || (i.fresh.is_some() && (active.lane.rev == 0
-                        || active.reported == Some("not_sampled")
-                        || active.error.is_some()))
-                {
-                    return Err(Failure("pending_ownership"));
-                }
-                let waiting = panes
-                    .values()
-                    .filter(|v| {
-                        !v.exited
-                            && v.session.as_ref() == Some(&i.session)
-                            && (i.matches(v)
-                                || (active.suspended
-                                    && v.child == i.child
-                                    && v.cli.as_ref() == Some(&i.cli)
-                                    && platform::journal_birth(v.child) == Some(i.born)
-                                    && platform::foreground_process_group_id(v.child)
-                                        == Some(i.pid)
-                                    && platform::journal_birth(i.pid) == Some(i.start_ticks)))
-                    })
-                    .any(|v| {
-                        p.request_id
-                            .and_then(|id| v.waiting.get(&id))
-                            .is_some_and(|w| w.load(Ordering::Acquire))
-                    })
-                    && !active.lane.closed;
-                let result = ingest(&mut self.db, p, &i.session, waiting);
-                if matches!(result, Err(Failure("source_conflict"))) {
-                    active.error = Some("source_conflict");
-                }
-                result
+                self.ingest_live(p, panes)
             }
             _ => Err(Failure("invalid_request")),
         }
+    }
+    fn ingest_live(&mut self, p: Ingest, panes: &Panes) -> Result<Value> {
+        if !self.active.contains_key(&p.log_id) {
+            let binding = self.db.binding(&p.log_id)?;
+            if self.db.checkpoint(&p.log_id)?.1["closed"] == true {
+                return Err(Failure("stream_closed"));
+            }
+            self.load(&p.log_id, binding)?;
+        }
+        let active = self
+            .active
+            .get_mut(&p.log_id)
+            .ok_or(Failure("unknown_log"))?;
+        let i = &active.identity;
+        if !i.session.is_empty() && p.session_id != i.session {
+            return Err(Failure("invalid_source"));
+        }
+        if active.lane.closed {
+            return Err(Failure("stream_closed"));
+        }
+        if boot()? != i.boot
+            || platform::journal_process(i.pid, i.start_ticks).map_err(Failure)?
+                == platform::JournalProcess::Gone
+        {
+            return Err(Failure("agent_exited"));
+        }
+        if let Some(reason) = active
+            .error
+            .filter(|reason| recovery(reason) == "new_binding")
+        {
+            return Err(Failure(if reason == "source_conflict" {
+                "stream_fault"
+            } else {
+                reason
+            }));
+        }
+        // The persisted revision may predate a suspension or restart.
+        if i.session.is_empty()
+            || (i.fresh.is_some()
+                && (active.lane.rev == 0
+                    || active.reported == Some("not_sampled")
+                    || active.error.is_some()))
+        {
+            return Err(Failure("pending_ownership"));
+        }
+        let waiting = panes
+            .values()
+            .filter(|v| {
+                !v.exited
+                    && v.session.as_ref() == Some(&i.session)
+                    && (i.matches(v)
+                        || (active.suspended
+                            && v.child == i.child
+                            && v.cli.as_ref() == Some(&i.cli)
+                            && platform::journal_birth(v.child) == Some(i.born)
+                            && platform::foreground_process_group_id(v.child) == Some(i.pid)
+                            && platform::journal_birth(i.pid) == Some(i.start_ticks)))
+            })
+            .any(|v| {
+                p.request_id
+                    .and_then(|id| v.waiting.get(&id))
+                    .is_some_and(|w| w.load(Ordering::Acquire))
+            })
+            && !active.lane.closed;
+        let result = ingest(&mut self.db, p, &i.session, waiting);
+        if matches!(result, Err(Failure("source_conflict"))) {
+            active.error = Some("source_conflict");
+        }
+        result
+    }
+
+    fn reconcile_one(&mut self, request: Ingest, panes: &Panes) -> Result<Value> {
+        // Reconciliation is a liveness check, never a replay of request_open.
+        match self.ingest_live(request.clone(), panes) {
+            Err(Failure("agent_exited" | "stream_closed")) => {}
+            result => return result,
+        }
+        let session = request.session_id.clone();
+        ingest(&mut self.db, request, &session, false)
     }
     fn reconcile_requests(&mut self, panes: &Panes) -> Result<()> {
         for (log, event) in self.db.pending()? {
@@ -840,7 +849,7 @@ impl Session {
                 request_id: event["request_id"].as_u64(),
                 action: JournalAction::RequestOpen,
             };
-            reconcile_result(self.api(Method::AgentIngest(request), panes))?;
+            reconcile_result(self.reconcile_one(request, panes))?;
         }
         Ok(())
     }
@@ -899,6 +908,21 @@ impl Session {
                     }
                     a.step(&mut self.db, log, pane, &sweep)
                 })();
+                // An initial process binding has no previous file boundary to
+                // recover. Its first input may be what creates the file.
+                if interrupted
+                    && a.identity.start == JournalStart::Process
+                    && a.lane.rev == 0
+                    && !a.lane.closed
+                    && !a.suspended
+                    && a.lane.scan.owner.is_none()
+                    && !a.lane.scan.contested
+                    && a.identity.fresh.as_ref().is_none_or(|b| b.prefix.is_none())
+                    && (matches!(result, Err(Failure("awaiting_records")))
+                        || (a.identity.session.is_empty() && result.is_ok()))
+                {
+                    self.recovered.insert(log.clone());
+                }
                 if interrupted
                     && !a.lane.closed
                     && !a.lane.scan.deferred
@@ -2185,7 +2209,13 @@ exit 0"#,
     }
     #[test]
     fn reconciliation_contains_stream_errors() {
-        for code in ["source_conflict", "journal_gap"] {
+        for code in [
+            "source_conflict",
+            "journal_gap",
+            "invalid_record",
+            "journal_invalid",
+            "journal_changed",
+        ] {
             assert_eq!(reconcile_result(Err(Failure(code))), Ok(()), "{code}");
         }
         assert_eq!(
@@ -2225,7 +2255,9 @@ exit 0"#,
                 fs::write(home.join(format!(".claude/sessions/{pid}.json")),json!({"pid":pid,"procStart":platform::journal_birth(pid).unwrap().to_string(),"sessionId":"main","entrypoint":"cli","kind":"interactive","cwd":"/fixture"}).to_string()).unwrap();
                 let claude = home.join(".claude/projects/-fixture/main.jsonl");
                 fs::create_dir_all(claude.parent().unwrap()).unwrap();
-                for (cli, file) in [("agy", path), ("claude", claude)] {
+                let rollout = home.join(".codex/sessions/2026/01/01/rollout-time-main.jsonl");
+                fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+                for (cli, file) in [("agy", path), ("claude", claude), ("codex", rollout)] {
                     p.cli = Some(cli.into());
                     let panes = Panes::from([("pane".into(), p.clone())]);
                     let method = |m: &str, params: Value| {
@@ -2260,7 +2292,18 @@ exit 0"#,
                         assert_eq!(stream["recovery"], how);
                     };
                     assert!(!file.exists());
+                    s.transfer = Some("handoff_interrupted");
                     check(&mut s, "awaiting_records", "next_turn");
+                    let page = s
+                        .api(
+                            method("agent.events", json!({"log_id":log,"reader":"r"})),
+                            &panes,
+                        )
+                        .unwrap();
+                    assert_eq!(page["continuity_verified"], true, "{cli}: {page}");
+                    if cli == "codex" {
+                        continue;
+                    }
                     std::thread::sleep(Duration::from_millis(20));
                     fs::write(&file, "").unwrap();
                     check(&mut s, "awaiting_records", "next_turn");
@@ -2268,6 +2311,10 @@ exit 0"#,
                         fs::write(&file, lines(&[json!({"type":"file-history-snapshot"})]))
                             .unwrap();
                         check(&mut s, "awaiting_metadata", "next_turn");
+                        let a = s.active.get_mut(log.as_str().unwrap()).unwrap();
+                        a.identity.cli = "codex".into();
+                        assert_eq!(a.page_recovery("awaiting_metadata"), "retry");
+                        a.identity.cli = "claude".into();
                         s.active
                             .get_mut(log.as_str().unwrap())
                             .unwrap()
@@ -4703,6 +4750,152 @@ mod recovery_tests {
         v["boot"] = json!(boot().unwrap());
         v
     }
+    #[test]
+    fn saved_hooks_replay_and_pending_permissions_withdraw_after_termination() {
+        for case in ["closed", "gone", "fault", "conflict"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = Session::open(&dir.path().join("db")).unwrap();
+            let binding = if case == "gone" {
+                identity()
+            } else {
+                live_identity()
+            };
+            let log = s.db.register(case, "r", &binding).unwrap()["log_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let fact = |action| Ingest {
+                log_id: log.clone(),
+                session_id: "main".into(),
+                turn_id: "t".into(),
+                id: "operation".into(),
+                version: 1,
+                action,
+                request_id: Some(42),
+            };
+            let receipt = ingest(&mut s.db, fact(JournalAction::Completed), "main", true).unwrap();
+            ingest(&mut s.db, fact(JournalAction::RequestOpen), "main", true).unwrap();
+            if case == "conflict" {
+                let mut changed = fact(JournalAction::Completed);
+                changed.request_id = Some(50);
+                assert_eq!(
+                    ingest(&mut s.db, changed, "main", true),
+                    Err(Failure("source_conflict"))
+                );
+            }
+            if matches!(case, "closed" | "conflict") {
+                s.api(
+                    Method::AgentJournalClose(crate::api::schema::JournalClose {
+                        log_id: log.clone(),
+                        instance: case.into(),
+                    }),
+                    &Panes::new(),
+                )
+                .unwrap();
+            }
+            if case == "fault" {
+                s.db.mark_gap(&log, "history_conflict").unwrap();
+            }
+            let high = s.db.read(&log, "r", None).unwrap()["last_seq"]
+                .as_u64()
+                .unwrap();
+            assert_eq!(
+                s.api(
+                    Method::AgentIngest(fact(JournalAction::Completed)),
+                    &Panes::new()
+                )
+                .unwrap(),
+                receipt,
+                "{case}"
+            );
+            let mut changed = fact(JournalAction::Completed);
+            changed.request_id = Some(41);
+            assert!(s.api(Method::AgentIngest(changed), &Panes::new()).is_err());
+            if case == "fault" {
+                continue;
+            }
+            s.reconcile_requests(&Panes::new()).unwrap();
+            assert!(s.db.pending().unwrap().is_empty(), "{case}");
+            if matches!(case, "closed" | "conflict") {
+                assert!(!s.active.contains_key(&log));
+            }
+            s.reconcile_requests(&Panes::new()).unwrap();
+            let page = s.db.read(&log, "r", None).unwrap();
+            assert_eq!(page["last_seq"], high + 1);
+            assert_eq!(
+                page["events"][high as usize]["event"]["action"],
+                "request_withdraw"
+            );
+            assert_eq!(
+                s.api(
+                    Method::AgentIngest(fact(JournalAction::RequestOpen)),
+                    &Panes::new()
+                )
+                .unwrap()["seq"],
+                high + 1
+            );
+        }
+    }
+
+    #[test]
+    fn reconciliation_skips_a_stream_with_a_local_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::open(&dir.path().join("db")).unwrap();
+        for name in ["bad", "good"] {
+            let log = s.db.register(name, "r", &live_identity()).unwrap()["log_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            ingest(
+                &mut s.db,
+                Ingest {
+                    log_id: log.clone(),
+                    version: 1,
+                    session_id: "main".into(),
+                    turn_id: "t".into(),
+                    id: name.into(),
+                    request_id: Some(1),
+                    action: JournalAction::RequestOpen,
+                },
+                "main",
+                true,
+            )
+            .unwrap();
+            s.load(&log, live_identity()).unwrap();
+            if name == "bad" {
+                s.active.get_mut(&log).unwrap().error = Some("invalid_record");
+            }
+        }
+        s.reconcile_requests(&Panes::new()).unwrap();
+        let pending = s.db.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1["id"], "bad");
+    }
+
+    #[test]
+    fn missing_rollout_admission_requires_a_live_foreground_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::open(&dir.path().join("db")).unwrap();
+        let log = s.db.register("codex", "r", &live_identity()).unwrap()["log_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.load(&log, live_identity()).unwrap();
+        let a = s.active.get_mut(&log).unwrap();
+        assert_eq!(a.page_recovery("awaiting_records"), "next_turn");
+        a.identity.start = JournalStart::Takeover;
+        assert_eq!(a.page_recovery("awaiting_records"), "retry");
+        a.identity.start = JournalStart::Process;
+        a.suspended = true;
+        assert_eq!(a.page_recovery("awaiting_records"), "retry");
+        a.suspended = false;
+        a.lane.closed = true;
+        assert_eq!(a.page_recovery("awaiting_records"), "retry");
+        a.lane.closed = false;
+        a.lane.scan.contested = true;
+        assert_eq!(a.page_recovery("awaiting_records"), "retry");
+    }
+
     #[test]
     fn only_recoverable_ingest_retries() {
         let dir = tempfile::tempdir().unwrap();

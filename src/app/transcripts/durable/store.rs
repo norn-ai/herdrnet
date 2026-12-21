@@ -453,6 +453,29 @@ impl Store {
         }
         Ok(out)
     }
+    pub fn receipt(&self, log: &str, fact: &Fact) -> Result<Option<u64>> {
+        self.check_file()?;
+        let seq = self
+            .conn
+            .query_row(
+                "SELECT seq FROM receipts WHERE log=? AND source=? AND digest=?",
+                params![
+                    log,
+                    fact.key.to_string(),
+                    Sha256::digest(fact.event.to_string().as_bytes()).to_vec()
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if seq.is_some() {
+            // A previous commit may have failed its final directory sync.
+            self.directory
+                .sync_all()
+                .map_err(|_| Failure("retry_storage"))?;
+        }
+        Ok(seq)
+    }
+
     pub fn withdrawn(&self, log: &str, key: Value) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM receipts WHERE log=? AND source=?)",
@@ -787,7 +810,21 @@ impl Store {
             .optional()?
             .ok_or(Failure("unknown_log"))?;
         if paused.is_some() && !checkpoint.is_some_and(|(_, state)| state["closed"] == true) {
-            return Err(Failure("source_conflict"));
+            // Even a faulted log must retract its own pending permission.
+            // Only the original recorded request can authorize the withdrawal.
+            let [fact] = facts else {
+                return Err(Failure("source_conflict"));
+            };
+            let event = &fact.event;
+            if checkpoint.is_some() || event["action"] != "request_withdraw"
+                || !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending WHERE log=? AND id=?
+                     AND json_extract(body,'$.session_id')=? AND json_extract(body,'$.request_id')=?)",
+                    params![log,json!([event["turn_id"],event["id"]]).to_string(),event["session_id"].as_str(),event["request_id"].as_u64()],
+                    |r|r.get::<_,bool>(0),
+                )? {
+                return Err(Failure("source_conflict"));
+            }
         }
         let previous_high = high;
         let mut positions = Vec::new();

@@ -643,9 +643,9 @@ workspace の get/list 応答は結果の `tokens` マップを公開し、ス�
 
 Linux または macOS のローカルサーバーで `agent.events.info` を呼び、第 2 世代の `durable_accept`、`continuous_replay`、`ack`、`handoff` を確認します。再開前に `journal.error` と `journal.streams` の該当項目を確認します。対象は明示的に登録した永続ログに限ります。下記のライブキャッシュは揮発性です。統合が完了するまで `ready` は false です。
 
-Claude、Codex、agy ごとに `integrations[cli].ready` を確認します。ワーカーの起動時や引き継ぎ直後は false です。検証用に 1 ターン実行し、現在のワーカーが記録した完了イベント `turn.ended` を読み取ります。ログの復元が完了し、引き継ぎに未解決の問題がなく、対象 CLI に読み取り障害や一時停止中のストリームがないことも必要です。3 種類すべてが使用可能になると全体の `ready` が true になります。送信キューと受信側は別途確認してください。
+Claude、Codex、agy ごとに `integrations[cli].ready` を確認します。ワーカーの起動時や引き継ぎ直後は false です。検証用に 1 ターン実行し、現在のワーカーが記録した完了イベント `turn.ended` を読み取ります。ログの復元が完了し、引き継ぎに未解決の問題がなく、対象 CLI に読み取り障害や一時停止中のストリームがないことも必要です。3 種類すべてが使用可能になると全体の `ready` が true になります。送信キューと受信側は別途確認してください。macOS は agy の所有権確認に対応しないため、全体の `ready` は常に false です。対象 CLI ごとに機能と準備状態を確認してください。
 
-新規の会話に限り、最初の入力前に `start=process` で登録し、`session_id` を省略できます。`binding.session` がなくても同じインスタンスとログを使います。最初に報告されたセッションに一度だけ関連付けます。`journal.streams[].session_id` と `paused` を確認してください。過去の履歴があると `history_conflict` で停止します。再開と引き継ぎには `session_id` が必要です（`session_required`）。
+新規の会話に限り、最初の入力前に `start=process` で登録し、`session_id` を省略できます。`binding.session` がなくても同じインスタンスとログを使います。最初に報告されたセッションに一度だけ関連付けます。`journal.streams[].session_id` と `paused` を確認してください。過去の履歴があると `history_conflict` で停止します。再開と引き継ぎには `session_id` が必要です（`session_required`）。新しいインスタンスで既存の会話を再開するときは `session_id` を指定してください。省略すると新規の会話として扱われ、履歴があれば `history_conflict` になる場合があります。
 
 `agent.events` の `wait_ms` が未指定またはゼロなら即時に読み取ります。カーソル以降に確定したイベントが届くまで最大 `max_wait_ms`（25000）ミリ秒待機できます。上限を超えると `invalid_request` が返ります。切断すると待機を中止します。空のページでは停止や欠落を確認し、同じ位置で待機を続けます。イベントの `source_at_ms`、`observed_at_ms`、`committed_at_ms` は Unix 時刻のミリ秒値または null です。順序には `seq`、重複排除には `source_id` を使います。
 
@@ -703,6 +703,8 @@ Codex の rollout ファイルがまだない場合にも初回入力が必要�
 
 送信側は明示的に拒否されたイベントを隔離して保持し、後続の送信を続けます。待機操作のリクエスト ID がなければ `invalid_fact` と処置 `rejected` が返ります。旧版の `invalid_request` は応答 ID が一致し処置が正確に `rejected` の場合だけ個別の拒否として扱います。プロトコルエラー、`unsupported_ingest_version`、サービス停止時は受領確認の再試行枠を消費せずキュー全体を停止します。
 
+同じ内容の `agent.ingest` の再試行には、ログやプロセスの終了後も保存済みの `saved` を返します。撤回済みの権限要求には撤回の受領記録を返します。以下の拒否条件は未保存の事実に適用します。ソース競合で停止したログは新しい事実に `stream_fault` を返します。送信側は `journal_*` の再試行や利用不可の応答で対象ログだけを順序を保って保留し、ほかのログは送信します。ログやプロセスの終了後も未処理の権限要求を撤回します。
+
 プロセスが生存し、セッション識別、初回検証または一時停止の解除を待つ場合のみ、`agent.ingest` は `{"code":"ownership_unverified","message":"retry"}` を返します。事実の ID は変更しません。送信側は同一ログの後続分を保留し、他のログの配信を続けます。終了したログ（`stream_closed`）、終了したプロセス（`agent_exited`）、永続的な障害（例 `history_conflict`）、異なるセッション（`invalid_source`）は `message="rejected"` になります。`agent.events.open` で所有権が不明な場合も `rejected` です。引き継ぎでは最初の境界確認で `waiting_for_idle` を返します。前景でのアイドル状態の確認を 2 回待ちます。
 
 起動時の `journal_checking` では永続化機能は無効です。ディレクトリがない場合の `journal_not_open` では最初の `agent.events.open` が可能です。既存のディレクトリにデータベースがなければ `journal_missing` を返します。50 ミリ秒以内の解放確認は `journal.release=confirmed`、要求がキューで処理待ちの場合は `pending` です。後者で記録がなくても排他ロック取得と ID 照合に成功すれば `journal.transfer=recovered` となり、手動対応は不要です。解放失敗は `failed`、通知の欠落は `unknown` です。
@@ -749,6 +751,8 @@ Codex の rollout ファイルがまだない場合にも初回入力が必要�
 成功時には `wait` の有無にかかわらず `result.marked` を確認します。`true` の場合だけ印が付きます。`false`（先頭が `/` または永続ログの登録なし）の場合はダイジェストの一致を待たないでください。`agent.call`、`send_text`、手入力でも空値になるため、送信者は特定できません。予約中に対象が変わると `instance_mismatch`、登録の消失や予約の失敗（内部の `sequence_exhausted`、`journal_*`、`writer_busy` を含む）では未入力のまま `agent_busy` が返ります。
 
 永続ログに登録した端末では、`agent.prompt` ごとに最上位のリクエスト `id` を一意にしてください。可視の接頭辞は `[h:0000000001] `（小文字の十六進数 10 桁と末尾の空白 1 個）です。入力前に唯一の書き込みプロセスが単調増加し再利用しない 40 ビットの番号と UTF-8 リクエスト ID の完全な SHA-256 ダイジェストを永続化します。番号を使い切った場合は送信を拒否します。返す値は引き続き小文字の十六進数 64 桁です。この接頭辞は API 専用です。スラッシュコマンドは変更しません。`turn.started`、`turn.ended`、`exited` に `inputs` があるとき、同じ長さの `prompt_ids` の第 i 要素は `inputs[i]` のリクエストダイジェストです。印のない入力は `null` です。重複排除には元の入力 ID を使います。空の継続ターンでは両方とも空配列です。元の記録に印が残る必要があります。ログには入力本文を保存しません。
+
+`handoff_interrupted` または `release_unconfirmed` の場合は読み取りページの `result.stream.continuity_verified` を確認します。過去のファイル境界を持たない新規のフォアグラウンドプロセスではファイル作成前に連続性を確認できます。初回の観測後、連続性が確認され、停止していないか `next_turn` が許されていれば最初の入力を送れます。既存のチェックポイントは検証が必要です。`agent.control` のプロンプトでも `result.marked` を確認します。
 
 `agent.control` で `params.operation="agent.prompt"` の場合は最上位のリクエスト `id` から同じダイジェストを計算します。ライブ引き継ぎ後も元の `params.terminal_id` を使います。不一致時は入力せず `instance_mismatch` を返します。引き継ぎ中の `waiting_for_idle` は `recovery="retry"` です。転送中断時は送信前に `continuity_verified` を確認します。欠落がある場合も終了イベントを処理してください。
 

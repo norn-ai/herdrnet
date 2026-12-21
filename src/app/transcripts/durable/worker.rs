@@ -220,7 +220,8 @@ impl Active {
 }
 fn recovery(reason: &str) -> &'static str {
     match reason {
-        "agent_suspended"
+        "not_sampled"
+        | "agent_suspended"
         | "awaiting_metadata_timeout"
         | "writer_busy"
         | "retry_storage"
@@ -324,12 +325,12 @@ impl Session {
                 log.to_owned(),
                 Active {
                     identity,
+                    reported: (!lane.closed).then_some("not_sampled"),
                     suspended: lane.saved["suspended"] == true,
                     lane,
                     error,
                     retry: None,
                     waiting_since: None,
-                    reported: None,
                 },
             );
         }
@@ -367,6 +368,9 @@ impl Session {
             Method::AgentJournalRead(p) => {
                 let mut page = self.db.read(&p.log_id, &p.reader, p.after_seq)?;
                 if page["paused"].is_null() {
+                    if self.next.is_some() && !self.active.contains_key(&p.log_id) {
+                        self.load(&p.log_id,self.db.binding(&p.log_id)?)?;
+                    }
                     page["paused"] = json!(self.active.get(&p.log_id).and_then(|a| a.reported));
                 }
                 page["recovery"] = json!(page["paused"].as_str().map(recovery));
@@ -1493,6 +1497,10 @@ exit 0"#,
     fn permanent_fault_allows_process_recovery_without_duplicates() {
         resumption("fault");
     }
+    #[test]
+    fn first_read_waits_for_worker_sample() {
+        resumption("unsampled");
+    }
     fn resumption(mode: &str) {
         platform::AgyHelp::with_foreground_agy(std::thread::current().name().unwrap(), || {
             let home = std::env::home_dir().unwrap();
@@ -1529,6 +1537,14 @@ exit 0"#,
                     .method
             };
             let read = |log: &str| method("agent.events", json!({"log_id":log,"reader":"reader"}));
+            if mode == "unsampled" {
+                let page = s.api(read(&log), &Panes::new()).unwrap();
+                assert_eq!(page["paused"], "not_sampled");
+                assert_eq!(page["recovery"], "retry");
+                poll(&mut s, &p);
+                assert!(s.api(read(&log), &Panes::new()).unwrap()["paused"].is_null());
+                return;
+            }
             poll(&mut s, &p);
             if matches!(mode, "fault" | "close") {
                 let panes = Panes::from([("pane".into(), p.clone())]);

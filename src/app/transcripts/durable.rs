@@ -39,7 +39,7 @@ fn anchor(file: &std::fs::File, end: u64) -> Result<Value> {
 #[derive(Clone, Copy, Default)]
 struct Status {
     idle: Option<u64>,
-    agy_stop: Option<(u64, [u8; 32])>,
+    agy: crate::terminal::state::AgyProof,
 }
 
 #[derive(Default)]
@@ -191,7 +191,7 @@ impl Lane {
                     .len()
                     == end
             {
-                proof = reader.confirm_agy(self.status.agy_stop);
+                proof = reader.confirm_agy(self.status.agy);
                 if let Some(seq) = self.status.idle.filter(|_| reader.can_settle()) {
                     if previous == Some((seq, end)) {
                         reader.settle();

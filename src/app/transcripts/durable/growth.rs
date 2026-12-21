@@ -111,7 +111,7 @@ fn synthetic_fleet_storage() {
             let sz = lane.saved.to_string().len();
             cp += sz;
             peak = peak.max(sz);
-            let high = (ends + msg + if cli == "codex" { cmd } else { 0 }) as u64;
+            let high = (ends + msg + if cli == "codex" { cmd } else { turns - 1 }) as u64;
             total += high;
             logs.push((log, high));
         }
@@ -154,8 +154,8 @@ fn synthetic_fleet_storage() {
             total,
             match cli {
                 "codex" => 9196,
-                "claude" => 1497,
-                _ => 809,
+                "claude" => 1497 + 836,
+                _ => 809 + 266,
             }
         );
         println!("FLEET {cli} files={} events={total} empty={baseline} before={before} after={after} free={free} retained={} receipts={receipts} checkpoints={cp} largest={peak}",samples.len(),after-free);

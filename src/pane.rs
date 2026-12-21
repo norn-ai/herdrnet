@@ -2153,6 +2153,7 @@ impl PaneRuntime {
             initial_history_ansi: None,
             remote_answers: false,
             conversation_epoch: None,
+            agy_proof: None,
         }
     }
 
@@ -2365,6 +2366,7 @@ impl PaneRuntime {
             initial_history_ansi,
             remote_answers: _,
             conversation_epoch: _,
+            agy_proof: _,
         } = state;
         let pane_id = PaneId::from_raw(pane_id);
         use std::os::fd::FromRawFd;

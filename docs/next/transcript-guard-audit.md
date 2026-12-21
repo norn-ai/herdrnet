@@ -1229,7 +1229,7 @@ VB1, VB2 and VB3 first differed from the reference file at offsets 1536, 1024 an
 
 ## Status settlement
 
-The Linux follow-up covered 35 single changes. An isolated test build selected one bypass, omission or field substitution per process. Each listed test passed with the normal path selected and failed with the indicated change. The second distinct turn in ST2 raised a source conflict. ST6 appended another complete record after the snapshot. ST20 used a write-only descriptor for the same inode. ST33 and ST35 used a foreground PTY and reopened the journal across a simulated writer transfer. No live server participated.
+The initial Linux follow-up covered 35 single changes. Test names in ST1–ST35 refer to that revision. An isolated test build selected one bypass, omission or field substitution per process. Each listed test passed with the normal path selected and failed with the indicated change. The second distinct turn in ST2 raised a source conflict. ST6 appended another complete record after the snapshot. ST20 used a write-only descriptor for the same inode. ST33 and ST35 used a foreground PTY and reopened the journal across a simulated writer transfer. No live server participated.
 
 | ID | Change | Failing test |
 | --- | --- | --- |
@@ -1268,3 +1268,58 @@ The Linux follow-up covered 35 single changes. An isolated test build selected o
 | ST33 | Omit the worker's agy proof update | `status_handoff_requires_a_new_idle_observation_without_a_client` |
 | ST34 | Allow a tool-bearing step as the final candidate | `status_agy_tool_or_resumed_cancel_is_not_terminal` |
 | ST35 | Remove the worker's idle observation | `status_handoff_requires_a_new_idle_observation_without_a_client` |
+
+## Settlement review
+
+An isolated Linux test binary selected one change per process. All 48 controls passed and each corresponding mutation failed its assertion. The first four exercise real pane sampling before journal paging. SR22–24 use the Stop report path and include manifest serialization for a paired Stop. The earlier join test now covers separate inputs as `status_new_input_preserves_confirmed_candidate_and_rejects_stale_stop`. The verified-tail test now includes a system notification and a resumed response.
+
+| ID | Change | Failing test |
+| --- | --- | --- |
+| SR1 | Treat working as idle in sample_panes | `status_sampled_idle_requests_system_and_interrupts` |
+| SR2 | Ignore pending requests in sample_panes | `status_sampled_idle_requests_system_and_interrupts` |
+| SR3 | Retain completion proof on a system prompt | `status_sampled_idle_requests_system_and_interrupts` |
+| SR4 | Accept an unrelated interrupted message ID | `status_sampled_idle_requests_system_and_interrupts` |
+| SR5 | Accept a conflicting interruption row source | `status_sampled_idle_requests_system_and_interrupts` |
+| SR6 | Discard ID-less tool refusal evidence | `status_sampled_idle_requests_system_and_interrupts` |
+| SR7 | Skip Claude system continuation handling | `status_continuation_survives_replay_and_closes_in_order` |
+| SR8 | Skip agy continuation creation | `status_continuation_survives_replay_and_closes_in_order` |
+| SR9 | Omit the parent link | `status_continuation_survives_replay_and_closes_in_order` |
+| SR10 | Forget the task ID at launch | `status_task_notifications_retain_original_turn_across_other_inputs` |
+| SR11 | Ignore background tool use | `status_continuation_survives_replay_and_closes_in_order` |
+| SR12 | Omit the turn from continuation start and end keys | `status_task_notifications_retain_original_turn_across_other_inputs` |
+| SR13 | Replace the prior input without checking its boundary | `status_next_input_preserves_unproven_and_confirmed_turns` |
+| SR14 | Clear the isolated input without an end | `status_isolation_ends_once_before_clean_input` |
+| SR15 | Ignore completion before queued input | `status_next_input_preserves_unproven_and_confirmed_turns` |
+| SR16 | Split even a mid-turn queue | `status_claude_orders_progress_join_and_one_end_across_restart` |
+| SR17 | Join a bare agy input into the next turn | `status_next_input_preserves_unproven_and_confirmed_turns` |
+| SR18 | Invalidate the answer on SYSTEM_MESSAGE | `status_agy_requires_fresh_stop_and_verified_tail` |
+| SR19 | Trust clipping without a native marker | `status_agy_clipping_requires_marker_and_matching_edges` |
+| SR20 | Skip the clipped digest comparison | `status_agy_clipping_requires_marker_and_matching_edges` |
+| SR21 | Reuse the same Stop sequence | `status_agy_requires_fresh_stop_and_verified_tail` |
+| SR22 | Drop the restored agy proof | `status_sampled_agy_stop_survives_manifest_for_same_session` |
+| SR23 | Accept a different session on import | `status_sampled_agy_stop_survives_manifest_for_same_session` |
+| SR24 | Omit the agy background flag | `status_sampled_agy_stop_survives_manifest_for_same_session` |
+| SR25 | Publish on the first idle poll | `status_claude_orders_progress_join_and_one_end_across_restart` |
+| SR26 | Ignore unread bytes at a partial record | `status_agy_requires_fresh_stop_and_verified_tail` |
+| SR27 | Skip checkpoint anchor verification | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
+| SR28 | Remove the Claude sidechain exclusion | `claude_exclusions_are_independent_of_stop_and_shape` |
+| SR29 | Omit the contested range | `claude_rewind_after_conflict_never_replays_the_disputed_range` |
+| SR30 | Acknowledge past the offered prefix | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| SR31 | Accept a conflicting receipt digest | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| SR32 | Reclaim an incomplete segment | `only_whole_segments_can_be_reclaimed` |
+| SR33 | Skip the writer lock | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| SR34 | Omit the checkpoint update from the transaction | `transaction_abort_never_advances_checkpoint_or_receipt` |
+| SR35 | Remove continuation capability | `journal_capabilities_require_a_successful_open` |
+| SR36 | Remove background capability | `journal_capabilities_require_a_successful_open` |
+| SR37 | Remove end reasons | `journal_capabilities_require_a_successful_open` |
+| SR38 | Keep pending tool text across an unverified interruption | `claude_interrupt_cancels_pending_text_only_with_interrupt_evidence` |
+| SR39 | Ignore the Stop parent UUID | `status_claude_orders_progress_join_and_one_end_across_restart` |
+| SR40 | Accept a Stop that prevented completion | `status_claude_empty_end_checks_summary_and_rejects_foreign_stop` |
+| SR41 | Accept a foreign Stop session | `status_claude_empty_end_checks_summary_and_rejects_foreign_stop` |
+| SR42 | Skip the normal agy digest check | `status_agy_requires_fresh_stop_and_verified_tail` |
+| SR43 | Ignore held requests during confirmation | `status_claude_orders_progress_join_and_one_end_across_restart` |
+| SR44 | Omit the agy final reference | `status_agy_requires_fresh_stop_and_verified_tail` |
+| SR45 | Forget the candidate end record | `status_claude_orders_progress_join_and_one_end_across_restart` |
+| SR46 | Drop verified Claude cancellation | `status_sampled_idle_requests_system_and_interrupts` |
+| SR47 | Consume the task notification without opening a turn | `status_continuation_survives_replay_and_closes_in_order` |
+| SR48 | Admit historical interruptions as format evidence | `historical_claude_rows_require_uuid_and_all_exclusions` |

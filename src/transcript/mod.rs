@@ -15,7 +15,8 @@ pub(crate) fn source_id(cli: &str, session: &str, event: &Value) -> Value {
         cli,
         session,
         event["type"],
-        (cli == "codex" || event["type"] == "turn.ended").then_some(&event["turn_id"]),
+        (cli == "codex" || matches!(event["type"].as_str(), Some("turn.started" | "turn.ended")))
+            .then_some(&event["turn_id"]),
         event["id"],
         event["apiBlockIndex"]
     ])
@@ -106,6 +107,8 @@ pub(crate) struct Reader {
     settlement: settlement::Settlement,
     #[serde(default)]
     last_stop: u64,
+    #[serde(default)]
+    continuation: settlement::Continuation,
     turn: Option<String>,
     inputs: Vec<String>,
     seen: HashSet<String>,
@@ -232,6 +235,10 @@ impl Reader {
             self.issues.last_reason = Some(reason);
             self.issues.offset = self.offset;
         }
+        if self.status_journal() {
+            self.close_status("isolated", true);
+            self.continuation = Default::default();
+        }
         self.continued();
         self.isolating = true;
         self.pending = None;
@@ -253,7 +260,10 @@ impl Reader {
         match self.cli.as_str() {
             "codex" => self.codex(record, held)?,
             "claude" => {
-                if self.isolating && record["promptSource"] != "typed" {
+                if self.isolating
+                    && record["promptSource"] != "typed"
+                    && !(self.status_journal() && record["promptSource"] == "queued")
+                {
                     return Ok(());
                 }
                 self.claude(record)?;
@@ -283,7 +293,16 @@ impl Reader {
         loop {
             // Finishing a turn may emit a final and its end together. Leave
             // the next complete record in the file until both slots exist.
-            let slots = if self.end.is_some() { 2 } else { 1 };
+            let slots = if self.end.is_some()
+                || (self.status_journal()
+                    && self.cli == "agy"
+                    && self.turn.is_none()
+                    && self.continuation.previous.is_some())
+            {
+                2
+            } else {
+                1
+            };
             if !self.draining && self.events.len() + slots > MAX_EVENTS {
                 self.backpressured = true;
                 return Ok(());

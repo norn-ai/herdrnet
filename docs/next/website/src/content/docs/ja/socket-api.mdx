@@ -690,9 +690,13 @@ Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世�
 3. イベントとカーソルをローカルで同時にコミットしてから、`agent.ack` でページの `through` を確認します。応答消失時は再送できます。提供済みの連続位置を越える確認はできません。全登録読者の確認後に 256 件単位で完全な区間を回収できます。新規読者は保持範囲の下限から開始します。
 4. `ingest.version` 1 と非公開の永続送信キューを利用できる場合にのみ `agent.ingest` を使います。送信前に固定 ID と段階を保存します。タイムアウト、`retry`、`unavailable` の場合は元の操作を再送用に保持します。`error.code` で原因を確認し、`error.message` に従って処理します。`review`（`source_conflict`）、`register`（`unknown_log`）、`rejected` の場合は該当する操作だけを理由とともに隔離し、ほかの操作の送信を続けます。`result.stream.status` が `saved`、ログと段階が一致し、`seq` が正数であることを確認します。旧フックの成功応答では確認できません。段階は `tool_start`、`tool_success`、`tool_failure`、`completed`、`cancelled`、`request_open`、`request_withdraw` です。要求の両段階には元の数値の `request_id` が必要です。待機接続が切れた場合、開始の再送は取り下げとして記録されます。完了は証拠に限り、公開本文は検証済みファイルからのみ取得します。
 
-登録済みログの公開応答を順に処理します。`turn.ended` を受け取ったら、`event.final` を先行する応答の `source_id` 配列全体と照合します。ページの切り替えや確認応答の後も対応関係を保持します。null は最終応答がないことを示します。`reason` は `completed` または `cancelled` です。Codex は `complete="task_complete"` を宣言し、`evidence` に `task_complete` または `turn_aborted` を記録します。通常の最終応答は同じターンの完了記録と照合してから配信します。
+登録済みログの公開応答を順に処理します。`turn.ended` を受け取ったら、`event.final` を先行する応答の `source_id` 配列全体と照合します。ページの切り替えや確認応答の後も対応関係を保持します。null は最終応答がないことを示します。Codex の `reason` は `completed` または `cancelled` です。Codex は `complete="task_complete"` を宣言し、`evidence` に `task_complete` または `turn_aborted` を記録します。通常の最終応答は同じターンの完了記録と照合してから配信します。
 
-第 2 世代の永続ログが利用可能な場合、対話モードの Claude と agy は `complete="status"` と `final="turn.ended.final"` を宣言し、`complete_paused` を省略します。検証済みの本文はすぐに進捗として配信します。次のポーリングで同じ待機状態（done 表示を含む）、セッション、ターン、検証済みのファイル末尾を再確認します。応答待ち、バックグラウンド処理、未完の行、未読データ、読み取りエラーがあれば確定を保留します。確認後に `evidence="status_idle"` の終了イベントを一度だけ追加します。Claude は `end_turn` ブロックと同じ記録チェーン上で終了を許可する Stop の概要を照合します。agy はツール呼び出しのないステップと、正常終了かつバックグラウンド処理なしを示す公式 Stop の報告を照合します。後続作業や追加入力で候補は無効になります。キャンセルには Claude の中断記録または agy のキャンセル済みステップと、ターン全体の停止確認が必要です。確定前にプロセスが終了すると `exited` を配信します。
+第 2 世代の永続ログが利用可能な場合、対話モードの Claude と agy は `complete="status"`、`final="turn.ended.final"`、`continuation="turn.started.continues_turn_id"`、`background="turn.ended.background_pending"`、`end_reasons=["completed","cancelled","unconfirmed"]` を宣言し、`complete_paused` を省略します。検証済みの本文はすぐに進捗として配信します。
+
+`evidence="status_idle"` には、待機状態、セッション、ターン、検証済みのファイル末尾が 2 回の観測で一致する必要があります。応答待ち、未完の行、未読データ、読み取りエラーがあれば確定を保留します。Claude は `end_turn` と同じ記録チェーン上で終了を許可する Stop の概要を照合します。agy は切り詰めの印がある場合も、ツール呼び出しのない応答を公式の Stop と照合します。バックグラウンド処理だけでは確定を保留しません。`background_pending` が真なら後続処理があり得ます。確定後にシステムが開始する継続ターンには独自の `turn.started`、応答、`turn.ended` があります。`inputs=[]` で、開始と終了の両方に元のターンを指す `continues_turn_id` が付きます。
+
+Claude のキュー入力は完了確認前に記録されると同じターンに加わり、確認後なら新しいターンを開始します。新しいターンは `evidence="next_input"` で前のターンを終了できます。中断記録またはモデルのキャンセル済みステップがキャンセルの証拠になります。完了もキャンセルも確認できない場合は `unconfirmed` で終了します。記録の隔離時も `evidence="isolated"` で未確定のターンを終了します。`cancelled` と `unconfirmed` の `final` は null です。
 
 ### ライブ記録イベント
 
@@ -730,7 +734,7 @@ Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世�
 
 Claude と Codex は新しい記録を読み取った後に書き込みプロセスを再確認し、確認後に公開します。競合や確認失敗で終了時の読み取りが検証済み範囲に限られる場合、`exited` の `writer_issue`、`drain_limit_bytes`、`tail_excluded` が原因、上限、末尾の除外の有無を示します。完了状態はこの範囲に適用され、未検証の末尾は公開されません。
 
-本文には独立した二つのフラグがあります。`source_truncated` は agy が `truncated_fields` に `content` を記録し、本文の先頭部分だけを保存したことを示します。`display_truncated` は Herdr が 64 KiB の表示上限に合わせて UTF-8 文字境界で切り詰めたことを示します。該当する理由を個別に表示してください。どちらかが真の場合、`truncated` は真です。
+本文には独立した二つのフラグがあります。`source_truncated` は agy が `truncated_fields` に `content` を記録し、本文の一部だけを保存したことを示します。`display_truncated` は Herdr が 64 KiB の表示上限に合わせて UTF-8 文字境界で切り詰めたことを示します。該当する理由を個別に表示してください。どちらかが真の場合、`truncated` は真です。
 
 同じセッションに別の有効な Claude プロセスの登録がある場合や、確認可能な別のプロセスが Codex ファイルを書き込み用に開いている場合、`writer_conflict` で一時停止します。検証済みの返信とターン終了イベントは保留解除後に配信されます。最後に検証したファイル長から競合解消を最初に確認した時点の末尾までの区間にかかるレコードを読み飛ばし、新しいターンを待ちます（`waiting_for_clean_turn`）。未知の Claude アシスタント形式は現在のターンだけを隔離し、理由を `last_turn_issue` に残します。
 

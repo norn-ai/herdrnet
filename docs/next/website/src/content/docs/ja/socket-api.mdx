@@ -665,6 +665,8 @@ Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世�
 
 最初のサンプルまで開いたストリームは `paused="not_sampled"` と `recovery="retry"` を返します。入力を待ってください。読み取りページを優先します。info での `source_conflict` などの表示は一周期遅れることがあります。終了時に末尾の行が未完成なら欠落として報告します。
 
+Codex の終了イベントでは `inputs=[]` と `prompt_ids=[]` になる場合があります。明示的に終了したログで処理済みの入力は、再読しても新しいログの終了イベントから除外されます。
+
 `agent.events` は `result.stream.paused` と並べて `recovery` を返します。`journal.streams[]` も同じです。`null` は停止なし、`next_turn` は新しい入力で隔離解除、`retry` は次の確認まで待機、`new_binding` は再登録または手動確認を示します。通常の送信条件も適用されます。`handoff_interrupted` または `release_unconfirmed` の場合は各ストリームの真偽値 `continuity_verified` を確認してください。所有者とチェックポイントの検証後に個別に読み取りを再開できます。欠落は照合が必要です。読み込みが完了し全件が検証されると `journal.transfer` は `recovered` になります。停止中でも終了イベントを処理してください。
 
 実行中に紐付けが変わると、旧ログは `reason="binding_changed"`、`drain_complete=false`、`gap_from_byte` を持つ一度の `exited` で終了します。プロセスは生存している場合があります。追記時は同じ確認周期内でも所有者を再検証します。ライブ引き継ぎではマニフェストの `panes[].terminal_id` により同一 PTY の `agent.get` の `result.agent.terminal_id` を維持します。コールド復元や新しい PTY では新しい ID を割り当てます。

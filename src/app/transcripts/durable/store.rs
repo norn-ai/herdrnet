@@ -711,10 +711,47 @@ impl Store {
                     }
                 }
                 if duplicate {
+                    positions.push(0);
                     continue;
                 }
             }
-            let body = f.event.to_string();
+            let mut event = f.event.clone();
+            let mut settled = Vec::new();
+            if matches!(event["type"].as_str(), Some("turn.ended" | "exited")) {
+                if let Some(inputs) = f.event["inputs"].as_array() {
+                    let mut keep = Vec::new();
+                    for (n, input) in inputs.iter().enumerate() {
+                        let source = json!(["settled", input]).to_string();
+                        let mut prior = false;
+                        for old in self.predecessors.get(log).into_iter().flatten() {
+                            if tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM receipts WHERE log=? AND source=?)",
+                                params![old, source],
+                                |r| r.get::<_, bool>(0),
+                            )? {
+                                prior = true;
+                                break;
+                            }
+                        }
+                        if !prior {
+                            keep.push(n);
+                            settled.push(source);
+                        }
+                    }
+                    if keep.len() != inputs.len() {
+                        for name in ["inputs", "prompt_ids"] {
+                            if let Some(items) = f.event[name].as_array() {
+                                event[name] = Value::Array(
+                                    keep.iter()
+                                        .map(|n| items.get(*n).cloned().unwrap_or_default())
+                                        .collect(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            let body = event.to_string();
             let digest = Sha256::digest(body.as_bytes()).to_vec();
             let prior: Option<(Vec<u8>, u64)> = tx
                 .query_row(
@@ -744,6 +781,14 @@ impl Store {
                 "INSERT INTO receipts VALUES(?,?,?,?)",
                 params![log, key, digest, high],
             )?;
+            // These internal receipt keys outlive reclaimed events. A later
+            // process scan may see the same native input in a different turn.
+            for source in settled {
+                tx.execute(
+                    "INSERT OR IGNORE INTO receipts VALUES(?,?,?,?)",
+                    params![log, source, digest, high],
+                )?;
+            }
             if f.event["type"] == "integration" {
                 let id = json!([f.event["turn_id"], f.event["id"]]).to_string();
                 match f.event["action"].as_str() {

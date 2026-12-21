@@ -1023,7 +1023,10 @@ impl Journal {
                     }
                     Work::Call(req, reply) => {
                         let Request { id, method } = *req;
-                        let opening = matches!(method, Method::AgentJournalOpen(_));
+                        let opening = matches!(
+                            method,
+                            Method::AgentJournalOpen(_) | Method::AgentJournalClose(_)
+                        );
                         let retiring = matches!(method, Method::AgentJournalRetireReader(_));
                         let Ok(result) =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1695,6 +1698,18 @@ exit 0"#,
                 let page = s.api(read(&new), &panes).unwrap();
                 assert_eq!(page["last_seq"], 2, "{page}");
                 assert_eq!(page["events"][1]["event"]["text"], "Choose?");
+                if mode == "close" {
+                    let close =
+                        method("agent.events.close", json!({"log_id":new,"instance":"new"}));
+                    s.api(close, &panes).unwrap();
+                    let page = s.api(read(&new), &panes).unwrap();
+                    let last = &page["events"].as_array().unwrap().last().unwrap()["event"];
+                    assert_eq!(last["type"], "exited");
+                    assert!(
+                        last["inputs"].as_array().is_none_or(Vec::is_empty),
+                        "{last}"
+                    );
+                }
                 return;
             }
             if mode == "change" {

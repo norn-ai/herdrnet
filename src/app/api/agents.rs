@@ -490,7 +490,7 @@ impl App {
                 }
             }
         }
-        self.finish_prompt(request.id, params, respond_to);
+        self.finish_prompt(request.id, params, respond_to, false);
         true
     }
 
@@ -525,7 +525,7 @@ impl App {
             return;
         }
         p.params.text = format!("[h:{marker}] {}", p.params.text);
-        self.finish_prompt(p.id, p.params, p.reply);
+        self.finish_prompt(p.id, p.params, p.reply, true);
     }
 
     fn finish_prompt(
@@ -533,12 +533,15 @@ impl App {
         id: String,
         params: AgentPromptParams,
         respond_to: std::sync::mpsc::Sender<String>,
+        marked: bool,
     ) {
         match self.queue_agent_prompt(id, params) {
             Ok((id, agent, completion)) => {
                 std::thread::spawn(move || {
                     let response = match wait_for_submission(completion) {
-                        Ok(()) => encode_success(id, ResponseResult::AgentPrompted { agent }),
+                        Ok(()) => {
+                            encode_success(id, ResponseResult::AgentPrompted { agent, marked })
+                        }
                         Err(failure) => failure.encode(id),
                     };
                     let _ = respond_to.send(response);
@@ -1087,6 +1090,10 @@ mod tests {
         let response = response_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("agent prompt responds after submission");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&response).unwrap()["result"]["marked"],
+            false
+        );
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
         let ResponseResult::AgentPrompted { agent, .. } = success.result else {
             panic!("expected prompted response");

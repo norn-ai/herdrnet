@@ -229,7 +229,15 @@ pub(super) fn prompt_agent(
     );
     #[cfg(not(windows))]
     let prompt_response = dispatch_to_app_with_timeout(prompt_request, api_tx, None);
-    let Ok(prompted) = agent_from_response(&request_id, &prompt_response) else {
+    let Ok(SuccessResponse {
+        result:
+            ResponseResult::AgentPrompted {
+                agent: prompted,
+                marked,
+            },
+        ..
+    }) = serde_json::from_str(&prompt_response)
+    else {
         return Ok(Some(prompt_response));
     };
     if !agent_wait_identity_matches(
@@ -289,7 +297,7 @@ pub(super) fn prompt_agent(
         };
     }
     if agent_wait_matches(&initial, &until, None) {
-        return agent_prompt_success(request_id, initial).map(Some);
+        return agent_prompt_success(request_id, initial, marked).map(Some);
     }
 
     let Some(outcome) = wait_for_resolved_agent(
@@ -318,7 +326,7 @@ pub(super) fn prompt_agent(
         AgentWaitOutcome::Matched(agent) => *agent,
         AgentWaitOutcome::Response(response) => return Ok(Some(response)),
     };
-    agent_prompt_success(request_id, agent).map(Some)
+    agent_prompt_success(request_id, agent, marked).map(Some)
 }
 
 fn remaining_timeout_ms(total_ms: Option<u64>, started: std::time::Instant) -> Option<u64> {
@@ -331,10 +339,11 @@ fn remaining_timeout_ms(total_ms: Option<u64>, started: std::time::Instant) -> O
 fn agent_prompt_success(
     request_id: String,
     agent: crate::api::schema::AgentInfo,
+    marked: bool,
 ) -> std::io::Result<String> {
     serde_json::to_string(&SuccessResponse {
         id: request_id,
-        result: ResponseResult::AgentPrompted { agent },
+        result: ResponseResult::AgentPrompted { agent, marked },
     })
     .map_err(std::io::Error::other)
 }

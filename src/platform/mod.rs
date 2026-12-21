@@ -5,6 +5,8 @@
 
 #[cfg(unix)]
 pub(crate) mod ssh_agent;
+#[cfg(unix)]
+pub(crate) mod unix_read;
 
 pub(crate) struct HostShutdownMonitor {
     task: Option<tokio::task::JoinHandle<()>>,

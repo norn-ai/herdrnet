@@ -170,10 +170,11 @@ pub(crate) fn send_notification_callback(
     }
     let mut stream = UnixStream::connect(path)?;
     stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(&bytes)?;
     let mut response = String::new();
-    stream.take(1024).read_to_string(&mut response)?;
+    super::unix_read::timed(&mut stream, Duration::from_secs(2), |reader| {
+        reader.take(1024).read_to_string(&mut response)
+    })?;
     if response == "queued\n" {
         Ok(())
     } else {

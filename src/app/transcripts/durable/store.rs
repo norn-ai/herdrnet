@@ -788,6 +788,18 @@ impl Store {
                 }
             }
             let mut event = f.event.clone();
+            // Reply receipts survive acknowledgement and reclamation.
+            // A reply deduplicated against a predecessor belongs only there.
+            if event["type"] == "turn.ended"
+                && !event["final"].is_null()
+                && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM receipts WHERE log=? AND source=?)",
+                    params![log, event["final"].to_string()],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                event["final"] = Value::Null;
+            }
             let mut settled = Vec::new();
             if matches!(event["type"].as_str(), Some("turn.ended" | "exited")) {
                 if let Some(inputs) = f.event["inputs"].as_array() {

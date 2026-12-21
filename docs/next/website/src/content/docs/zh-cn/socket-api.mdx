@@ -647,7 +647,9 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 回退第一轮前保存日志库 ID、流 ID 和读者确认位置。切回时直接使用能重新核验缺失对话代次的版本，等待持久化能力恢复并核对日志身份。写锁竞争期间 `journal_id` 可能仅为预期值。能核实进程、原生会话、唯一匹配的数据库代次和文件连续性时，重开原实例，从上次确认位置续读。降级期间写入且仍保留的文件记录可以补采，从未入队的 hook 事实无法重建。
 
-本地调用 `agent.events.close`，传 `params={"log_id":"L","instance":"I"}`。匹配时始终返回 `result.stream={"log_id":"L","instance":"I","closed":true}`，可重复调用。错误为 `unknown_log` 或 `instance_mismatch`。主动关闭以一条未完整补读的 `exited`（`reason="detached"`、`gap_from_byte`）结束，保留读者、游标和按原回收规则可回放的事件。同一进程和会话仍能发布时（含挂起），另一实例会收到 `instance_conflict`。关闭或永久源故障后，核对缺口并用新实例按 `start=process` 重开。旧流回执在回收后仍能阻止重复发布。用 `start=takeover` 会跳过包括缺口在内的已有字节。
+本地调用 `agent.events.close`，传 `params={"log_id":"L","instance":"I"}`。成功时返回 `result.stream={"log_id":"L","instance":"I","closed":true}`。主动关闭尚未结束的流会追加一次未完整补读的 `exited`（`reason="detached"`、`gap_from_byte`）。重复关闭或关闭已退出的流不会追加事件。保留读者、游标和正常回放期限。除 `unknown_log`、`instance_mismatch` 外，还可能遇到日志校验、写锁和存储错误。以相同实例和绑定重开会返回已关闭的旧流。恢复时先核对缺口并关掉旧流，再用新实例、`start=process` 和原生 `session_id` 开流。挂起或因 `invalid_record` 等未持久化的 `new_binding` 原因暂停的流也可能导致 `instance_conflict`。接管会跳过现有字节。
+
+替代流不会重新发布旧流已发布的回复，回收事件后仍保留回执。`turn.ended.final` 只引用本流已发布的回复。若回复仅在旧流中发布，替代流返回 `final=null`。agy 上一轮的后台汇报可能早于新一轮 Stop 的采样。此时后续无工具调用的汇报作为进展发布，不会替换当前轮的回答。
 
 故障后先重开再关旧流时，两条流可以按任一顺序结束。发布缓冲记录前都会核对对方保留的回执。
 
@@ -657,7 +659,7 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 打开日志失败后，身份检查、回滚预演和读写打开共用退避期限。间隔从 250 毫秒逐次翻倍至 8 秒，到达 10 秒写锁告警界限时会提前复查。`journal.retry_delay_ms` 给出上次安排的等待毫秒数。等待期间请求直接返回已记录的错误，持久化能力保持关闭。到期后的首次轮询会自动重试，核验成功后清除错误和等待间隔。交接时收到释放通知或连接断开，后台线程立即重新核验。若锁仍被占用，重试间隔从 250 毫秒重新开始，锁竞争告警计时保持不变。
 
-只有原进程存活时核验过的前缀能发布事件。退出时用独立的解析器检查后续字节，不推进读取游标。完整且不影响事件或待处理工作的记录（如 Claude 最后的 `cost-state`）允许 `drain_complete=true`。无法核实归属的回复或不完整的尾部会标记 `tail_excluded=true`、`drain_complete=false` 和 `gap_from_byte`，回放页报告相同缺口。
+只有原进程存活时核验过的前缀能发布事件。退出时独立检查新增字节。完整且不影响事件或待处理工作的记录（如 Claude 最后的 `cost-state`）允许 `drain_complete=true`。无法核实的新增内容会标记 `tail_excluded=true`、`drain_complete=false` 和 `gap_from_byte`。若已核验前缀末尾是半行且文件未再增长，`drain_error="incomplete_exit"` 本身不产生缺口，连续性可以仍为已验证。
 
 挂起时的 `agent_suspended` 状态跨重启和交接保留。进程在前台或后台恢复后，核验进程、会话和文件归属，再继续读取原日志。前台恢复后，匹配的权限请求可在下一次采样前到达。请复用原 `instance` 和读者。
 
@@ -720,7 +722,9 @@ Codex 的结束事件可以带 `inputs=[]` 和 `prompt_ids=[]`。主动关闭后
 
 恢复持久日志登记期间，普通提示可能返回 `agent_busy`，此时终端没有收到输入。请在下一次采样后用新的请求 `id` 重试。
 
-在已登记持久日志的终端上，每次 `agent.prompt` 使用唯一的顶层请求 `id`。可见前缀为 `[h:0000000001] `（十位小写十六进制数，末尾一个空格）。输入前，日志的唯一写入者持久保存单调递增、不复用的 40 位序号和请求 ID 的 UTF-8 字节的完整 SHA-256 摘要。序号耗尽则拒绝提交。接口返回的摘要仍为 64 位小写十六进制。该前缀保留给 API，斜杠命令原样提交。`turn.started`、`turn.ended` 和 `exited` 含 `inputs` 时，同时带有等长数组 `prompt_ids`。第 i 项是 `inputs[i]` 对应的请求摘要，未标记的终端输入为 `null`。按原生输入 ID 去重。空续写轮以两个空数组开始。原生记录必须保留标记。日志不复制输入正文。
+每次 `agent.prompt` 成功后检查 `result.marked`，带 `wait` 时也一样。仅 `true` 表示已插入标记。`false` 表示原文以 `/` 开头或没有打开的持久登记，此时不要等待摘要匹配。`agent.call`、`send_text` 和手动输入也会产生空值，不能据此判断发送者。预留期间目标改变返回 `instance_mismatch`。登记消失或预留失败（包括内部的 `sequence_exhausted`、`journal_*` 和 `writer_busy`）会返回 `agent_busy`，终端没有收到输入。
+
+在已登记持久日志的终端上，每次 `agent.prompt` 使用唯一的顶层请求 `id`。可见前缀为 `[h:0000000001] `（十位小写十六进制数，末尾一个空格）。输入前，日志的唯一写入者持久保存单调递增、不复用的 40 位序号和请求 ID 的 UTF-8 字节的完整 SHA-256 摘要。序号耗尽则拒绝提交。接口返回的摘要仍为 64 位小写十六进制。该前缀保留给 API，斜杠命令原样提交。`turn.started`、`turn.ended` 和 `exited` 含 `inputs` 时，同时带有等长数组 `prompt_ids`。第 i 项是 `inputs[i]` 对应的请求摘要，未标记的输入为 `null`。按原生输入 ID 去重。空续写轮以两个空数组开始。原生记录必须保留标记。日志不复制输入正文。
 
 Claude 在确认完成前写入的排队输入并入当前轮，确认完成后写入的另起一轮。新一轮可以用 `evidence="next_input"` 结束上一轮。中断记录或模型取消步骤可证明取消。无法证明完成或取消时，上一轮以 `unconfirmed` 结束。隔离记录时也会用 `evidence="isolated"` 结束未决轮次。`cancelled` 和 `unconfirmed` 的 `final` 均为 null。Claude 或 agy 进程退出时，若仍有未结算的轮次，日志会在已验证的回复之后发布一次 `exited`，终止其 `turn_id` 对应的全部未决 `inputs`。
 

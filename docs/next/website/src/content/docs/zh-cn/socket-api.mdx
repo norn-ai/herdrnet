@@ -736,6 +736,8 @@ Codex 的结束事件可以带 `inputs=[]` 和 `prompt_ids=[]`。主动关闭后
 
 退出时，已有完成或取消证据的轮次先发布 `turn.ended`（`evidence="exit"`），再发布 `exited`。后者只终止未结算输入，包括 Codex 的未结束轮次。绑定变化结束旧流时采用同一规则。
 
+恢复持久日志登记期间，普通提示可能返回 `agent_busy`，此时终端没有收到输入。请在下一次采样后用新的请求 `id` 重试。
+
 在已登记持久日志的终端上，每次 `agent.prompt` 使用唯一的顶层请求 `id`。可见前缀为 `[h:0000000001] `（十位小写十六进制数，末尾一个空格）。输入前，日志的唯一写入者持久保存单调递增、不复用的 40 位序号和请求 ID 的 UTF-8 字节的完整 SHA-256 摘要。序号耗尽则拒绝提交。接口返回的摘要仍为 64 位小写十六进制。该前缀保留给 API，斜杠命令原样提交。`turn.started`、`turn.ended` 和 `exited` 含 `inputs` 时，同时带有等长数组 `prompt_ids`。第 i 项是 `inputs[i]` 对应的请求摘要，未标记的终端输入为 `null`。按原生输入 ID 去重。空续写轮以两个空数组开始。原生记录必须保留标记。日志不复制输入正文。
 
 使用 `agent.control` 且 `params.operation="agent.prompt"` 时，用最外层请求 `id` 计算相同的摘要。热交接后沿用原 `params.terminal_id`。实例条件不符时返回 `instance_mismatch`，不向终端写入。接管时 `waiting_for_idle` 对应 `recovery="retry"`。交接中断时在提交前检查 `continuity_verified`。即使存在缺口，也要继续处理流中的终止事件。

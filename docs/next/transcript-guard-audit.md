@@ -1363,3 +1363,20 @@ The unchanged implementation passed all five checks.
 
 The reconciliation test injects both failures at the result boundary because
 the read path detects gaps independently of the current ingest implementation.
+
+### Foreground resume without a second SessionStart
+
+The foreground fixture clears the pane session, resumes the original job,
+then appends two batches and reopens the journal. Each change below failed
+the named test on Linux. The unchanged tests passed. An isolated test build
+selected one mutation per process.
+
+| Change | Detecting test |
+| --- | --- |
+| Require another session report on foreground return | `foreground_return_continues_the_same_stream` |
+| Ignore a different foreground CLI | `foreground_return_requires_the_bound_agent_and_session` |
+| Allow an unconfirmed candidate without a verified prefix to resume | `foreground_return_cannot_confirm_a_candidate_file` |
+| Omit the resume marker from the atomic epoch update | `foreground_return_continues_the_same_stream` |
+| Omit the in-memory resume marker | `foreground_return_continues_the_same_stream` |
+| Ignore the marker when admitting subsequent pages | `foreground_return_continues_the_same_stream` |
+| Drop the marker on the next checkpoint | `foreground_return_continues_the_same_stream` |

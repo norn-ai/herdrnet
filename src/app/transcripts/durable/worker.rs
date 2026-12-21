@@ -183,7 +183,11 @@ impl Active {
         let background = self.suspended
             && (p.exited || platform::foreground_process_group_id(p.child) != Some(i.pid));
         if self.suspended {
-            if !background && (p.session.is_none() || p.cli.as_ref() != Some(&i.cli)) {
+            // fg does not repeat SessionStart. A candidate file alone has never
+            // been confirmed, so it cannot substitute for the missing report.
+            if (!background && p.cli.as_ref() != Some(&i.cli))
+                || (p.session.is_none() && self.lane.scan.verified_end.is_none())
+            {
                 return Err(Failure("agent_suspended"));
             }
         } else if !i.matches(p) {
@@ -244,6 +248,7 @@ impl Active {
             self.identity.epoch = p.epoch;
             if let Some(state) = self.lane.saved.as_object_mut() {
                 state.remove("suspended");
+                state.insert("resumed".into(), json!(true));
             }
             self.suspended = false;
         }
@@ -252,7 +257,7 @@ impl Active {
             log,
             &self.identity.binding(),
             snapshot,
-            background || p.session.is_some(),
+            background || p.session.is_some() || self.lane.saved["resumed"] == true,
             !background && p.held,
             sweep,
         )
@@ -1508,6 +1513,14 @@ exit 0"#,
         resumption("fg");
     }
     #[test]
+    fn foreground_return_requires_the_bound_agent_and_session() {
+        resumption("wrong-agent");
+    }
+    #[test]
+    fn foreground_return_cannot_confirm_a_candidate_file() {
+        resumption("candidate");
+    }
+    #[test]
     fn suspended_handoff_resumes_the_original_log() {
         resumption("handoff");
     }
@@ -1702,6 +1715,9 @@ exit 0"#,
                 assert!(s.api(read(&log), &Panes::new()).unwrap()["paused"].is_null());
                 return;
             }
+            if mode == "candidate" {
+                p.session = None;
+            }
             poll(&mut s, &p);
             if mode == "conflict" {
                 for id in [11, 12] {
@@ -1840,7 +1856,11 @@ exit 0"#,
             }
             p.epoch = 2;
             p.exited = true;
-            p.session = None;
+            // Keep the existing session for the pre-tick permission race.
+            // The other jobs lose the pane's session when the shell returns.
+            if mode != "request" {
+                p.session = None;
+            }
             poll(&mut s, &p);
             if matches!(mode, "restart" | "handoff") {
                 if mode == "handoff" {
@@ -1873,7 +1893,24 @@ exit 0"#,
             }
             p.epoch = 3;
             p.exited = false;
-            p.session = Some("main".into());
+            if mode == "wrong-agent" {
+                p.cli = Some("codex".into());
+                poll(&mut s, &p);
+                assert_eq!(s.active[&log].reported, Some("agent_suspended"));
+                p.cli = Some("agy".into());
+                p.session = Some("another".into());
+                poll(&mut s, &p);
+                let page = s.db.read(&log, "reader", None).unwrap();
+                assert_eq!(page["events"][0]["event"]["reason"], "binding_changed");
+                return;
+            }
+            if mode == "candidate" {
+                fs::write(&path, lines(&rows)).unwrap();
+                poll(&mut s, &p);
+                assert_eq!(s.active[&log].reported, Some("agent_suspended"));
+                assert_eq!(s.db.read(&log, "reader", None).unwrap()["last_seq"], 0);
+                return;
+            }
             if mode == "request" {
                 p.waiting.insert(9, Arc::new(AtomicBool::new(true)));
                 let request = Method::AgentIngest(Ingest {
@@ -1891,8 +1928,14 @@ exit 0"#,
                 assert_eq!(s.db.read(&log, "reader", None).unwrap()["last_seq"], 1);
                 return;
             }
-            fs::write(&path, lines(&rows)).unwrap();
             poll(&mut s, &p);
+            assert_eq!(s.db.checkpoint(&log).unwrap().1["resumed"], true);
+            // No second SessionStart. Verify a later append too, after the
+            // suspended flag has been cleared and the epoch persisted.
+            fs::write(&path, lines(&rows[..3])).unwrap();
+            poll(&mut s, &p);
+            assert_eq!(s.db.read(&log, "reader", None).unwrap()["last_seq"], 2);
+            fs::write(&path, lines(&rows)).unwrap();
             poll(&mut s, &p);
             let page = s.db.read(&log, "reader", None).unwrap();
             assert_eq!(page["last_seq"], 4, "{page}");
@@ -1901,6 +1944,7 @@ exit 0"#,
             assert_eq!(s.active[&log].identity.epoch, p.epoch);
             drop(s);
             let mut reopened = Session::open(&home.join("journal")).unwrap();
+            assert_eq!(reopened.active[&log].lane.saved["resumed"], true);
             poll(&mut reopened, &p);
             assert_eq!(reopened.active[&log].identity.epoch, p.epoch);
             let page = reopened.db.read(&log, "reader", None).unwrap();

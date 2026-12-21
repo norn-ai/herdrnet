@@ -3120,10 +3120,7 @@ fn run_journal_transfer(base: &Path, delay_release: bool, downgrade: bool, resum
             wait_for_agent(&api, pane_id, "resumed Codex", |r| {
                 r["result"]["agent"]["agent"] == "codex"
             });
-            call(
-                "pane.report_agent_session",
-                json!({"pane_id":pane,"agent":"codex","source":"herdr:codex","seq":4,"agent_session_id":"main","session_start_source":"startup"}),
-            );
+            // fg does not run SessionStart again.
         }
         reply("second");
         let page = wait(2);

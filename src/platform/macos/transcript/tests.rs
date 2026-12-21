@@ -172,3 +172,44 @@ fn foreground_pty_checks_identity_before_and_after_open() {
     child.wait().unwrap();
     assert_eq!(journal_process(pid, born), Ok(JournalProcess::Gone));
 }
+
+#[test]
+fn writer_probe_uses_metadata_without_requesting_protected_paths() {
+    let file = tempfile::tempfile().unwrap();
+    let meta = file.metadata().unwrap();
+    let probe = writer_vnode(std::process::id(), file.as_raw_fd()).unwrap();
+    assert!(probe.writable());
+    assert_eq!(probe.key(), (meta.dev(), meta.ino()));
+    let denied = || Err(io::Error::from_raw_os_error(libc::EPERM));
+    assert!(writer_evidence(denied()).is_err());
+    assert!(
+        writer_evidence(Err(io::Error::from_raw_os_error(libc::EBADF)))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn protected_metadata_needs_both_process_and_file_controls() {
+    let file = tempfile::tempfile().unwrap();
+    let meta = file.metadata().unwrap();
+    let key = (meta.dev(), meta.ino());
+    let pid = std::process::id();
+    let denied = || Err(io::Error::from_raw_os_error(libc::EPERM));
+    let mut writers = Writers::default();
+    // No evidence that the process allows even a single fd query.
+    assert!(writers.scan(pid, &[1], |_| denied()).is_none());
+    let mut writers = Writers::default();
+    let probe = |fd| {
+        if fd == 1 {
+            denied()
+        } else {
+            writer_vnode(pid, file.as_raw_fd())
+        }
+    };
+    // The second, live descriptor remains a conflict even when its peer is hidden.
+    assert!(writers.scan(pid, &[1, 2], probe).is_some());
+    assert!(writers.by_file.contains_key(&key));
+    assert!(writers.covers(key));
+    assert!(!writers.covers((key.0, key.1 + 1)));
+}

@@ -1676,6 +1676,11 @@ mod tests {
             if !held {
                 writeln!(writer, "{end}").unwrap();
             }
+            // Keep a real pinned vnode for the exit writer check. No writer
+            // is live at this point.
+            drop(writer);
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata().unwrap();
             assert!(tx
                 .send(Scan {
                     file: Some(file),
@@ -1684,8 +1689,8 @@ mod tests {
                         pid: 42,
                         born: 1,
                         since: 0,
-                        device: 1,
-                        inode: 1
+                        device: meta.dev(),
+                        inode: meta.ino()
                     }),
                     ..Default::default()
                 })

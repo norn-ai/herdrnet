@@ -192,26 +192,38 @@ impl VnodeFd {
     }
 }
 fn vnode(pid: u32, fd: i32) -> io::Result<VnodeFd> {
+    read_vnode(pid, fd, true)
+}
+
+// Competitors need only FWRITE and (device,inode). Darwin checks
+// mac_vnode_check_fsgetpath for PROC_PIDFDVNODEPATHINFO, even when a
+// caller can read the same descriptor via PROC_PIDFDVNODEINFO.
+fn writer_vnode(pid: u32, fd: i32) -> io::Result<VnodeFd> {
+    read_vnode(pid, fd, false)
+}
+
+fn read_vnode(pid: u32, fd: i32, with_path: bool) -> io::Result<VnodeFd> {
+    const PROC_PIDFDVNODEINFO: i32 = 1;
     const PROC_PIDFDVNODEPATHINFO: i32 = 2;
-    let mut out = std::mem::MaybeUninit::<VnodeFd>::uninit();
-    let size = size_of::<VnodeFd>() as i32;
-    // SAFETY: fixed-size C record, initialized only on a full read.
-    let n = unsafe {
-        libc::proc_pidfdinfo(
-            pid as i32,
-            fd,
-            PROC_PIDFDVNODEPATHINFO,
-            out.as_mut_ptr().cast(),
-            size,
+    // vnode_fdinfo is exactly the prefix preceding vip_path.
+    let (flavor, size) = if with_path {
+        (PROC_PIDFDVNODEPATHINFO, size_of::<VnodeFd>() as i32)
+    } else {
+        (
+            PROC_PIDFDVNODEINFO,
+            std::mem::offset_of!(VnodeFd, vnode.vip_path) as i32,
         )
     };
+    let mut out = std::mem::MaybeUninit::<VnodeFd>::zeroed();
+    // SAFETY: fixed-size C record, initialized only on a full read.
+    let n = unsafe { libc::proc_pidfdinfo(pid as i32, fd, flavor, out.as_mut_ptr().cast(), size) };
     if n <= 0 {
         return Err(io::Error::last_os_error());
     }
     if n != size {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    // SAFETY: every field is integer data returned in the complete record.
+    // SAFETY: the kernel filled the requested record. The optional integer path array is zeroed.
     Ok(unsafe { out.assume_init() })
 }
 
@@ -389,23 +401,90 @@ fn user_pids() -> Option<Vec<u32>> {
     None
 }
 
-type Writers = std::collections::HashMap<(u64, u64), Vec<(u32, i32)>>;
+type FileKey = (u64, u64);
+#[derive(Default)]
+struct Writers {
+    by_file: std::collections::HashMap<FileKey, Vec<(u32, i32)>>,
+    protected_vnodes: bool,
+}
+
+impl Writers {
+    fn scan(
+        &mut self,
+        pid: u32,
+        fds: &[i32],
+        mut query: impl FnMut(i32) -> io::Result<VnodeFd>,
+    ) -> Option<()> {
+        let mut control = None;
+        let mut denied = Vec::new();
+        for &fd in fds {
+            let result = query(fd);
+            if result.is_ok() {
+                control = Some(fd);
+            }
+            match writer_evidence(result) {
+                Ok(Some(key)) => self.by_file.entry(key).or_default().push((pid, fd)),
+                Ok(None) => (),
+                Err(e) if e.raw_os_error() == Some(libc::EPERM) => denied.push(fd),
+                Err(_) => return None,
+            }
+        }
+        if denied.is_empty() {
+            return Some(());
+        }
+        // XNU proc_pidfdinfo checks the process and flavor before looking up
+        // the fd. With PROC_PIDFDVNODEINFO the remaining permission check
+        // is vn_stat against the calling credentials, independent of the
+        // descriptor holder. Bracket retries with a successful query on
+        // the same process instance. Never exempt an entire process.
+        let born = journal_birth(pid)?;
+        let control = control?;
+        query(control).ok()?;
+        for fd in denied {
+            match writer_evidence(query(fd)) {
+                Ok(Some(key)) => self.by_file.entry(key).or_default().push((pid, fd)),
+                Ok(None) => (),
+                Err(e) if e.raw_os_error() == Some(libc::EPERM) => self.protected_vnodes = true,
+                Err(_) => return None,
+            }
+        }
+        query(control).ok()?;
+        (journal_birth(pid) == Some(born)).then_some(())
+    }
+
+    fn covers(&self, key: FileKey) -> bool {
+        if !self.protected_vnodes {
+            return true;
+        }
+        // Rule out a protected vnode only after the same metadata query
+        // succeeds on our pinned rollout in this poll.
+        let pid = std::process::id();
+        descriptors(pid).is_ok_and(|fds| {
+            fds.into_iter()
+                .any(|fd| writer_vnode(pid, fd).is_ok_and(|v| v.key() == key))
+        })
+    }
+}
+
+// Only disappearance proves a failed probe no longer identifies a writer.
+// A caller must resolve permission errors separately or reject the snapshot.
+fn writer_evidence(result: io::Result<VnodeFd>) -> io::Result<Option<(u64, u64)>> {
+    match result {
+        Ok(v) => Ok(v.writable().then(|| v.key())),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EBADF | libc::ESRCH)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn writer_index() -> Option<Writers> {
-    let mut index = Writers::new();
+    let mut index = Writers::default();
     for pid in user_pids()? {
         let fds = match descriptors(pid) {
             Ok(fds) => fds,
             Err(e) if e.raw_os_error() == Some(libc::ESRCH) => continue,
             Err(_) => return None,
         };
-        for fd in fds {
-            match vnode(pid, fd) {
-                Ok(v) if v.writable() => index.entry(v.key()).or_default().push((pid, fd)),
-                Ok(_) => (),
-                Err(e) if matches!(e.raw_os_error(), Some(libc::EBADF | libc::ESRCH)) => (),
-                Err(_) => return None,
-            }
-        }
+        index.scan(pid, &fds, |fd| writer_vnode(pid, fd))?;
     }
     Some(index)
 }
@@ -439,15 +518,15 @@ impl WriterChecks {
                     .get_or_init(writer_index)
                     .as_ref()
                     .ok_or(FAILED)?;
-                for &(pid, fd) in writers.get(&key).into_iter().flatten() {
+                if !writers.covers(key) {
+                    return Err(FAILED);
+                }
+                for &(pid, fd) in writers.by_file.get(&key).into_iter().flatten() {
                     if pid == owner.pid && journal_birth(pid) == Some(owner.born) {
                         continue;
                     }
-                    match vnode(pid, fd) {
-                        Ok(v) if v.writable() && v.key() == key => return Err("writer_conflict"),
-                        Ok(_) => (),
-                        Err(e) if matches!(e.raw_os_error(), Some(libc::EBADF | libc::ESRCH)) => (),
-                        Err(_) => return Err(FAILED),
+                    if writer_evidence(writer_vnode(pid, fd)).map_err(|_| FAILED)? == Some(key) {
+                        return Err("writer_conflict");
                     }
                 }
             }

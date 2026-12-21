@@ -1682,12 +1682,25 @@ fn live_handoff_keeps_remote_answers_of_the_pane_agent() {
     cleanup_test_base(&base);
 }
 
+// Darwin may redact the initial environment of /bin/sh. Exercise native
+// shell-script identification there, keeping the Linux hint fixtures intact.
+fn pi_fixture_path(base: &Path, name: &str) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        let dir = base.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("pi")
+    }
+    #[cfg(not(target_os = "macos"))]
+    base.join(format!("{name}-pi"))
+}
+
 /// Starts a fake pi agent in `pane_id` and waits until Herdr detects it.
 fn start_fake_pi(api_socket: &Path, base: &Path, pane_id: &str, name: &str) {
     use std::os::unix::fs::PermissionsExt;
 
     let started_marker = base.join(format!("{name}-started"));
-    let fake_pi = base.join(format!("{name}-pi"));
+    let fake_pi = pi_fixture_path(base, name);
     fs::write(
         &fake_pi,
         format!(
@@ -1697,7 +1710,9 @@ fn start_fake_pi(api_socket: &Path, base: &Path, pane_id: &str, name: &str) {
     )
     .unwrap();
     fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755)).unwrap();
-    // Make the hint visible on the foreground process before it spawns sleep.
+    #[cfg(target_os = "macos")]
+    let command = format!("/bin/sh {}", fake_pi.display());
+    #[cfg(not(target_os = "macos"))]
     let command = format!("HERDR_AGENT=pi {}", fake_pi.display());
     assert_ok(request(
         api_socket,
@@ -2098,9 +2113,7 @@ fn live_handoff_reports_restored_agents_above_their_state_change_seq_without_end
         .unwrap_or_else(|| panic!("split failed: {split}"))
         .to_string();
 
-    // Launch both panes before waiting for detection. The foreground
-    // shell needs the hint at exec time. Exporting it inside the script
-    // would require a child process for detection, but read is a builtin.
+    // Launch both panes before waiting. The shell itself runs the read builtin.
     for (pane, name, script) in [
         (&idle, "idle", "read -r line"),
         (
@@ -2109,8 +2122,11 @@ fn live_handoff_reports_restored_agents_above_their_state_change_seq_without_end
             "read -r line && echo Working... && read -r line",
         ),
     ] {
-        let path = base.join(format!("{name}-pi"));
+        let path = pi_fixture_path(&base, name);
         fs::write(&path, script).unwrap();
+        #[cfg(target_os = "macos")]
+        let command = format!("/bin/sh {}", path.display());
+        #[cfg(not(target_os = "macos"))]
         let command = format!("HERDR_AGENT=pi /bin/sh {}", path.display());
         assert_ok(request(
             &api_socket,

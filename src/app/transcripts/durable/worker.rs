@@ -216,6 +216,7 @@ struct Active {
     retry: Option<Instant>,
     waiting_since: Option<Instant>,
     suspended: bool,
+    reported: Option<&'static str>,
 }
 impl Active {
     fn step(
@@ -462,6 +463,7 @@ impl Session {
                     retry: None,
                     waiting_since: None,
                     suspended: false,
+                    reported: None,
                 },
             );
         }
@@ -488,6 +490,7 @@ impl Session {
                     retry: None,
                     waiting_since: None,
                     suspended: false,
+                    reported: None,
                 });
                 if identity.start == JournalStart::Takeover && active.lane.rev == 0 {
                     active.lane.takeover(
@@ -502,7 +505,10 @@ impl Session {
                 Ok(result)
             }
             Method::AgentJournalRead(p) => {
-                let page = self.db.read(&p.log_id, &p.reader, p.after_seq)?;
+                let mut page = self.db.read(&p.log_id, &p.reader, p.after_seq)?;
+                if page["paused"].is_null() {
+                    page["paused"] = json!(self.active.get(&p.log_id).and_then(|a| a.reported));
+                }
                 if let Some(a) = self.active.get(&p.log_id) {
                     if a.error.is_none()
                         && a.lane.first_settled.is_some_and(|first| {
@@ -539,7 +545,10 @@ impl Session {
                 if !self.active.contains_key(&p.log_id) {
                     self.load(&p.log_id, self.db.binding(&p.log_id)?)?;
                 }
-                let active = self.active.get(&p.log_id).ok_or(Failure("unknown_log"))?;
+                let active = self
+                    .active
+                    .get_mut(&p.log_id)
+                    .ok_or(Failure("unknown_log"))?;
                 let i = &active.identity;
                 if i.session.is_empty()
                     || (i.fresh.is_some() && (active.lane.rev == 0 || active.error.is_some()))
@@ -555,7 +564,11 @@ impl Session {
                             .is_some_and(|w| w.load(Ordering::Acquire))
                     })
                     && !active.lane.closed;
-                ingest(&mut self.db, p, &i.session, waiting)
+                let result = ingest(&mut self.db, p, &i.session, waiting);
+                if matches!(result, Err(Failure("source_conflict"))) {
+                    active.error = Some("source_conflict");
+                }
+                result
             }
             _ => Err(Failure("invalid_request")),
         }
@@ -580,7 +593,10 @@ impl Session {
                 request_id: event["request_id"].as_u64(),
                 action: JournalAction::RequestOpen,
             };
-            self.api(Method::AgentIngest(request), panes)?;
+            match self.api(Method::AgentIngest(request), panes) {
+                Ok(_) | Err(Failure("source_conflict" | "journal_gap")) => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }
@@ -674,6 +690,7 @@ impl Session {
             } else {
                 a.error
             };
+            a.reported = paused;
             let gap = matches!(
                 paused,
                 Some("history_conflict" | "source_changed" | "binding_changed" | "file_truncated")
@@ -1083,19 +1100,6 @@ impl Journal {
                         if let Ok(mut status) = status.lock() {
                             if retiring && result.is_ok() {
                                 status["recent_retirements"] = json!(s.retirements);
-                            }
-                            if let Err(Failure(reason)) = &result {
-                                if matches!(
-                                    *reason,
-                                    "journal_invalid"
-                                        | "journal_gap"
-                                        | "journal_changed"
-                                        | "journal_missing"
-                                        | "source_conflict"
-                                        | "retry_storage"
-                                ) {
-                                    status["error"] = json!(reason);
-                                }
                             }
                         }
                         respond(reply, id, result)
@@ -2031,6 +2035,7 @@ mod tests {
                 retry: None,
                 waiting_since: None,
                 suspended: false,
+                reported: None,
             };
             let result = active.step(&mut s.db, &log, Some(pane), &Sweep::new(Instant::now()));
             if active.identity.born == 0 {
@@ -3301,6 +3306,80 @@ mod recovery_tests {
     use std::fs;
     fn identity() -> Value {
         json!({"child":1,"born":1,"pid":1,"start_ticks":1,"boot":"gone","epoch":1,"cli":"codex","session":"main","start":"process"})
+    }
+
+    #[test]
+    fn read_reports_the_last_sample_even_without_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::open(&dir.path().join("db")).unwrap();
+        let log = s.db.register("instance", "reader", &identity()).unwrap()["log_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.load(&log, identity()).unwrap();
+        let read = || {
+            serde_json::from_value::<Request>(
+                json!({"method":"agent.events","id":"q","params":{"log_id":log,"reader":"reader"}}),
+            )
+            .unwrap()
+            .method
+        };
+        for reason in [
+            "waiting_for_clean_turn",
+            "invalid_record",
+            "session_mismatch",
+            "oversized_record",
+            "awaiting_metadata",
+        ] {
+            let a = s.active.get_mut(&log).unwrap();
+            a.error = Some(reason);
+            a.retry = Some(Instant::now() + Duration::from_secs(60));
+            a.waiting_since = Some(Instant::now() - METADATA_TIMEOUT);
+            let info = s.poll(&Panes::new());
+            let page = s.api(read(), &Panes::new()).unwrap();
+            assert_eq!(page["events"], json!([]));
+            assert_eq!(page["paused"], info["streams"][0]["paused"]);
+            assert_eq!(
+                page["paused"],
+                if reason == "awaiting_metadata" {
+                    "awaiting_metadata_timeout"
+                } else {
+                    reason
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_broken_receipt_does_not_disable_other_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let mut db = Store::open(&root).unwrap();
+        let log = db.register("instance", "reader", &identity()).unwrap()["log_id"].clone();
+        db.append(
+            log.as_str().unwrap(),
+            &Fact::new(json!("id"), json!({"type":"reply"})),
+        )
+        .unwrap();
+        drop(db);
+        rusqlite::Connection::open(root.join("events.db"))
+            .unwrap()
+            .execute("UPDATE events SET body='{}'", [])
+            .unwrap();
+        let mut j = Journal::default();
+        j.start(root);
+        j.fence(Duration::from_secs(5)).unwrap();
+        let req = serde_json::from_value(
+            json!({"method":"agent.events","id":"q","params":{"log_id":log,"reader":"reader"}}),
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        j.submit(Work::Call(Box::new(req), tx)).unwrap();
+        let response: Value =
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+        assert_eq!(response["error"]["code"], "journal_gap");
+        assert!(j.supported(&j.info()), "{}", j.info());
+        j.close();
     }
 
     #[test]

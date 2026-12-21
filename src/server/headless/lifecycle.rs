@@ -27,7 +27,7 @@ impl HeadlessServer {
         params: crate::api::schema::ServerLiveHandoffParams,
     ) -> io::Result<()> {
         info!("starting live handoff");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (journal_id, journal_error) = self.app.journal_fence();
         let import_exe = params.import_exe.as_deref().map(std::path::PathBuf::from);
         let socket_path = crate::server::handoff::handoff_socket_path();
@@ -117,7 +117,7 @@ impl HeadlessServer {
             self.app.public_pane_aliases_for_handoff(),
             self.app.agent_calls_for_handoff(),
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let manifest = crate::server::handoff::HandoffManifest {
             journal_release_notice: journal_id.is_some(),
             journal_id,
@@ -223,7 +223,7 @@ impl HeadlessServer {
             return Err(err);
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let release = self.app.release_journal();
             if manifest.journal_release_notice {

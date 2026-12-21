@@ -266,7 +266,7 @@ fn handle_connection_with_stop(
         }
     };
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let request = {
         let mut request = request;
         if let Method::AgentJournalRetireReader(p) = &mut request.method {

@@ -462,7 +462,7 @@ impl App {
             }
             _ => return false,
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if !params.text.is_empty() && !params.text.starts_with('/') {
             if let Ok(target) = self.resolve_agent_target(&params.target) {
                 if let Some(child) = self
@@ -485,7 +485,7 @@ impl App {
         true
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn submit_reserved_prompt(
         &mut self,
         mut p: crate::events::ReservedPrompt,
@@ -1367,9 +1367,9 @@ mod tests {
             let caps = &info["integrations"][cli];
             assert_eq!(
                 caps["public_messages"],
-                crate::platform::TRANSCRIPT_OWNERSHIP
+                crate::platform::transcript_ownership(cli)
             );
-            assert_eq!(caps["progress"], crate::platform::TRANSCRIPT_OWNERSHIP);
+            assert_eq!(caps["progress"], crate::platform::transcript_ownership(cli));
             assert_eq!(caps["mode"], "interactive");
             assert!(caps.get("cli_version").is_none());
             assert!(caps.get("build_sha256").is_none());

@@ -987,7 +987,7 @@ Use `seq` when a hook may send updates out of order. For the same `source`, repo
 
 ### Durable agent events
 
-On a local Linux server, check `agent.events.info` for generation 2, `durable_accept`, `continuous_replay`, `ack` and `handoff`. Check `journal.error` and the matching `journal.streams` entry before resuming. These flags cover explicitly managed journals. The live cache below remains volatile. `ready` stays false until end-to-end integration is available.
+On a local Linux or macOS server, check `agent.events.info` for generation 2, `durable_accept`, `continuous_replay`, `ack` and `handoff`. Check `journal.error` and the matching `journal.streams` entry before resuming. These flags cover explicitly managed journals. The live cache below remains volatile. `ready` stays false until end-to-end integration is available.
 
 A full queue returns `journal_busy`. A stopped worker reports `journal_failed` until a replacement server takes over. A damaged journal, unsupported schema, WAL format or WAL sidecar reports `journal_invalid`. After a downgrade, keep the directory intact and restore a compatible writer to replay unacknowledged events. Pane handoff can proceed with the journal unavailable. Wait for the successor to verify the journal and acquire its lock, then recheck capabilities and identity before replay.
 
@@ -1112,7 +1112,9 @@ Reply text has two independent flags. `source_truncated` means agy listed `conte
 
 Another live Claude registration for the same session or another visible process holding the Codex file open for writing causes `writer_conflict`. After the conflict clears, verified replies and turn ends remain eligible for delivery once holds clear. The reader skips records overlapping the interval from the last verified length to the first uncontested file end and waits for a new turn (`waiting_for_clean_turn`). Unknown Claude assistant formats isolate the current turn and are reported in `last_turn_issue`.
 
-On Linux, Codex TUI requires a writable transcript descriptor for the user thread. Complete commentary and async notifications are progress. A final needs a matching task completion. Cancellation requires a same-turn abort. Command times can be null. Input IDs come from the file.
+On macOS, check each integration’s `ownership` and `public_messages` flags before opening a stream. Codex must hold a writable descriptor for the same device, inode and rollout path. Claude must have an interactive session registration matching the foreground PID, UTC start time and session ID. The registration must not predate the process. The journal also checks the boot UUID and microsecond process start time. macOS does not report the owner PID of a BSD `flock`, so agy reports both flags as false.
+
+On Linux and macOS, Codex TUI requires a writable transcript descriptor for the user thread. Complete commentary and async notifications are progress. A final needs a matching task completion. Cancellation requires a same-turn abort. Command times can be null. Input IDs come from the file.
 
 The live cache keeps interactive Claude and agy replies as progress. Settlement applies to registered durable logs. Text questions create no remote request. On the first session report, `agent.replies` retains only replies with the same integration and native session ID. Missing IDs are discarded. Later session changes clear the conversation.
 

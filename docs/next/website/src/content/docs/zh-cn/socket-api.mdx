@@ -637,7 +637,7 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 ### 持久智能体事件
 
-在 Linux 本地服务上查询 `agent.events.info`，核对第 2 代的 `durable_accept`、`continuous_replay`、`ack`、`handoff`。恢复前检查 `journal.error` 和 `journal.streams` 中对应的实例。上述能力仅覆盖显式登记的持久日志。下方实时缓存仍在内存中。端到端集成完成前 `ready` 保持 false。
+在 Linux 或 macOS 本地服务上查询 `agent.events.info`，核对第 2 代的 `durable_accept`、`continuous_replay`、`ack`、`handoff`。恢复前检查 `journal.error` 和 `journal.streams` 中对应的实例。上述能力仅覆盖显式登记的持久日志。下方实时缓存仍在内存中。端到端集成完成前 `ready` 保持 false。
 
 队列满时返回 `journal_busy`。线程退出时报告 `journal_failed`，由接手服务重新启动日志线程。数据库损坏、版本不受支持、使用 WAL 模式或存在 WAL 配套文件时报告 `journal_invalid`。回退后请保留完整目录，恢复兼容的写入器后再重读未确认事件。日志不可用时仍可交接 pane。接手方验证日志并取得写锁后，重新核对能力和日志身份再续读。
 
@@ -762,7 +762,9 @@ Claude 和 Codex 读取新记录后会再次检查写者，通过后才发布。
 
 同一会话出现另一个存活的 Claude 登记，或可见的另一进程持有 Codex 文件的可写描述符时，读取暂停并报告 `writer_conflict`。冲突消失后，已验证的回复和轮末事件会在暂扣条件解除后发出。读取器跳过从上次验证的文件长度到首次确认无冲突时文件末尾之间的记录，包括跨越边界的记录，等待新轮次（`waiting_for_clean_turn`）。无法识别的 Claude 助手记录仅隔离当前轮次，原因保留在 `last_turn_issue` 中。
 
-在 Linux 上，Codex TUI 的前台进程须以可写方式打开用户线程的记录文件。完整的 commentary 和异步通知属于进展，最终回复需要同轮完成记录核对，取消需要同轮中止记录。命令时间可为空，输入标识来自文件。
+在 macOS 上，开流前请分别检查各集成的 `ownership` 和 `public_messages`。Codex 的可写描述符须与记录文件的设备号、inode 和路径一致。Claude 的交互会话登记须匹配前台 PID、UTC 启动时间和会话 ID，且登记文件的创建时间不得早于进程启动时间。日志还会核对系统启动 UUID 和微秒级进程启动时间。macOS 不提供 BSD `flock` 持有者的 PID，因此 agy 的这两项能力均为 false。
+
+在 Linux 和 macOS 上，Codex TUI 的前台进程须以可写方式打开用户线程的记录文件。完整的 commentary 和异步通知属于进展，最终回复需要同轮完成记录核对，取消需要同轮中止记录。命令时间可为空，输入标识来自文件。
 
 实时缓存中，交互式 Claude 和 agy 的回复均为进展。状态结算仅用于已登记的持久日志。文本提问不会生成远程请求。首次识别会话时，`agent.replies` 只保留集成来源和原生会话 ID 都相符的回复，丢弃缺少 ID 的回复。之后切换会话会清空对话。
 

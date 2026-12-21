@@ -66,7 +66,7 @@ impl Reader {
         if !self.seen.insert(uuid.into()) {
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.evidence.new_ids.push((uuid.into(), None));
         let task = row["message"]["content"]
             .as_str()
@@ -191,7 +191,7 @@ impl Reader {
         self.settlement.agy_created = event["source_at_ms"].as_u64();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn confirm_agy(&mut self, proof: crate::terminal::state::AgyProof) -> bool {
         let Some(seq) = proof.stop.map(|p| p.0).or(proof.background) else {
             return false;
@@ -220,7 +220,7 @@ impl Reader {
         false
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn can_settle(&self) -> bool {
         self.turn.is_some()
             && (!self.inputs.is_empty() || self.continuation.parent.is_some())
@@ -233,7 +233,7 @@ impl Reader {
             && (self.settlement.confirmed || self.settlement.cancelled)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn settle(&mut self) {
         self.close_status("status_idle", false);
     }

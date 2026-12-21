@@ -1542,7 +1542,7 @@ impl AppState {
                 self.handle_pane_died(pane_id);
                 Vec::new()
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             AppEvent::ReservedPrompt(..) => unreachable!("handled by the app before state updates"),
             AppEvent::WorktreeRuntimeRestoreFailed { .. } => Vec::new(),
             AppEvent::UpdateReady {

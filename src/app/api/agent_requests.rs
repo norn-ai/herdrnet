@@ -59,7 +59,7 @@ pub(crate) struct AgentRequestWaiter {
 }
 
 impl AgentRequestWaiter {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn journal_waiter(&self, id: &TerminalId) -> Option<Arc<AtomicBool>> {
         (&self.terminal_id == id).then(|| self.hook.waiting.clone())
     }

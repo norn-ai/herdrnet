@@ -150,6 +150,11 @@ impl Reader {
         self.offset += n;
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn awaiting_clean_input(&self) -> bool {
+        self.isolating || !self.gaps.is_empty()
+    }
+
     // The cursor advances only past complete records. An unchanged EOF
     // must not turn an unresolved record back into an idle stream.
     pub(crate) fn readiness(&self) -> Option<&'static str> {
@@ -193,7 +198,7 @@ impl Reader {
                 self.evidence.before_tool.clear();
             }
         } else if self.isolating {
-            self.paused = self.issues.last_reason;
+            self.paused = self.issues.last_reason.or(Some("waiting_for_clean_turn"));
         }
     }
 

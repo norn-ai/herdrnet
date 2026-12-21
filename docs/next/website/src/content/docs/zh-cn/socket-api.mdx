@@ -645,6 +645,10 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 `agent.events` 省略 `wait_ms` 或传零时立即读取。最多等待 `max_wait_ms`（25000）毫秒，游标之后有已提交事件即返回。超限返回 `invalid_request`，断开连接可取消。先检查暂停和缺口，空页沿用原位置续等。事件中的 `source_at_ms`、`observed_at_ms`、`committed_at_ms` 为可空的 Unix 毫秒时间。按 `seq` 排序，按 `source_id` 去重。
 
+长等待时，把上页非空的暂停原因放入 `params.wait_while_paused`，与 `wait_ms` 一起传入，例如 `{"log_id":"L","reader":"r","after_seq":0,"wait_ms":25000,"wait_while_paused":"waiting_for_idle"}`。上页为 `null` 时省略该参数。`result.stream.paused` 改变（包括恢复为 `null`）、有事件、有缺口、出错或超时都会返回。请求到达时状态已不同则立即返回。空页不推进游标。`agent.events.info` 通过 `wait_while_paused=true` 声明支持。
+
+`start="takeover"` 后，若 `paused="waiting_for_idle"`，等待未退出、无缺口的流返回 `paused=null` 再交输入。两次空闲采样的终端状态与已验证文件末尾须一致，且没有待答请求和半行。旧轮次仍隔离。过早调用 `agent.prompt`（包括通过 `agent.control`）可能返回 `error.code="agent_busy"`，不会写入终端，重试前请重新读取。这只用于接管，不表示其他轮次也空闲。新进程尚未识别会话、尚无读取器就退出时，`source_id=["exit",""]`。
+
 当 `control` 为 `agent.control` 时，本地调用传入预期 `terminal_id`、`operation` 和原操作的 `params`。支持 `agent.prompt`（仅 target 和 text）、`agent.answer`、`agent.send_keys`、`pane.close` 和 `pane.set_remote_answers`（开启或关闭）。终端缺失或不匹配时返回 `instance_mismatch`，不执行操作。此条件能识别终端替换，无法识别同一终端内的前台进程更替。无条件调用仍用原方法。
 
 ```json
@@ -670,6 +674,8 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 进程退出时，持久日志只读取原进程存活期间已核验的文件前缀。同一文件后续追加的内容也可能来自后继进程。若尾部被排除，退出事件会带有 `tail_excluded=true`、`drain_complete=false` 和 `gap_from_byte`，回放页也会标明相同的缺口位置。请从该字节开始核对。前台进程挂起时，日志以 `agent_suspended` 暂停。进程回到前台后，核验进程、会话和文件归属，再继续读取原日志。
 
 `agent.events` 即使返回空页，也包含 `result.stream.paused`。它是字符串或 `null`，与 `journal.streams[].paused` 使用同一次采样，包括 `waiting_for_clean_turn`、`invalid_record`、`oversized_record` 和 `session_mismatch`。单次请求的 `journal_gap` 或 `source_conflict` 不会设置全局 `journal.error`。持久流中的 Codex 轮次被隔离时，只发一次 `turn.ended`，带 `reason="unconfirmed"`、`evidence="isolated"` 和该轮的 `inputs`。尚无会话记录读取器时退出，`source_id=["exit",session]`，事件没有 `session_id`，带 `drain_complete=false` 和 `gap_from_byte`。
+
+重启后，仍处于隔离状态的读取器报告 `waiting_for_clean_turn`，直到出现新的有效输入。诊断详情不会持久化。
 
 `super_journal_requires_review` 表示需要人工核对，并会重置写锁持续争用计时。轮询和请求共用打开退避期限。数据库和回滚日志未变时，工作线程复用拒绝结果，不打开外部 super-journal。修复后会自动轮询重试。
 

@@ -649,6 +649,10 @@ Claude、Codex、agy ごとに `integrations[cli].ready` を確認します。�
 
 `agent.events` の `wait_ms` が未指定またはゼロなら即時に読み取ります。カーソル以降に確定したイベントが届くまで最大 `max_wait_ms`（25000）ミリ秒待機できます。上限を超えると `invalid_request` が返ります。切断すると待機を中止します。空のページでは停止や欠落を確認し、同じ位置で待機を続けます。イベントの `source_at_ms`、`observed_at_ms`、`committed_at_ms` は Unix 時刻のミリ秒値または null です。順序には `seq`、重複排除には `source_id` を使います。
 
+長時間待機では直前の停止理由を `params.wait_while_paused` に指定します。例は `{"log_id":"L","reader":"r","after_seq":0,"wait_ms":25000,"wait_while_paused":"waiting_for_idle"}` です。直前の値が `null` なら省略します。`result.stream.paused` の変化（`null` への復帰を含む）、イベント、欠落、エラー、タイムアウトで応答します。既に値が異なる場合は直ちに返ります。空ページではカーソルを進めません。`agent.events.info` は `wait_while_paused=true` で対応を示します。
+
+`start="takeover"` 後に `paused="waiting_for_idle"` なら、終了していない欠落のないストリームで `paused=null` になるまで待ちます。待機状態と検証済みファイル末尾が 2 回の観測で一致し、応答待ちや未完の行がないことが必要です。元のターンは隔離されたままです。早すぎる `agent.prompt`（`agent.control` 経由も含む）は端末に書き込まず `error.code="agent_busy"` を返すことがあります。再試行前に読み直してください。これは引き継ぎ専用で、他のターンの待機を示しません。新規プロセスがセッション識別と読み取り開始の前に終了した場合は `source_id=["exit",""]` です。
+
 `control` が `agent.control` の場合、ローカルで想定する `terminal_id`、`operation`、元の操作の `params` を渡します。`agent.prompt`（target と text のみ）、`agent.answer`、`agent.send_keys`、`pane.close`、`pane.set_remote_answers`（有効化と無効化）に対応します。端末がない場合や一致しない場合は操作せず `instance_mismatch` を返します。同一端末内のフォアグラウンドプロセスの交代は検出できません。条件を付けない場合は元のメソッドを使います。
 
 ```json
@@ -674,6 +678,8 @@ Claude、Codex、agy ごとに `integrations[cli].ready` を確認します。�
 プロセスが終了すると、永続ログは元のプロセスの生存中に検証した範囲だけを読み取ります。同じファイルへの追記でも後続プロセスが書いた可能性があります。末尾を除外した場合、終了イベントに `tail_excluded=true`、`drain_complete=false`、`gap_from_byte` が付き、再生ページにも同じ欠落位置が示されます。そのバイト位置から照合してください。フォアグラウンドのエージェントが停止すると `agent_suspended` で一時停止します。フォアグラウンドに戻るとプロセス、セッション、ファイルの所有関係を検証して同じログの読み取りを再開します。
 
 `agent.events` は空のページでも `result.stream.paused` を返します。この文字列または `null` は `journal.streams[].paused` と同じ観測値で、`waiting_for_clean_turn`、`invalid_record`、`oversized_record`、`session_mismatch` も含みます。個別の要求の `journal_gap` や `source_conflict` は全体の `journal.error` に反映されません。永続ログで Codex の進行中のターンを隔離すると、`reason="unconfirmed"`、`evidence="isolated"` とその `inputs` を持つ `turn.ended` が一度だけ発行されます。読み取り開始前の終了は `source_id=["exit",session]` で、イベントに `session_id` はなく、`drain_complete=false` と `gap_from_byte` を含みます。
+
+再起動後も隔離中のリーダーは新しい有効な入力まで `waiting_for_clean_turn` を報告します。診断の詳細は保存されません。
 
 `super_journal_requires_review` は手動確認が必要なことを示し、書き込みロックの連続競合時間をリセットします。ポーリングとリクエストは同じ再試行間隔を使います。データベースとロールバックジャーナルに変更がなければ拒否結果を再利用し、外部の super-journal は開きません。修復後は自動的に再試行します。
 

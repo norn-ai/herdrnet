@@ -217,8 +217,21 @@ struct Active {
     waiting_since: Option<Instant>,
     suspended: bool,
     reported: Option<&'static str>,
+    takeover_idle: Option<(u64, u64)>,
 }
 impl Active {
+    fn guarding_takeover(&self) -> bool {
+        self.identity.start == JournalStart::Takeover
+            && !self.lane.closed
+            && self.lane.rev > 0
+            && self
+                .lane
+                .scan
+                .reader
+                .as_ref()
+                .is_some_and(Reader::awaiting_clean_input)
+    }
+
     fn step(
         &mut self,
         db: &mut Store,
@@ -226,6 +239,7 @@ impl Active {
         pane: Option<&Pane>,
         sweep: &Sweep,
     ) -> Result<()> {
+        let previous_idle = self.takeover_idle.take();
         let i = &self.identity;
         let b = i.binding();
         if self.lane.closed {
@@ -360,7 +374,11 @@ impl Active {
             self.suspended = false;
         }
         self.lane.status = p.status;
-        self.lane.page(
+        let end = snapshot.2;
+        if previous_idle.is_some() && self.reported.is_some() {
+            self.lane.scan.checked_round = None;
+        }
+        let result = self.lane.page(
             db,
             log,
             &self.identity.binding(),
@@ -368,9 +386,38 @@ impl Active {
             p.session.is_some(),
             p.held,
             sweep,
-        )
+        );
+        if !self.guarding_takeover()
+            || !matches!(result, Err(Failure("waiting_for_clean_turn")) | Ok(()))
+        {
+            return result;
+        }
+        // Do not clear parser isolation. Only the next native input can do
+        // that. Allow submission after two complete, stable idle samples.
+        let scan = &self.lane.scan;
+        if let Some(seq) = p.status.idle.filter(|_| {
+            !p.held
+                && p.session.is_some()
+                && !scan.contested
+                && scan.verified_end == Some(end)
+                && scan
+                    .reader
+                    .as_ref()
+                    .is_some_and(|r| r.offset == end && !r.backpressured)
+                && scan
+                    .file
+                    .as_ref()
+                    .is_some_and(|f| f.metadata().is_ok_and(|m| m.len() == end))
+        }) {
+            self.takeover_idle = Some((seq, end));
+            if self.takeover_idle == previous_idle {
+                return Ok(());
+            }
+        }
+        Err(Failure("waiting_for_idle"))
     }
 }
+type Takeovers = HashMap<u32, Option<u64>>;
 struct Session {
     verified: std::collections::BTreeSet<String>,
     db: Store,
@@ -382,6 +429,28 @@ struct Session {
     retirements: std::collections::VecDeque<Value>,
 }
 impl Session {
+    fn takeovers(&self) -> Takeovers {
+        let mut gates = Takeovers::new();
+        for a in self
+            .active
+            .values()
+            .filter(|a| a.guarding_takeover() && a.error != Some("binding_changed"))
+        {
+            let idle = a
+                .takeover_idle
+                .filter(|_| a.reported.is_none())
+                .map(|(seq, _)| seq);
+            gates
+                .entry(a.identity.child)
+                .and_modify(|v| {
+                    if *v != idle {
+                        *v = None;
+                    }
+                })
+                .or_insert(idle);
+        }
+        gates
+    }
     #[cfg(test)]
     fn open(root: &std::path::Path) -> Result<Self> {
         Self::resume(Store::open(root)?, false)
@@ -451,21 +520,24 @@ impl Session {
     }
     fn load(&mut self, log: &str, value: Value) -> Result<()> {
         if !self.active.contains_key(log) {
-            let identity = serde_json::from_value(value).map_err(|_| Failure("journal_invalid"))?;
+            let identity: Identity =
+                serde_json::from_value(value).map_err(|_| Failure("journal_invalid"))?;
             let lane = Lane::load(&self.db, log)?;
             let error = self.db.fault(log)?;
-            self.active.insert(
-                log.to_owned(),
-                Active {
-                    identity,
-                    lane,
-                    error,
-                    retry: None,
-                    waiting_since: None,
-                    suspended: false,
-                    reported: None,
-                },
-            );
+            let mut active = Active {
+                identity,
+                lane,
+                error,
+                retry: None,
+                waiting_since: None,
+                suspended: false,
+                takeover_idle: None,
+                reported: error,
+            };
+            if active.guarding_takeover() && active.reported.is_none() {
+                active.reported = Some("waiting_for_idle");
+            }
+            self.active.insert(log.to_owned(), active);
         }
         Ok(())
     }
@@ -483,15 +555,8 @@ impl Session {
                     .as_str()
                     .ok_or(Failure("journal_invalid"))?
                     .to_string();
-                let active = self.active.entry(log.clone()).or_insert(Active {
-                    identity: identity.clone(),
-                    lane: Lane::load(&self.db, &log)?,
-                    error: self.db.fault(&log)?,
-                    retry: None,
-                    waiting_since: None,
-                    suspended: false,
-                    reported: None,
-                });
+                self.load(&log, binding)?;
+                let active = self.active.get_mut(&log).ok_or(Failure("unknown_log"))?;
                 if identity.start == JournalStart::Takeover && active.lane.rev == 0 {
                     active.lane.takeover(
                         &mut self.db,
@@ -500,12 +565,20 @@ impl Session {
                         identity.pid,
                         identity.start_ticks,
                     )?;
+                    active.reported = Some("waiting_for_idle");
                 }
                 result["version"] = json!(1);
                 Ok(result)
             }
             Method::AgentJournalRead(p) => {
                 let mut page = self.db.read(&p.log_id, &p.reader, p.after_seq)?;
+                // A reconnect can beat the worker's paged startup scan.
+                if self.next.is_some()
+                    && !self.active.contains_key(&p.log_id)
+                    && self.db.checkpoint(&p.log_id)?.1["closed"] != true
+                {
+                    self.load(&p.log_id, self.db.binding(&p.log_id)?)?;
+                }
                 if page["paused"].is_null() {
                     page["paused"] = json!(self.active.get(&p.log_id).and_then(|a| a.reported));
                 }
@@ -661,6 +734,7 @@ impl Session {
                         reason,
                         "awaiting_records"
                             | "awaiting_metadata"
+                            | "waiting_for_idle"
                             | "waiting_for_clean_turn"
                             | "agent_suspended"
                     ) {
@@ -690,7 +764,10 @@ impl Session {
             } else {
                 a.error
             };
-            a.reported = paused;
+            if a.reported != paused {
+                a.reported = paused;
+                crate::api::journal_wait::notify(log);
+            }
             let gap = matches!(
                 paused,
                 Some("history_conflict" | "source_changed" | "binding_changed" | "file_truncated")
@@ -827,6 +904,7 @@ pub(in crate::app::transcripts) struct Journal {
     transfer_error: Option<String>,
     notice: Arc<std::sync::OnceLock<&'static str>>,
     panes: Arc<Mutex<Panes>>,
+    takeovers: Arc<Mutex<Takeovers>>,
     status: Arc<Mutex<Value>>,
     scheduled: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
@@ -959,6 +1037,7 @@ impl Journal {
         let recovering = expected.is_some() || self.transfer_error.is_some();
         let (tx, rx) = mpsc::sync_channel(64);
         let panes = self.panes.clone();
+        let takeovers = self.takeovers.clone();
         let status = self.status.clone();
         let scheduled = self.scheduled.clone();
         let notice = self.notice.clone();
@@ -1049,6 +1128,8 @@ impl Journal {
                             if let Ok(mut state) = status.lock() {
                                 *state = json!({"version":1,"journal_id":known.get(),"transfer":s.transfer,"recent_retirements":s.retirements});
                             }
+                            let gates = s.takeovers();
+                            *takeovers.lock().unwrap() = gates;
                             session = Some(s);
                             active.store(true, Ordering::Release);
                         }
@@ -1082,12 +1163,16 @@ impl Journal {
                     }
                     Work::Tick => {
                         let info = s.poll(&snapshot);
+                        let gates = s.takeovers();
+                        *takeovers.lock().unwrap() = gates;
                         if let Ok(mut state) = status.lock() {
                             *state = info
                         }
                     }
                     Work::Call(req, reply) => {
                         let Request { id, method } = *req;
+                        let opening = matches!(method, Method::AgentJournalOpen(_))
+                            || matches!(&method, Method::AgentJournalRead(p) if s.next.is_some() && !s.active.contains_key(&p.log_id));
                         let retiring = matches!(method, Method::AgentJournalRetireReader(_));
                         let Ok(result) =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1097,6 +1182,10 @@ impl Journal {
                             respond(reply, id, Err(Failure("journal_failed")));
                             break;
                         };
+                        if opening && result.is_ok() {
+                            let gates = s.takeovers();
+                            *takeovers.lock().unwrap() = gates;
+                        }
                         if let Ok(mut status) = status.lock() {
                             if retiring && result.is_ok() {
                                 status["recent_retirements"] = json!(s.retirements);
@@ -1118,7 +1207,33 @@ impl Journal {
         }
     }
 }
+fn journal_idle(t: &TerminalState) -> Option<u64> {
+    (t.state == crate::detect::AgentState::Idle
+        || (t.agy_proof.background.is_some()
+            && t.state == crate::detect::AgentState::Working
+            && t.fallback_state == crate::detect::AgentState::Idle
+            && t.pending_background_work_active()))
+    .then_some(t.last_agent_state_change_seq.unwrap_or_default())
+}
 impl App {
+    pub(in crate::app) fn takeover_blocks_prompt(
+        &self,
+        child: Option<u32>,
+        terminal: &TerminalState,
+    ) -> bool {
+        let Some(pid) = child else {
+            return false;
+        };
+        let Ok(gates) = self.transcripts.journal.takeovers.lock() else {
+            return true;
+        };
+        gates.get(&pid).is_some_and(|idle| {
+            idle.is_none()
+                || *idle != journal_idle(terminal)
+                || !terminal.agent_requests().is_empty()
+        })
+    }
+
     // A failed journal must not prevent PTY transfer. The successor verifies
     // the pinned identity on its worker before advertising durable support.
     pub(crate) fn journal_fence(&self) -> (Option<String>, Option<String>) {
@@ -1213,12 +1328,7 @@ impl App {
                         cli: t.effective_agent_label().map(str::to_owned),
                         session: Binding::current(t, child).map(|b| b.session),
                         status: Status {
-                            idle: (t.state == crate::detect::AgentState::Idle
-                                || (t.agy_proof.background.is_some()
-                                    && t.state == crate::detect::AgentState::Working
-                                    && t.fallback_state == crate::detect::AgentState::Idle
-                                    && t.pending_background_work_active()))
-                            .then_some(t.last_agent_state_change_seq.unwrap_or_default()),
+                            idle: journal_idle(t),
                             agy: t.agy_proof,
                         },
                         held: !t.agent_requests().is_empty(),
@@ -1530,6 +1640,122 @@ mod tests {
     }
 
     #[test]
+    fn takeover_signals_idle_without_publishing_the_old_turn() {
+        platform::AgyHelp::with_foreground_agy(
+            "app::transcripts::durable::worker::tests::takeover_signals_idle_without_publishing_the_old_turn",
+            exercise_takeover);
+    }
+    fn exercise_takeover() {
+        let home = std::env::home_dir().unwrap();
+        let path =
+            home.join(".gemini/antigravity-cli/brain/main/.system_generated/logs/transcript.jsonl");
+        let root = home.join("journal");
+        let mut s = Session::open(&root).unwrap();
+        let p = Pane {
+            status: Status::default(),
+            child: std::process::id(),
+            epoch: 1,
+            imported_without_epoch: false,
+            cli: Some("agy".into()),
+            session: Some("main".into()),
+            held: false,
+            exited: false,
+            waiting: HashMap::new(),
+        };
+        let mut panes = Panes::from([("pane".into(), p)]);
+        let mut rows = candidate_rows("agy");
+        for row in &mut rows {
+            row["created_at"] = json!("2099-01-01T00:00:00Z");
+        }
+        fs::write(&path, lines(&rows[..1])).unwrap();
+        let open = Method::AgentJournalOpen(crate::api::schema::JournalOpen {
+            target: "pane".into(),
+            instance: "take".into(),
+            session_id: Some("main".into()),
+            reader: "r".into(),
+            start: JournalStart::Takeover,
+        });
+        let log = s.api(open.clone(), &panes).unwrap()["log_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let read = |s: &mut Session| {
+            s.api(
+                serde_json::from_value::<Request>(
+                    json!({"id":"q","method":"agent.events","params":{"reader":"r","log_id":log}}),
+                )
+                .unwrap()
+                .method,
+                &Panes::new(),
+            )
+            .unwrap()
+        };
+        assert_eq!(read(&mut s)["paused"], "waiting_for_idle");
+        assert_eq!(s.takeovers()[&std::process::id()], None);
+        s.active.clear();
+        assert_eq!(s.api(open, &panes).unwrap()["log_id"], log);
+        assert_eq!(read(&mut s)["paused"], "waiting_for_idle");
+        fs::write(&path, lines(&rows)).unwrap();
+        assert_eq!(s.poll(&panes)["streams"][0]["paused"], "waiting_for_idle");
+        let idle = |panes: &mut Panes| panes.get_mut("pane").unwrap().status.idle = Some(2);
+        idle(&mut panes);
+        s.poll(&panes);
+        assert_eq!(read(&mut s)["paused"], "waiting_for_idle");
+        drop(s);
+        let mut s = Session::open(&root).unwrap();
+        // A reader may reconnect before the background loader reaches this log.
+        s.active.clear();
+        s.next = Some(String::new());
+        assert_eq!(read(&mut s)["paused"], "waiting_for_idle");
+        s.poll(&panes);
+        assert_eq!(read(&mut s)["paused"], "waiting_for_idle");
+        let awake = crate::api::journal_wait::watch(&log);
+        assert_eq!(s.poll(&panes)["streams"][0]["paused"], Value::Null);
+        assert!(awake());
+        let page = read(&mut s);
+        assert_eq!(page["paused"], Value::Null);
+        assert_eq!(page["events"], json!([]));
+        assert_eq!(s.takeovers()[&std::process::id()], Some(2));
+        let wake = crate::api::journal_wait::watch(&log);
+        panes.get_mut("pane").unwrap().held = true;
+        s.poll(&panes);
+        assert!(wake());
+        assert_eq!(read(&mut s)["paused"], "waiting_for_idle");
+        panes.get_mut("pane").unwrap().held = false;
+        s.poll(&panes);
+        s.poll(&panes);
+        assert!(read(&mut s)["paused"].is_null());
+        // An incomplete old reply or a changed terminal sequence invalidates idle.
+        let mut old = rows[4].clone();
+        old["step_index"] = json!(5);
+        let old_line = lines(&[old.clone()]);
+        fs::write(&path, format!("{}{}", lines(&rows), old_line.trim_end())).unwrap();
+        for _ in 0..2 {
+            s.poll(&panes);
+            assert_eq!(read(&mut s)["paused"], "waiting_for_idle");
+        }
+        rows.push(old);
+        fs::write(&path, lines(&rows)).unwrap();
+        s.poll(&panes);
+        panes.get_mut("pane").unwrap().status.idle = Some(3);
+        s.poll(&panes);
+        assert_eq!(read(&mut s)["paused"], "waiting_for_idle");
+        s.poll(&panes);
+        assert!(read(&mut s)["paused"].is_null());
+        let mut input = rows[0].clone();
+        input["step_index"] = json!(6);
+        let mut answer = rows[4].clone();
+        answer["step_index"] = json!(7);
+        rows.extend([input, answer]);
+        fs::write(&path, lines(&rows)).unwrap();
+        s.poll(&panes);
+        let page = read(&mut s);
+        assert_eq!(page["events"].as_array().unwrap().len(), 1, "{page}");
+        assert_eq!(page["events"][0]["event"]["inputs"], json!(["6"]));
+        assert!(s.takeovers().is_empty());
+    }
+
+    #[test]
     fn foreground_return_continues_the_same_stream() {
         platform::AgyHelp::with_foreground_agy(
             "app::transcripts::durable::worker::tests::foreground_return_continues_the_same_stream",
@@ -1712,6 +1938,7 @@ mod tests {
                         reader: "r".into(),
                         after_seq: None,
                         wait_ms: None,
+                        wait_while_paused: None,
                     })
                 };
                 s.api(read(), &panes).unwrap();
@@ -1795,6 +2022,7 @@ mod tests {
                     reader: "offline".into(),
                     after_seq: None,
                     wait_ms: None,
+                    wait_while_paused: None,
                 }),
                 &panes,
             )
@@ -2035,6 +2263,7 @@ mod tests {
                 retry: None,
                 waiting_since: None,
                 suspended: false,
+                takeover_idle: None,
                 reported: None,
             };
             let result = active.step(&mut s.db, &log, Some(pane), &Sweep::new(Instant::now()));
@@ -3123,6 +3352,54 @@ mod fault_tests {
             Err(Failure("journal_failed"))
         );
     }
+
+    #[tokio::test]
+    async fn takeover_refuses_a_prompt_before_pty_submission() {
+        let (mut app, id, target) = crate::app::transcripts::tests::bound_app();
+        let (runtime, mut bytes) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime.test_set_child_pid(40000);
+        app.terminal_runtimes.insert(id.clone(), runtime);
+        let prompt = |app: &mut App| {
+            let (tx, rx) = mpsc::channel();
+            let request=serde_json::from_value(json!({"id":"q","method":"agent.prompt","params":{"target":target,"text":"new input"}})).unwrap();
+            app.handle_deferred_agent_api_request(request, tx);
+            serde_json::from_str::<Value>(&rx.recv_timeout(Duration::from_secs(2)).unwrap())
+                .unwrap()
+        };
+        // A takeover has not yet observed a stable idle terminal.
+        app.transcripts
+            .journal
+            .takeovers
+            .lock()
+            .unwrap()
+            .insert(40000, None);
+        let response = prompt(&mut app);
+        assert_eq!(response["error"]["code"], "agent_busy", "{response}");
+        assert!(bytes.try_recv().is_err());
+        app.transcripts
+            .journal
+            .takeovers
+            .lock()
+            .unwrap()
+            .insert(40000, Some(7));
+        // The sampled idle sequence is stale if the terminal is working again.
+        assert_eq!(prompt(&mut app)["error"]["code"], "agent_busy");
+        let t = app.state.terminals.get_mut(&id).unwrap();
+        t.set_detected_state(
+            Some(crate::detect::Agent::Codex),
+            crate::detect::AgentState::Idle,
+        );
+        let idle = journal_idle(t).unwrap();
+        app.transcripts
+            .journal
+            .takeovers
+            .lock()
+            .unwrap()
+            .insert(40000, Some(idle));
+        assert!(!app.takeover_blocks_prompt(Some(40000), &app.state.terminals[&id]));
+        assert!(bytes.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn app_drives_durable_sampling_dispatch_fence_and_release() {
         use std::{fs, process::Command};
@@ -3306,6 +3583,27 @@ mod recovery_tests {
     use std::fs;
     fn identity() -> Value {
         json!({"child":1,"born":1,"pid":1,"start_ticks":1,"boot":"gone","epoch":1,"cli":"codex","session":"main","start":"process"})
+    }
+
+    #[test]
+    fn unbound_exit_has_an_empty_source_session_and_no_event_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::open(&dir.path().join("journal")).unwrap();
+        let mut i = identity();
+        i["session"] = json!("");
+        let log = s.db.register("fresh", "reader", &i).unwrap()["log_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.load(&log, i).unwrap();
+        s.poll(&Panes::new());
+        let page = s.db.read(&log, "reader", None).unwrap();
+        let row = &page["events"][0];
+        assert_eq!(row["source_id"], json!(["exit", ""]));
+        assert_eq!(row["event"]["type"], "exited");
+        assert!(row["event"].get("session_id").is_none());
+        assert_eq!(row["event"]["drain_complete"], false);
+        assert_eq!(row["event"]["gap_from_byte"], 0);
     }
 
     #[test]

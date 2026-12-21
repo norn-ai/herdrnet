@@ -425,3 +425,36 @@ fn journal_wait_fans_out_and_releases_cancelled_sockets() {
     }
     assert_eq!(count(log), 0);
 }
+
+#[test]
+fn journal_wait_tracks_pause_changes_without_an_event() {
+    use crate::api::journal_wait::notify;
+    let mut server = SocketTest::new();
+    let log = "wait-transition";
+    let wait = json!({"method":"agent.events","id":"w","params":{"log_id":log,"reader":"r","wait_ms":25000,"wait_while_paused":"waiting_for_idle"}});
+    let _: crate::api::schema::Request = serde_json::from_value(wait.clone()).unwrap();
+    let page = |paused: Option<&str>| ResponseResult::AgentEvents {
+        stream: json!({"events":[],"paused":paused}),
+    };
+    let mut c = server.connect();
+    c.send(wait.clone());
+    let pending = server.app_request();
+    notify(log);
+    reply(pending, page(Some("waiting_for_idle")));
+    reply(server.app_request(), page(None));
+    assert_eq!(c.response()["result"]["stream"]["paused"], Value::Null);
+    let mut c = server.connect();
+    c.send(wait);
+    reply(server.app_request(), page(Some("invalid_record")));
+    assert_eq!(c.response()["result"]["stream"]["paused"], "invalid_record");
+    let mut c = server.connect();
+    c.send(json!({"method":"agent.events","id":"w","params":{"log_id":log,"reader":"r","wait_ms":25000}}));
+    let pending = server.app_request();
+    notify(log);
+    reply(pending, page(None));
+    reply(server.app_request(), page(Some("waiting_for_clean_turn")));
+    assert_eq!(
+        c.response()["result"]["stream"]["paused"],
+        "waiting_for_clean_turn"
+    );
+}

@@ -1465,3 +1465,17 @@ Each pre-fix control failed with the listed behavior and passed after correction
 | IS2 | Preserve the pause during a deferred writer check | `deferred_checks_keep_the_last_pause` |
 | IS3 | Keep request errors out of journal capability state | `a_broken_receipt_does_not_disable_other_logs` |
 | IS4 | Terminate a Codex turn before dropping its isolated inputs | `codex_isolation_terminates_the_open_turn_only_once` |
+| IS5 | Restore the isolation pause when transient diagnostics have been discarded | `restored_isolation_stays_visible_without_diagnostic_history` |
+| IS6 | Compare the current pause with the caller's last pause | `journal_wait_tracks_pause_changes_without_an_event` |
+| IS7 | Advertise waiting before the first takeover tick | `takeover_signals_idle_without_publishing_the_old_turn` |
+| IS8 | Notify subscribers on a pause transition without new events | `takeover_signals_idle_without_publishing_the_old_turn` |
+| IS9 | Require a second stable idle sample | `takeover_signals_idle_without_publishing_the_old_turn` |
+| IS10 | Invalidate readiness on an outstanding request | `takeover_signals_idle_without_publishing_the_old_turn` |
+| IS11 | Include the isolated reader in the prompt guard | `takeover_signals_idle_without_publishing_the_old_turn` |
+| IS12 | Check takeover before submitting text to the PTY | `takeover_refuses_a_prompt_before_pty_submission` |
+| IS13 | Load the requested stream ahead of the startup scan | `takeover_signals_idle_without_publishing_the_old_turn` |
+| IS14 | Recheck the terminal's current idle sequence at submission | `takeover_refuses_a_prompt_before_pty_submission` |
+| IS15 | Check the parser cursor against the verified file end | `takeover_signals_idle_without_publishing_the_old_turn` |
+| IS16 | Include the state sequence in the worker's sample pair | `takeover_signals_idle_without_publishing_the_old_turn` |
+
+On 6B, seven unmodified controls passed. All 16 single changes failed their respective tests in separate processes. IS5 was also exercised through the takeover restart fixture. The test-only switches were removed before CI.

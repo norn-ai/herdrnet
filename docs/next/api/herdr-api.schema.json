@@ -2893,6 +2893,12 @@
                 "integer",
                 "null"
               ]
+            },
+            "wait_while_paused": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

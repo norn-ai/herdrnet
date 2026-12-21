@@ -578,6 +578,8 @@ pub struct JournalOpen {
 #[serde(deny_unknown_fields)]
 pub struct JournalRead {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_while_paused: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_ms: Option<u64>,
     pub log_id: String,
     pub reader: String,

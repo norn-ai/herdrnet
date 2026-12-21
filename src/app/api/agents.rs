@@ -557,6 +557,9 @@ impl App {
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return Err(AgentSubmitError::NotFound);
         };
+        if self.takeover_blocks_prompt(runtime.child_pid(), terminal) {
+            return Err(AgentSubmitError::Busy);
+        }
         if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
             return Err(AgentSubmitError::NotForeground);
         }
@@ -758,6 +761,7 @@ pub(super) struct AgentSubmission {
 /// Why [`App::submit_agent_prompt`] typed nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AgentSubmitError {
+    Busy,
     NotFound,
     Blocked,
     NotReady,
@@ -769,6 +773,7 @@ impl AgentSubmitError {
     /// The `agent.prompt` error response for a prompt to `target`.
     pub(super) fn encode(self, id: String, target: &str) -> String {
         match self {
+            Self::Busy => encode_error(id, "agent_busy", "waiting for idle after journal takeover"),
             Self::NotFound => agent_not_found(id, target),
             Self::Blocked => encode_error(
                 id,

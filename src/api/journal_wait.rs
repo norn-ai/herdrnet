@@ -123,7 +123,7 @@ pub(super) fn read(
         };
         let page = &value["result"]["stream"];
         if !page["events"].as_array().is_some_and(Vec::is_empty)
-            || !page["paused"].is_null()
+            || page["paused"].as_str() != params.wait_while_paused.as_deref()
             || !page["gap_from_byte"].is_null()
         {
             return Ok(Some(result));

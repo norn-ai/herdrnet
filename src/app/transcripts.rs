@@ -792,6 +792,7 @@ impl Feeds {
             }
             v["control"] = json!("agent.control");
             v["max_wait_ms"] = json!(25000);
+            v["wait_while_paused"] = json!(true);
             let journal = &v["journal"];
             let available = v["generation"] == 2
                 && journal["handoff_error"].is_null()
@@ -882,6 +883,10 @@ impl Feeds {
 }
 
 impl App {
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn takeover_blocks_prompt(&self, _: Option<u32>, _: &TerminalState) -> bool {
+        false
+    }
     #[cfg(not(target_os = "linux"))]
     pub(crate) fn dispatch_journal(
         &mut self,

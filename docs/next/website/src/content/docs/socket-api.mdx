@@ -995,6 +995,10 @@ For a new conversation only, open with `start=process` before the first prompt a
 
 On `agent.events`, omit `wait_ms` or use zero for an immediate read. Values through `max_wait_ms` (25000) wait for committed events after the cursor. Larger values return `invalid_request`. Close the connection to cancel. Repeat empty reads at the same position. Inspect pauses and gaps first. Each event carries nullable Unix milliseconds in `source_at_ms`, `observed_at_ms` and `committed_at_ms`. Order by `seq` and deduplicate by `source_id`.
 
+For a long read, pass the last non-null pause as `params.wait_while_paused` with `wait_ms`, for example `{"log_id":"L","reader":"r","after_seq":0,"wait_ms":25000,"wait_while_paused":"waiting_for_idle"}`. Omit it for a last pause of `null`. The wait ends on a different `result.stream.paused` (including `null`), an event, a gap, an error or timeout. A difference already present returns immediately. An empty page does not advance the cursor. `agent.events.info` advertises `wait_while_paused=true`.
+
+After `start="takeover"`, wait through `paused="waiting_for_idle"` until an open, gap-free stream reports `paused=null`. Two idle observations must agree on the verified file end and terminal state, with no outstanding request or partial record. The old turn remains excluded. Early `agent.prompt` (including via `agent.control`) can return `error.code="agent_busy"` without typing. Read again before retrying. This is a takeover guard, not a general idle indicator for other turns. If a new process exits before session identification, the readerless exit uses `source_id=["exit",""]`.
+
 When `control` is `agent.control`, send the expected `terminal_id`, an `operation` and its usual `params` locally. Operations are `agent.prompt` (target and text only), `agent.answer`, `agent.send_keys`, `pane.close` and `pane.set_remote_answers` (enable or disable). A missing or different terminal returns `instance_mismatch` without acting. This guards terminal replacement. It cannot detect a new foreground process inside the same terminal. Keep the original method names for unconditional calls.
 
 ```json
@@ -1020,6 +1024,8 @@ After an open failure, inspection and rollback preview share a retry schedule wi
 On process exit, the durable stream drains only the prefix verified while the original process was alive. A later append can belong to a successor even on the same inode. An excluded tail sets `tail_excluded=true`, `drain_complete=false` and `gap_from_byte` on the exit, with the same gap on replay. Reconcile from that byte. A stopped foreground agent pauses with `agent_suspended`. Bringing it back to the foreground resumes the stream after process, session and file verification.
 
 `agent.events` returns `result.stream.paused` even on empty pages. This nullable string reports the stream pause sampled for `journal.streams[].paused`, including `waiting_for_clean_turn`, `invalid_record`, `oversized_record` and `session_mismatch`. A request error such as `journal_gap` or `source_conflict` does not set the journal-wide `journal.error`. In a durable Codex stream, isolation closes an open turn once with `turn.ended`, `reason="unconfirmed"`, `evidence="isolated"` and its `inputs`. An exit without a transcript reader has `source_id=["exit",session]`, no `event.session_id`, `drain_complete=false` and `gap_from_byte`.
+
+After a restart, a reader still in isolation reports `waiting_for_clean_turn` until a clean input starts. Diagnostic details are not persisted.
 
 `super_journal_requires_review` requires operator review and resets the continuous writer contention timer. Polls and calls share the opening backoff. The worker remembers a refusal for unchanged database and rollback journal files and never opens the external super-journal. After repair, polling retries automatically.
 

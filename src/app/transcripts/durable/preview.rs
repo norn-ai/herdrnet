@@ -142,8 +142,8 @@ impl Drop for Active {
         VIEW.with(|v| v.take());
     }
 }
+static REGISTERED: OnceLock<bool> = OnceLock::new();
 pub(super) fn validate(main: &File, journal: &File, expected: Option<&str>) -> Result<()> {
-    static REGISTERED: OnceLock<bool> = OnceLock::new();
     if !REGISTERED.get_or_init(register) {
         return Err(Failure("retry_storage"));
     }
@@ -380,7 +380,10 @@ unsafe extern "C" fn sector(_: Handle) -> i32 {
     callback(4096, || 4096)
 }
 unsafe extern "C" fn device(_: Handle) -> i32 {
-    callback(0, || 0)
+    // Match the live unix VFS. POWERSAFE_OVERWRITE makes SQLite use a
+    // 512-byte initial sector. Otherwise readJournalHdr skips hot journals
+    // shorter than xSectorSize (4096) and can authorize a dirty identity.
+    callback(0, || SQLITE_IOCAP_POWERSAFE_OVERWRITE)
 }
 static METHODS: sqlite3_io_methods = sqlite3_io_methods {
     iVersion: 1,
@@ -407,6 +410,174 @@ static METHODS: sqlite3_io_methods = sqlite3_io_methods {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+
+    // One synced DELETE-mode header, a zero checksum seed and full page records.
+    fn hot(size: usize, pages: u32, records: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut bytes = MAGIC.to_vec();
+        for word in [records.len() as u32, 0, pages, 512, size as u32] {
+            bytes.extend(word.to_be_bytes());
+        }
+        bytes.resize(512, 0);
+        for &(page, data) in records {
+            assert_eq!(data.len(), size);
+            bytes.extend(page.to_be_bytes());
+            bytes.extend(data);
+            let sum: u32 = (1..=size / 200).map(|i| data[size - i * 200] as u32).sum();
+            bytes.extend(sum.to_be_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn rollback_matches_unix_sqlite_byte_for_byte() {
+        use std::fs;
+        // Use the real Unix VFS on tmpfs when available. Thousands of syncs
+        // on a shared disk would dominate this pager comparison.
+        let dir = tempfile::tempdir_in("/dev/shm")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let db = dir.path().join("case.db");
+        let log = dir.path().join("case.db-journal");
+        let mut mismatches = 0;
+        let mut samples = 0;
+        assert!(*REGISTERED.get_or_init(register));
+        for size in [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536] {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(&format!("PRAGMA page_size={size}; CREATE TABLE t(x);"))
+                .unwrap();
+            drop(conn);
+            let mut image = fs::read(&db).unwrap();
+            assert_eq!(image.len(), 2 * size);
+            let old = image[size..].to_vec();
+            let mut torn = old.clone();
+            torn[size / 2..].fill(0x31);
+            image[size..].fill(0x42);
+            image.resize(3 * size, 0x57);
+            for length in [size, size + 17, 2 * size, 3 * size] {
+                for records in [
+                    vec![(2, &old[..])],
+                    vec![(2, &torn[..]), (2, &old[..])],
+                    vec![(2, &old[..]), (2, &torn[..]), (2, &old[..])],
+                ] {
+                    let journal = hot(size, 2, &records);
+                    for cut in 0..=100 {
+                        let end = journal.len() - (size + 8) * (100 - cut) / 100;
+                        fs::write(&db, &image[..length]).unwrap();
+                        fs::write(&log, &journal[..end]).unwrap();
+                        let view = View::new(&File::open(&db).unwrap(), &File::open(&log).unwrap())
+                            .unwrap();
+                        VIEW.with(|s| *s.borrow_mut() = Some(view));
+                        let _active = Active;
+                        let preview = Connection::open_with_flags_and_vfs(
+                            "/herdr-preview.db",
+                            OpenFlags::SQLITE_OPEN_READ_WRITE
+                                | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
+                                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                            "herdr-preview",
+                        )
+                        .unwrap();
+                        // Trigger playback without asking the b-tree to parse a torn leaf.
+                        let probe = |c: Connection| {
+                            c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+                                .map_err(|e| e.sqlite_error_code())
+                        };
+                        let version = probe(preview);
+                        let (bytes, pending) = VIEW.with(|slot| {
+                            let mut slot = slot.borrow_mut();
+                            let view = slot.as_mut().unwrap();
+                            let mut bytes = vec![0xaa; view.length as usize];
+                            assert_eq!(view.read(false, 0, &mut bytes), SQLITE_OK);
+                            (bytes, view.journal_len > 0)
+                        });
+                        let actual = probe(Connection::open(&db).unwrap());
+                        assert!(matches!(
+                            actual,
+                            Ok(_) | Err(Some(rusqlite::ErrorCode::DatabaseCorrupt))
+                        ));
+                        let expected = fs::read(&db).unwrap();
+                        if bytes != expected || version != actual || pending != log.exists() {
+                            if mismatches == 0 {
+                                eprintln!("first mismatch size={size} length={length} records={} end={end}", records.len());
+                            }
+                            mismatches += 1;
+                        }
+
+                        samples += 1;
+                    }
+                }
+            }
+            fs::remove_file(&db).unwrap();
+        }
+        assert_eq!(samples, 9696);
+        assert_eq!(mismatches, 0, "{samples} samples");
+    }
+
+    #[test]
+    fn short_hot_identity_rejection_preserves_every_file() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("agent-events");
+        let db = root.join("events.db");
+        let log = root.join("events.db-journal");
+        let store = super::super::Store::open(&root).unwrap();
+        let owner = store.id().unwrap();
+        store
+            .conn
+            .execute_batch("PRAGMA page_size=1024; VACUUM;")
+            .unwrap();
+        let page: u32 = store
+            .conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name='identity'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let before = fs::read(&db).unwrap();
+        store
+            .conn
+            .execute_batch("UPDATE identity SET id='dirty'")
+            .unwrap();
+        drop(store);
+        let end = page as usize * 1024;
+        let journal = hot(
+            1024,
+            (before.len() / 1024) as u32,
+            &[(page, &before[end - 1024..end])],
+        );
+        use std::os::unix::fs::OpenOptionsExt;
+        File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&log)
+            .unwrap()
+            .write_all_at(&journal, 0)
+            .unwrap();
+        let snapshot = || {
+            (
+                [&root, &db, &log].map(|p| fs::metadata(p).unwrap().modified().unwrap()),
+                fs::read(&db).unwrap(),
+                fs::read(&log).unwrap(),
+                fs::read_dir(&root).unwrap().count(),
+            )
+        };
+        let dirty = snapshot();
+        assert!(matches!(
+            super::super::Store::open_expected(&root, Some("dirty")),
+            Err(Failure("journal_changed"))
+        ));
+        assert!(dirty == snapshot());
+        assert_eq!(
+            super::super::Store::open_expected(&root, Some(&owner))
+                .unwrap()
+                .id()
+                .unwrap(),
+            owner
+        );
+    }
 
     #[test]
     fn playback_requires_exact_journal_bytes_and_complete_pages() {

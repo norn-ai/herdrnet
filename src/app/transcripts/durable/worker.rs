@@ -379,6 +379,19 @@ impl Session {
                 Ok(page)
             }
             Method::AgentJournalAck(p) => self.db.ack(&p.log_id, &p.reader, p.through),
+            Method::AgentJournalClose(p) => {
+                let log = &p.log_id;
+                self.db.verify_instance(log, &p.instance)?;
+                let mut lane = Lane::load(&self.db, log)?;
+                if !lane.closed {
+                    let identity: Identity = serde_json::from_value(self.db.binding(log)?)
+                        .map_err(|_| Failure("journal_invalid"))?;
+                    lane.close_unread(&mut self.db, log, &identity.binding(), "detached")?;
+                }
+                self.active.remove(log);
+                self.recovered.remove(log);
+                Ok(json!({"log_id":log,"instance":p.instance,"closed":true}))
+            }
             Method::AgentJournalRetireReader(p) => {
                 if !p.confirm {
                     return Err(Failure("confirmation_required"));
@@ -1472,6 +1485,14 @@ exit 0"#,
     fn interrupted_transfer_verifies_each_stream() {
         resumption("transfer");
     }
+    #[test]
+    fn close_is_conditional_and_reopen_skips_old_receipts() {
+        resumption("close");
+    }
+    #[test]
+    fn permanent_fault_allows_process_recovery_without_duplicates() {
+        resumption("fault");
+    }
     fn resumption(mode: &str) {
         platform::AgyHelp::with_foreground_agy(std::thread::current().name().unwrap(), || {
             let home = std::env::home_dir().unwrap();
@@ -1502,7 +1523,70 @@ exit 0"#,
             let poll = |s: &mut Session, p: &Pane| {
                 s.poll(&Panes::from([("pane".into(), p.clone())]));
             };
+            let method = |m: &str, params: Value| {
+                serde_json::from_value::<Request>(json!({"method":m,"params":params,"id":"check"}))
+                    .unwrap()
+                    .method
+            };
+            let read = |log: &str| method("agent.events", json!({"log_id":log,"reader":"reader"}));
             poll(&mut s, &p);
+            if matches!(mode, "fault" | "close") {
+                let panes = Panes::from([("pane".into(), p.clone())]);
+                fs::write(&path, lines(&rows[..3])).unwrap();
+                poll(&mut s, &p);
+                let old = s.api(read(&log), &panes).unwrap();
+                assert_eq!(old["last_seq"], 2);
+                s.db.ack(&log, "reader", 1).unwrap();
+                if mode == "fault" {
+                    fs::write(&path, "").unwrap();
+                    poll(&mut s, &p);
+                    assert_eq!(s.db.fault(&log).unwrap(), Some("file_truncated"));
+                } else {
+                    let close = |instance: &str| {
+                        method(
+                            "agent.events.close",
+                            json!({"log_id":log,"instance":instance}),
+                        )
+                    };
+                    assert_eq!(
+                        s.api(close("other"), &panes),
+                        Err(Failure("instance_mismatch"))
+                    );
+                    let result = s.api(close("instance"), &panes).unwrap();
+                    assert_eq!(
+                        result,
+                        json!({"log_id":log,"instance":"instance","closed":true})
+                    );
+                    drop(s);
+                    s = Session::open(&home.join("journal")).unwrap();
+                    assert_eq!(s.api(close("instance"), &panes).unwrap(), result);
+                    let page = s.api(read(&log), &panes).unwrap();
+                    assert_eq!(page["ack"], 1);
+                    assert_eq!(page["events"][0], old["events"][1]);
+                    assert_eq!(page["events"][1]["event"]["reason"], "detached");
+                }
+                fs::write(&path, lines(&rows)).unwrap();
+                let open = || {
+                    method(
+                        "agent.events.open",
+                        json!({"target":"pane","instance":"new","reader":"reader","session_id":"main","start":"process"}),
+                    )
+                };
+                let new = s.api(open(), &panes).unwrap()["log_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert_ne!(new, log);
+                poll(&mut s, &p);
+                drop(s);
+                s = Session::open(&home.join("journal")).unwrap();
+                assert_eq!(s.api(open(), &panes).unwrap()["log_id"], new);
+                poll(&mut s, &p);
+                let page = s.api(read(&new), &panes).unwrap();
+                assert_eq!(page["last_seq"], 2, "{page}");
+                assert_eq!(page["events"][1]["event"]["text"], "Choose?");
+                return;
+            }
             if mode == "change" {
                 p.epoch += 1;
                 poll(&mut s, &p);

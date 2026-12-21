@@ -89,6 +89,7 @@ struct Active {
     error: Option<&'static str>,
     retry: Option<Instant>,
     waiting_since: Option<Instant>,
+    suspended: bool,
 }
 impl Active {
     fn step(
@@ -103,33 +104,42 @@ impl Active {
         if self.lane.closed {
             return Ok(());
         }
-        // An unresolved legacy binding must not consume the successor's
-        // bytes. Close the old stream with its verified prefix and a gap.
-        if pane.is_some_and(|p| p.imported_without_epoch && (!i.matches(p) || p.session.is_none()))
-        {
+        // Losing the foreground process group (Ctrl-Z) is not an exit.
+        // An unreadable stat must not authorize either retirement or a read.
+        use platform::JournalProcess;
+        if self.lane.retiring.is_some() || boot()? != i.boot {
             return self.lane.retire(db, log, &b, sweep);
         }
-        // /exit can clear the binding and advance the epoch in the same
-        // sample. Drain the original stream before checking a live binding.
-        if self.lane.retiring.is_some()
-            || pane.is_some_and(|p| p.exited)
-            || boot()? != i.boot
-            || platform::journal_birth(i.child) != Some(i.born)
-            || platform::journal_birth(i.pid) != Some(i.start_ticks)
-        {
+        let process = platform::journal_process(i.pid, i.start_ticks).map_err(Failure)?;
+        if process == JournalProcess::Gone {
             return self.lane.retire(db, log, &b, sweep);
+        }
+        if process == JournalProcess::Stopped || pane.is_some_and(|p| p.exited) {
+            self.suspended = true;
+            return Err(Failure("agent_suspended"));
+        }
+        if platform::journal_birth(i.child) != Some(i.born) {
+            return Err(Failure("ownership_unverified"));
         }
         if let Some(p) = pane {
-            if p.epoch != i.epoch || p.session.as_ref().is_some_and(|s| s != &i.session) {
+            if p.session.as_ref().is_some_and(|s| s != &i.session)
+                || p.imported_without_epoch && (!i.matches(p) || p.session.is_none())
+                || p.epoch != i.epoch && !self.suspended
+            {
                 return Err(Failure("binding_changed"));
             }
         }
         if i.start == JournalStart::Takeover && self.lane.rev == 0 {
             return Err(Failure("takeover_pending"));
         }
-        let p = pane
-            .filter(|p| i.matches(p))
-            .ok_or(Failure("ownership_unverified"))?;
+        let p = pane.ok_or(Failure("ownership_unverified"))?;
+        if self.suspended {
+            if p.session.is_none() || p.cli.as_ref() != Some(&i.cli) {
+                return Err(Failure("agent_suspended"));
+            }
+        } else if !i.matches(p) {
+            return Err(Failure("ownership_unverified"));
+        }
         let snapshot = platform::owned_transcript(b.child, &b.cli, &b.session, &sweep.writers)
             .map_err(Failure)?;
         if (snapshot.0.pid, snapshot.0.born) != (i.pid, i.start_ticks) {
@@ -167,8 +177,24 @@ impl Active {
             }
             return Err(Failure("source_changed"));
         }
-        self.lane
-            .page(db, log, &b, snapshot, p.session.is_some(), p.held, sweep)
+        if self.suspended {
+            // Only the original process owning the same native session and
+            // pinned file may resume after the terminal advanced its epoch.
+            if i.epoch != p.epoch {
+                db.resume_epoch(log, &json!(i), p.epoch)?;
+                self.identity.epoch = p.epoch;
+            }
+            self.suspended = false;
+        }
+        self.lane.page(
+            db,
+            log,
+            &self.identity.binding(),
+            snapshot,
+            p.session.is_some(),
+            p.held,
+            sweep,
+        )
     }
 }
 struct Session {
@@ -260,6 +286,7 @@ impl Session {
                     error,
                     retry: None,
                     waiting_since: None,
+                    suspended: false,
                 },
             );
         }
@@ -285,6 +312,7 @@ impl Session {
                     error: None,
                     retry: None,
                     waiting_since: None,
+                    suspended: false,
                 });
                 if identity.start == JournalStart::Takeover && active.lane.rev == 0 {
                     active.lane.takeover(
@@ -409,23 +437,17 @@ impl Session {
                         }
                         a.lane = loaded;
                     }
-                    match a.step(&mut self.db, log, pane, &sweep) {
-                        Err(Failure("source_changed" | "file_truncated"))
-                            if pane.is_some_and(|p| p.imported_without_epoch)
-                                && a.lane.scan.file.is_none() =>
-                        {
-                            a.lane
-                                .retire(&mut self.db, log, &a.identity.binding(), &sweep)
-                        }
-                        other => other,
-                    }
+                    a.step(&mut self.db, log, pane, &sweep)
                 })();
                 a.error = result.err().map(|e| e.0);
                 a.retry = None;
                 if let Some(reason) = a.error {
                     if !matches!(
                         reason,
-                        "awaiting_records" | "awaiting_metadata" | "waiting_for_clean_turn"
+                        "awaiting_records"
+                            | "awaiting_metadata"
+                            | "waiting_for_clean_turn"
+                            | "agent_suspended"
                     ) {
                         a.retry = Some(now + CONFLICT_INTERVAL);
                     }
@@ -544,6 +566,9 @@ impl OpenRetry {
             );
             self.logged = true;
         }
+        if error.0 == "super_journal_requires_review" {
+            info["action_required"] = json!(true);
+        }
         info["retry_delay_ms"] = json!(due.duration_since(now).as_millis());
         self.pending = Some((due, error.0));
         (error, info)
@@ -605,6 +630,7 @@ fn respond(tx: Reply, id: String, result: Result<Value>) {
                 | "journal_gap"
                 | "unsafe_journal"
                 | "super_journal_requires_review"
+                | "unsupported_ingest_version"
                 | "sequence_exhausted" => "unavailable",
                 _ => "rejected",
             },
@@ -806,15 +832,6 @@ impl Journal {
                             }
                             session = Some(s);
                             active.store(true, Ordering::Release);
-                        }
-                        Err(e @ Failure("super_journal_requires_review")) => {
-                            // Resume on demand after repair, without polling an external file.
-                            active.store(false, Ordering::Release);
-                            if let Ok(mut state) = status.lock() {
-                                *state = json!({"error":e.0,"action_required":true});
-                            }
-                            job.unavailable(e);
-                            continue;
                         }
                         Err(e) => {
                             let (e, info) = retry.failure(e, recovering, now());
@@ -1029,6 +1046,21 @@ mod tests {
 
     #[test]
     fn slash_exit_and_pane_close_drain_before_binding_changes() {
+        exercise_exit(&["pane close", "/exit", "exit observed"]);
+    }
+    #[test]
+    fn finished_successor_cannot_extend_retired_stream() {
+        exercise_exit(&["resume"]);
+    }
+    #[test]
+    fn writer_wait_cannot_extend_retired_stream() {
+        exercise_exit(&["busy resume"]);
+    }
+    #[test]
+    fn stopped_agent_is_not_an_exit() {
+        exercise_exit(&["stopped"]);
+    }
+    fn exercise_exit(cases: &[&str]) {
         use std::{
             io::Write,
             process::{Command, Stdio},
@@ -1040,8 +1072,10 @@ mod tests {
         fs::create_dir_all(&presence).unwrap();
         fs::File::create(presence.join("main.lock")).unwrap();
         for cli in ["claude", "agy"] {
-            for close in ["pane close", "/exit", "exit observed"] {
-                let mut s = Session::open(&home.join(generation())).unwrap();
+            for &close in cases {
+                let successor = close.ends_with("resume");
+                let root = home.join(generation());
+                let mut s = Session::open(&root).unwrap();
                 let mut agent = Command::new("/bin/sh")
                     .args(["-c", r#"read -r line && test "$line" = /exit"#])
                     .stdin(Stdio::piped())
@@ -1097,15 +1131,69 @@ mod tests {
                     )
                     .unwrap();
                 let reported = close == "exit observed";
-                // Leave one input unsettled. In the other cases only the exit
-                // drain can see the final reply.
-                if !reported {
+                if !reported && !successor && close != "stopped" {
                     fs::OpenOptions::new()
                         .append(true)
                         .open(&path)
                         .unwrap()
                         .write_all(lines(&rows[1..]).as_bytes())
                         .unwrap();
+                    // Capture the verified boundary while the writer still owns the file.
+                    s.active
+                        .get_mut(&log)
+                        .unwrap()
+                        .lane
+                        .page(
+                            &mut s.db,
+                            &log,
+                            &identity.binding(),
+                            (
+                                owner,
+                                fs::File::open(&path).unwrap(),
+                                path.metadata().unwrap().len(),
+                            ),
+                            true,
+                            false,
+                            &Sweep::new(Instant::now()),
+                        )
+                        .unwrap();
+                }
+                if close == "stopped" {
+                    assert!(Command::new("kill")
+                        .args(["-STOP", &pid.to_string()])
+                        .status()
+                        .unwrap()
+                        .success());
+                    let mut status = 0;
+                    // SAFETY: wait on this test's live child and a valid status pointer.
+                    assert_eq!(
+                        unsafe { libc::waitpid(pid as i32, &mut status, libc::WUNTRACED) },
+                        pid as i32
+                    );
+                    assert!(libc::WIFSTOPPED(status));
+                    let stopped = Pane {
+                        child,
+                        epoch: 2,
+                        session: None,
+                        cli: None,
+                        exited: true,
+                        held: false,
+                        waiting: HashMap::new(),
+                        imported_without_epoch: false,
+                    };
+                    s.poll(&Panes::from([("shell".into(), stopped)]));
+                    assert!(Command::new("kill")
+                        .args(["-CONT", &pid.to_string()])
+                        .status()
+                        .unwrap()
+                        .success());
+                    let live = s.active.contains_key(&log);
+                    agent.stdin.take().unwrap().write_all(b"/exit\n").unwrap();
+                    agent.wait().unwrap();
+                    assert!(
+                        live && s.db.read(&log, "reader", None).unwrap()["events"] == json!([])
+                    );
+                    continue;
                 }
                 let mut panes = Panes::new();
                 if close == "pane close" {
@@ -1126,13 +1214,48 @@ mod tests {
                         },
                     );
                 }
-                // The terminal can report exit before the PID disappears from /proc.
                 if reported {
+                    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+                    // SAFETY: observe exit without reaping this test child.
+                    assert_eq!(
+                        unsafe {
+                            libc::waitid(
+                                libc::P_PID,
+                                pid,
+                                info.as_mut_ptr(),
+                                libc::WEXITED | libc::WNOWAIT,
+                            )
+                        },
+                        0
+                    );
                     s.poll(&panes);
+                    assert!(!s.active.contains_key(&log));
                 }
                 let status = agent.wait().unwrap();
-                if reported {
-                    assert!(!s.active.contains_key(&log));
+                if successor {
+                    let other = rusqlite::Connection::open(root.join("events.db")).unwrap();
+                    if close == "busy resume" {
+                        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+                        s.poll(&panes);
+                        assert!(s.active[&log].error.is_some());
+                    }
+                    let mut resumed = Command::new("/bin/sh")
+                        .args(["-c", r#"cat >> "$1""#, "--resume"])
+                        .arg(&path)
+                        .stdin(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    resumed
+                        .stdin
+                        .take()
+                        .unwrap()
+                        .write_all(lines(&rows[1..]).as_bytes())
+                        .unwrap();
+                    assert!(resumed.wait().unwrap().success());
+                    if close == "busy resume" {
+                        other.execute_batch("ROLLBACK").unwrap();
+                        s.active.get_mut(&log).unwrap().retry = None;
+                    }
                 }
                 assert_eq!(status.success(), close != "pane close");
                 s.poll(&panes);
@@ -1141,6 +1264,15 @@ mod tests {
                 let events = page["events"].as_array().unwrap();
                 assert!(page["paused"].is_null(), "{cli} {close}: {page}");
                 let (exit, prefix) = events.split_last().unwrap();
+                if successor {
+                    assert!(prefix.is_empty(), "{cli} {close}: {page}");
+                    assert_eq!(exit["event"]["type"], "exited");
+                    assert_eq!(exit["event"]["drain_complete"], false);
+                    assert_eq!(exit["event"]["gap_from_byte"], meta.len());
+                    assert_eq!(page["gap_from_byte"], meta.len());
+                    assert!(!s.active.contains_key(&log));
+                    continue;
+                }
                 if reported {
                     assert!(prefix.is_empty());
                     assert_eq!(
@@ -1160,6 +1292,67 @@ mod tests {
                 assert!(!s.active.contains_key(&log));
             }
         }
+    }
+
+    #[test]
+    fn foreground_return_continues_the_same_stream() {
+        platform::AgyHelp::with_foreground_agy(
+            "app::transcripts::durable::worker::tests::foreground_return_continues_the_same_stream",
+            || {
+                let home = std::env::home_dir().unwrap();
+                let path = home.join(
+                    ".gemini/antigravity-cli/brain/main/.system_generated/logs/transcript.jsonl",
+                );
+                let mut s = Session::open(&home.join("journal")).unwrap();
+                let mut p = Pane {
+                    child: std::process::id(),
+                    epoch: 1,
+                    imported_without_epoch: false,
+                    cli: Some("agy".into()),
+                    session: Some("main".into()),
+                    held: false,
+                    exited: false,
+                    waiting: HashMap::new(),
+                };
+                let mut rows = candidate_rows("agy");
+                for row in &mut rows {
+                    row["created_at"] = json!("2099-01-01T00:00:00Z");
+                }
+                fs::write(&path, lines(&rows[..1])).unwrap();
+                let id = Identity::capture(&p, "main", JournalStart::Process).unwrap();
+                let log = s.db.register("instance", "reader", &json!(id)).unwrap()["log_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                s.load(&log, json!(id)).unwrap();
+                let poll = |s: &mut Session, p: &Pane| {
+                    s.poll(&Panes::from([("pane".into(), p.clone())]));
+                };
+                poll(&mut s, &p);
+                p.epoch = 2;
+                p.exited = true;
+                p.session = None;
+                poll(&mut s, &p);
+                p.epoch = 3;
+                p.exited = false;
+                p.session = Some("main".into());
+                fs::write(&path, lines(&rows)).unwrap();
+                poll(&mut s, &p);
+                poll(&mut s, &p);
+                let page = s.db.read(&log, "reader", None).unwrap();
+                assert_eq!(page["last_seq"], 4, "{page}");
+                assert_eq!(page["events"][3]["event"]["text"], "Choose?");
+                assert!(page["paused"].is_null());
+                assert_eq!(s.active[&log].identity.epoch, p.epoch);
+                drop(s);
+                let mut reopened = Session::open(&home.join("journal")).unwrap();
+                poll(&mut reopened, &p);
+                assert_eq!(reopened.active[&log].identity.epoch, p.epoch);
+                let page = reopened.db.read(&log, "reader", None).unwrap();
+                assert_eq!(page["last_seq"], 4);
+                assert!(page["paused"].is_null());
+            },
+        );
     }
 
     #[test]
@@ -1392,10 +1585,17 @@ mod tests {
                 error: None,
                 retry: None,
                 waiting_since: None,
+                suspended: false,
             };
-            active
-                .step(&mut s.db, &log, Some(pane), &Sweep::new(Instant::now()))
-                .unwrap();
+            let result = active.step(&mut s.db, &log, Some(pane), &Sweep::new(Instant::now()));
+            if active.identity.born == 0 {
+                // A different shell identity does not prove the agent died.
+                assert_eq!(result, Err(Failure("ownership_unverified")));
+                assert!(!active.lane.closed);
+                assert_eq!(s.db.read(&log, "a", None).unwrap()["events"], json!([]));
+                continue;
+            }
+            result.unwrap();
             assert!(active.lane.closed);
             assert_eq!(
                 s.db.read(&log, "a", None).unwrap()["events"][0]["event"]["type"],
@@ -1494,9 +1694,9 @@ mod tests {
         s.resolve_imports(&mut legacy).unwrap();
         s.poll(&legacy);
         let page = s.db.read(&new_log, "reader", None).unwrap();
-        assert!(page["paused"].is_null(), "{page}");
+        assert_eq!(page["paused"], "source_changed", "{page}");
         assert!(page["gap_from_byte"].is_number(), "{page}");
-        assert_eq!(page["events"][0]["event"]["drain_complete"], false);
+        assert_eq!(page["events"], json!([]));
     }
 }
 
@@ -1727,7 +1927,7 @@ mod transfer {
 mod fault_tests {
     use super::*;
     #[test]
-    fn super_journal_suspends_polling_until_manual_repair() {
+    fn super_journal_backs_off_and_restarts_the_lock_clock() {
         use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("agent-events");
@@ -1748,19 +1948,64 @@ mod fault_tests {
         log.extend([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
         file.write_all(&log).unwrap();
         drop(file);
-        let mut j = Journal::default();
-        j.start(root);
-        assert_eq!(
-            j.fence(Duration::from_secs(5)),
+        let before = store::PREVIEWS.get();
+        for _ in 0..3 {
+            assert!(matches!(
+                Store::open(&root),
+                Err(Failure("super_journal_requires_review"))
+            ));
+        }
+        assert_eq!(store::PREVIEWS.get() - before, 1);
+        let replacement = root.join("replacement");
+        fs::File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&replacement)
+            .unwrap()
+            .write_all(&log)
+            .unwrap();
+        fs::rename(replacement, &path).unwrap();
+        assert!(matches!(
+            Store::open(&root),
             Err(Failure("super_journal_requires_review"))
-        );
-        assert!(!j.active.load(Ordering::Acquire));
+        ));
+        assert_eq!(store::PREVIEWS.get() - before, 2);
+        let lock = fs::File::open(root.join("events.db")).unwrap();
+        lock.try_lock().unwrap();
+        let mut j = Journal::default();
+        let base = Instant::now();
+        let clock = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks = clock.clone();
+        j.start_with_clock(root, move || {
+            base + Duration::from_millis(ticks.load(Ordering::Acquire) as u64)
+        });
+        let probe = |at| {
+            clock.store(at, Ordering::Release);
+            j.fence(Duration::from_secs(5))
+        };
+        assert_eq!(probe(0), Err(Failure("writer_busy")));
+        lock.unlock().unwrap();
+        assert_eq!(probe(9500), Err(Failure("super_journal_requires_review")));
+        assert!(j.active.load(Ordering::Acquire));
         assert_eq!(j.info()["action_required"], true);
-        assert!(j.info()["retry_delay_ms"].is_null());
+        assert_eq!(j.info()["retry_delay_ms"], 500);
         assert_eq!(fs::read(&path).unwrap(), log);
         fs::remove_file(path).unwrap();
-        assert_eq!(j.fence(Duration::from_secs(5)), Ok(Some(id)));
-        assert!(j.active.load(Ordering::Acquire));
+        lock.try_lock().unwrap();
+        assert_eq!(probe(9999), Err(Failure("super_journal_requires_review")));
+        assert_eq!(probe(10000), Err(Failure("writer_busy")));
+        assert_eq!(j.info()["elapsed_ms"], 0);
+        assert_eq!(probe(19999), Err(Failure("writer_busy")));
+        assert_eq!(probe(20000), Err(Failure("writer_lock_stalled")));
+        lock.unlock().unwrap();
+        clock.store(28000, Ordering::Release);
+        j.submit(Work::Tick).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while j.info()["journal_id"] != id {
+            assert!(Instant::now() < until, "{}", j.info());
+            std::thread::sleep(Duration::from_millis(5));
+        }
         j.close();
     }
 
@@ -2177,6 +2422,8 @@ mod fault_tests {
             ("unsafe_journal", "unavailable"),
             ("super_journal_requires_review", "unavailable"),
             ("invalid_source", "rejected"),
+            ("invalid_fact", "rejected"),
+            ("unsupported_ingest_version", "unavailable"),
         ] {
             let (tx, rx) = mpsc::channel();
             respond(tx, "call".into(), Err(Failure(code)));
@@ -2568,6 +2815,91 @@ mod recovery_tests {
     }
 
     #[test]
+    fn python_sender_distinguishes_a_rejected_fact_from_a_busy_journal() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            os::unix::net::UnixListener,
+            process::Command,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let mut session = Session::open(&root).unwrap();
+        let log = session
+            .db
+            .register("instance", "reader", &identity())
+            .unwrap()["log_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let address = dir.path().join("contract.sock");
+        let listener = UnixListener::bind(&address).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let lock = rusqlite::Connection::open(root.join("events.db")).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut client = Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                r#"
+import sys
+from scripts import agent_event_sender as sender
+box=sender.Outbox(sys.argv[2],sys.argv[1])
+fact=dict(log_id=sys.argv[3],session_id="main",turn_id="turn",id="fact",action="completed")
+box.put(fact)
+assert not box.flush(timeout=5)
+assert len(list(box.root.glob("*.json")))==1
+assert not list(box.root.glob("*.quarantine"))
+# A different hook version can omit the waiting connection.
+rejected=sender.request(sys.argv[1],dict(fact,version=1,action="request_open"),5)
+assert rejected["error"]=={"code":"invalid_fact","message":"rejected"},rejected
+version=sender.request(sys.argv[1],dict(fact,version=2),5)
+assert version["error"]=={"code":"unsupported_ingest_version","message":"unavailable"},version
+assert box.flush(timeout=5)
+assert not list(box.root.glob("*.json"))
+"#,
+            ])
+            .arg(&address)
+            .arg(dir.path().join("outbox"))
+            .arg(&log)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut count = 0;
+        while client.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let req: Request = serde_json::from_str(&line).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let result = session.api(req.method, &Panes::new());
+            if count == 0 {
+                assert_eq!(result, Err(Failure("writer_busy")));
+                lock.execute_batch("ROLLBACK").unwrap();
+            }
+            respond(tx, req.id, result);
+            writeln!(stream, "{}", rx.recv().unwrap()).unwrap();
+            count += 1;
+        }
+        assert!(client.wait().unwrap().success());
+        assert_eq!(count, 4);
+        assert_eq!(
+            session.db.read(&log, "reader", None).unwrap()["last_seq"],
+            1
+        );
+    }
+
+    #[test]
     fn imported_epoch_requires_one_exact_live_binding() {
         let root = tempfile::tempdir().unwrap();
         let mut s = Session::open(&root.path().join("db")).unwrap();
@@ -2631,11 +2963,11 @@ mod recovery_tests {
             Err(Failure("binding_changed"))
         );
         pane.imported_without_epoch = true;
-        a.step(&mut s.db, &log, Some(&pane), &Sweep::new(Instant::now()))
-            .unwrap();
+        s.poll(&Panes::from([("shell".into(), pane)]));
         let page = s.db.read(&log, "reader", None).unwrap();
         assert_eq!(page["gap_from_byte"], 47);
-        assert_eq!(page["events"][0]["event"]["drain_complete"], false);
+        assert_eq!(page["paused"], "binding_changed");
+        assert_eq!(page["events"], json!([]));
         assert_eq!(s.db.import_epoch(&id), Ok(None));
     }
     #[test]

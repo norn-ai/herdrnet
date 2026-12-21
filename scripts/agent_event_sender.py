@@ -55,8 +55,15 @@ def request(address, params, timeout=HOOK_SECONDS):
             raise ConnectionError("undecodable reply") from error
     # Protocol errors can precede request dispatch and carry an empty id.
     error = response.get("error") if isinstance(response, dict) else None
-    if isinstance(error, dict) and error.get("code") in ("invalid_request", "server_unavailable"):
-        raise ConnectionError("ingest unavailable")
+    if isinstance(error, dict):
+        # Older journals used invalid_request for both dispatch errors and
+        # rejected facts. Only the typed disposition with our ID is per-fact.
+        code = error.get("code")
+        if code == "server_unavailable" or (
+            code == "invalid_request"
+            and (response.get("id") != key or error.get("message") != "rejected")
+        ):
+            raise ConnectionError("ingest unavailable")
     if not isinstance(response, dict) or response.get("id") != key:
         raise ValueError("wrong receipt")
     return response

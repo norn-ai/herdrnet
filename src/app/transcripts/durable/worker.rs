@@ -490,7 +490,7 @@ impl Session {
     fn takeovers(&self) -> Takeovers {
         let mut gates = Takeovers::new();
         for a in self.active.values().filter(|a| {
-            a.guarding_takeover() && !a.error.is_some_and(|e| recovery(e) == "new_binding")
+            a.guarding_takeover() && a.error.is_none_or(|e| recovery(e) != "new_binding")
         }) {
             let idle = a
                 .takeover_idle

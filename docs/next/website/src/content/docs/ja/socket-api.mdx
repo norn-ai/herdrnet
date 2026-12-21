@@ -675,7 +675,9 @@ Claude、Codex、agy ごとに `integrations[cli].ready` を確認します。�
 
 ジャーナルを開けない場合、識別子の検証、ロールバックの事前検証、読み書き用の接続で再試行期限を共有します。待機時間は 250 ミリ秒から最大 8 秒まで倍増し、ロック競合が 10 秒に達する時点では期限を繰り上げて再確認します。`journal.retry_delay_ms` は直近に設定した待機時間をミリ秒で示します。待機中の要求には記録済みのエラーを返し、永続化機能は無効のままです。期限後の最初のポーリングで再試行し、検証に成功するとエラーと待機時間が消えます。引き継ぎ時に解放通知を受信するか接続が切れると、ワーカーは直ちに再確認します。ロックが保持されている場合は 250 ミリ秒から再試行し、競合の警告に使う経過時間はリセットしません。
 
-プロセスが終了すると、永続ログは元のプロセスの生存中に検証した範囲だけを読み取ります。同じファイルへの追記でも後続プロセスが書いた可能性があります。末尾を除外した場合、終了イベントに `tail_excluded=true`、`drain_complete=false`、`gap_from_byte` が付き、再生ページにも同じ欠落位置が示されます。そのバイト位置から照合してください。フォアグラウンドのエージェントが停止すると `agent_suspended` で一時停止します。フォアグラウンドに戻るとプロセス、セッション、ファイルの所有関係を検証して同じログの読み取りを再開します。
+イベントを公開できるのは、元のプロセスの生存中に検証した範囲だけです。終了時には別のパーサーがカーソルを進めずに追記分を調べます。Claude の末尾の `cost-state` など、イベントや保留中の処理に影響しない完全なレコードなら `drain_complete=true` にできます。所有者を確認できない応答や不完全な末尾には `tail_excluded=true`、`drain_complete=false`、`gap_from_byte` が付き、再生時にも同じ欠落が示されます。
+
+停止中の `agent_suspended` は再起動や引き継ぎをまたいで保持されます。前景でも背景でも、再開後にプロセス、セッション、ファイルを検証して同じログを読み続けます。前景に戻った直後は次のポーリング前でも一致する権限要求を受け付けます。元の `instance` とリーダーを再利用してください。重複配信を防ぐため、同じプロセスとセッションを別のインスタンスで開くと `instance_conflict` が返ります。
 
 `agent.events` は空のページでも `result.stream.paused` を返します。この文字列または `null` は `journal.streams[].paused` と同じ観測値で、`waiting_for_clean_turn`、`invalid_record`、`oversized_record`、`session_mismatch` も含みます。個別の要求の `journal_gap` や `source_conflict` は全体の `journal.error` に反映されません。永続ログで Codex の進行中のターンを隔離すると、`reason="unconfirmed"`、`evidence="isolated"` とその `inputs` を持つ `turn.ended` が一度だけ発行されます。読み取り開始前の終了は `source_id=["exit",session]` で、イベントに `session_id` はなく、`drain_complete=false` と `gap_from_byte` を含みます。
 

@@ -493,11 +493,19 @@ impl Store {
         }
         Ok(epoch)
     }
+    pub fn suspend(&self, log: &str, rev: u64) -> Result<()> {
+        self.check_file()?;
+        let changed=self.conn.execute("UPDATE streams SET checkpoint=json_set(CASE WHEN rev=0 THEN '{}' ELSE checkpoint END,'$.suspended',json('true')) WHERE log=? AND rev=? AND json_extract(checkpoint,'$.closed') IS NOT 1",params![log,rev])?;
+        if changed != 1 {
+            return Err(Failure("checkpoint_changed"));
+        }
+        Ok(())
+    }
     pub fn resume_epoch(&self, log: &str, original: &Value, epoch: u64) -> Result<()> {
         self.check_file()?;
         let mut next = original.clone();
         next["epoch"] = json!(epoch);
-        let changed=self.conn.execute("UPDATE streams SET binding=? WHERE log=? AND binding=? AND fault IS NULL AND json_extract(checkpoint,'$.closed') IS NOT 1",params![next.to_string(),log,original.to_string()])?;
+        let changed=self.conn.execute("UPDATE streams SET binding=?,checkpoint=CASE WHEN rev=0 THEN 'null' ELSE json_remove(checkpoint,'$.suspended') END WHERE log=? AND binding=? AND fault IS NULL AND json_extract(checkpoint,'$.closed') IS NOT 1",params![next.to_string(),log,original.to_string()])?;
         if changed != 1 {
             return Err(Failure("binding_changed"));
         }
@@ -552,6 +560,35 @@ impl Store {
             Ok(json!({"log_id":r.get::<_,String>(0)?,"reader":r.get::<_,String>(1)?,"ack":r.get::<_,u64>(2)?,"elapsed_ms":now.saturating_sub(since).max(0)}))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    // The session worker serializes ownership checks and registration. Include
+    // unbound registrations so an explicit open cannot outrun first binding.
+    pub fn check_instance(&self, instance: &str, i: &super::worker::Identity) -> Result<()> {
+        self.check_file()?;
+        let duplicate: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM streams INDEXED BY open_logs
+            WHERE json_extract(checkpoint,'$.closed') IS NOT 1 AND instance<>?
+            AND json_extract(binding,'$.child')=? AND json_extract(binding,'$.born')=?
+            AND json_extract(binding,'$.boot')=? AND json_extract(binding,'$.pid')=?
+            AND json_extract(binding,'$.start_ticks')=? AND json_extract(binding,'$.cli')=?
+            AND (?='' OR coalesce(json_extract(binding,'$.session'),'') IN ('',?)))",
+            params![
+                instance,
+                i.child,
+                i.born,
+                i.boot,
+                i.pid,
+                i.start_ticks,
+                i.cli,
+                i.session,
+                i.session
+            ],
+            |r| r.get(0),
+        )?;
+        if duplicate {
+            return Err(Failure("instance_conflict"));
+        }
+        Ok(())
     }
     pub fn register(&mut self, instance: &str, reader: &str, binding: &Value) -> Result<Value> {
         if [instance, reader]

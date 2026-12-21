@@ -3036,6 +3036,43 @@ fn check_journal_transfer(delay_release: bool, downgrade: bool) {
     assert_eq!(open()["log_id"], log);
     reply("second");
     assert_eq!(wait(2)["events"][1]["event"]["text"], "second");
+    if !delay_release {
+        // Go through the child server's real socket parser and journal dispatch.
+        let client = std::process::Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                r#"
+from scripts import agent_event_sender as sender
+import sys
+sock,log,root=sys.argv[1:]
+fact=dict(log_id=log,session_id="main",turn_id="one",id="receipt",action="completed")
+try:
+    sender.request(sock,dict(fact,version=1,unknown=True),5)
+except ConnectionError:
+    pass
+else:
+    raise AssertionError("protocol error consumed as a receipt")
+response=sender.request(sock,dict(fact,version=1,action="request_open"),5)
+assert response["error"]==dict(code="invalid_fact",message="rejected"),response
+box=sender.Outbox(root,sock)
+for _ in range(2):
+    box.put(fact)
+    assert box.flush(timeout=5)
+"#,
+            ])
+            .arg(&api)
+            .arg(log.as_str().unwrap())
+            .arg(base.join("pending"))
+            .output()
+            .unwrap();
+        assert!(
+            client.status.success(),
+            "{}",
+            String::from_utf8_lossy(&client.stderr)
+        );
+        assert_eq!(wait(3)["last_seq"], 3);
+    }
     let state = info();
     call("server.stop", json!({}));
     let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&base).unwrap());

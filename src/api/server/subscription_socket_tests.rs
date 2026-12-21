@@ -458,3 +458,40 @@ fn journal_wait_tracks_pause_changes_without_an_event() {
         "waiting_for_clean_turn"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn python_outbox_survives_unavailable_api_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("api.sock");
+    let listener = bind_local_listener(&path).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    drop(rx);
+    let mut child = std::process::Command::new("python3")
+        .args([
+            "-B",
+            "-c",
+            r#"
+from scripts import agent_event_sender as sender
+import sys
+box=sender.Outbox(sys.argv[2],sys.argv[1])
+box.put(dict(log_id="stream",session_id="s",turn_id="t",id="id",action="completed"))
+assert not box.flush(timeout=5)
+assert len(list(box.root.glob("*.json")))==1
+assert not list(box.root.glob("*.quarantine"))
+"#,
+        ])
+        .arg(&path)
+        .arg(dir.path().join("pending"))
+        .spawn()
+        .unwrap();
+    handle_connection(
+        listener.accept().unwrap(),
+        &tx,
+        &EventHub::default(),
+        &Arc::new(AtomicBool::new(true)),
+        None,
+    )
+    .unwrap();
+    assert!(child.wait().unwrap().success());
+}

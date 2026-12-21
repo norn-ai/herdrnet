@@ -665,6 +665,8 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 本地调用 `agent.events.close`，传 `params={"log_id":"L","instance":"I"}`。匹配时始终返回 `result.stream={"log_id":"L","instance":"I","closed":true}`，可重复调用。错误为 `unknown_log` 或 `instance_mismatch`。主动关闭以一条未完整补读的 `exited`（`reason="detached"`、`gap_from_byte`）结束，保留读者、游标和按原回收规则可回放的事件。同一进程和会话仍能发布时（含挂起），另一实例会收到 `instance_conflict`。关闭或永久源故障后，核对缺口并用新实例按 `start=process` 重开。旧流回执在回收后仍能阻止重复发布。用 `start=takeover` 会跳过包括缺口在内的已有字节。
 
+故障后先重开再关旧流时，两条流可以按任一顺序结束。发布缓冲记录前都会核对对方保留的回执。
+
 写入权交接成功后报告 `journal.transfer=verified`。出现 `release_unconfirmed` 或 `handoff_interrupted` 时需要核查连续性。退出时没有原文件描述符，退出事件会标记 `drain_complete=false`，退出事件和重放页均返回缺口起点 `gap_from_byte`，上界未知。已提交事件仍可重读。启动时 `journal.loading` 表示还有待恢复的活动流。
 
 `journal.handoff_error` 记录交接时移交方的写入屏障错误，当前状态看 `journal.error`。发布状态期间查询可能短暂返回 `journal_busy`。等待独占写入权时报告 `writer_busy`。连续竞争达 10 秒后报告 `writer_lock_stalled`、`action_required=true` 和 `elapsed_ms`。交接时原因是 `previous_writer_not_released`，冷启动时是 `writer_lock_held`。请检查持锁进程和存储状态。共用此日志的流暂时不可用，待确认文件应保留。后台继续重试，取得写锁并核验日志后自动恢复。

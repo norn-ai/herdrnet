@@ -2205,18 +2205,34 @@ exit 0"#,
                 let page = s.api(read(&new), &panes).unwrap();
                 assert_eq!(page["last_seq"], 2, "{page}");
                 assert_eq!(page["events"][1]["event"]["text"], "Choose?");
-                if mode == "close" {
-                    let close =
-                        method("agent.events.close", json!({"log_id":new,"instance":"new"}));
-                    s.api(close, &panes).unwrap();
-                    let page = s.api(read(&new), &panes).unwrap();
-                    let last = &page["events"].as_array().unwrap().last().unwrap()["event"];
-                    assert_eq!(last["type"], "exited");
-                    assert!(
-                        last["inputs"].as_array().is_none_or(Vec::is_empty),
-                        "{last}"
-                    );
+                // The original log can be detached after the replacement
+                // already finished. Neither order may settle an input twice.
+                let mut inputs = Vec::new();
+                for (id, instance) in [(&new, "new"), (&log, "instance")] {
+                    s.api(
+                        method(
+                            "agent.events.close",
+                            json!({"log_id":id,"instance":instance}),
+                        ),
+                        &panes,
+                    )
+                    .unwrap();
+                    let page = s.api(read(id), &panes).unwrap();
+                    let rows = page["events"].as_array().unwrap();
+                    assert_eq!(rows.last().unwrap()["event"]["type"], "exited");
+                    for row in rows {
+                        if matches!(row["event"]["type"].as_str(), Some("turn.ended" | "exited")) {
+                            inputs.extend(
+                                row["event"]["inputs"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .cloned(),
+                            );
+                        }
+                    }
                 }
+                assert_eq!(inputs, vec![json!("0")], "{mode}");
                 return;
             }
             if mode == "change" {

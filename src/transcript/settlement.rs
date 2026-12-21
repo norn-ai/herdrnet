@@ -172,6 +172,21 @@ impl Reader {
         }
     }
     pub(super) fn agy_step(&mut self, row: &Value) {
+        // Background Stops have no reply digest. When a previous task is
+        // outstanding, another no-tool planner answer can be its report,
+        // even in the same file read as the foreground answer.
+        if self.continuation.agy_parent.is_some()
+            && !self.inputs.is_empty()
+            && self.settlement.candidate.is_some()
+            && row["type"] == "PLANNER_RESPONSE"
+            && row["status"] == "DONE"
+            && row["source"] == "MODEL"
+            && row
+                .get("tool_calls")
+                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+        {
+            return;
+        }
         self.continued();
         self.settlement.tool = row["tool_calls"]
             .as_array()
@@ -182,6 +197,9 @@ impl Reader {
             && row["step_index"].is_u64();
     }
     pub(super) fn agy_answer(&mut self, event: &Value) {
+        if self.settlement.candidate.is_some() {
+            return;
+        }
         let Some(text) = event["text"].as_str() else {
             return;
         };
@@ -202,7 +220,10 @@ impl Reader {
                     && proof.clipped.is_some()
                     && self.settlement.agy_digest == proof.clipped)
         });
-        if (matched || proof.background.is_some() && self.settlement.candidate.is_some())
+        if (matched
+            || proof.stop.is_none()
+                && proof.background.is_some()
+                && self.settlement.candidate.is_some())
             && seq > self.last_stop
             && self
                 .settlement

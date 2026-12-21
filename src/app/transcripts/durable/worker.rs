@@ -1310,11 +1310,12 @@ impl Journal {
             active.store(existing, Ordering::Release);
             while let Ok(mut job) = rx.recv() {
                 if let Work::Notice(stream) = &mut job {
-                    use std::io::Read;
                     let mut byte = [0];
-                    let result = stream
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .and_then(|()| stream.read_exact(&mut byte));
+                    let result = crate::platform::unix_read::timed(
+                        stream,
+                        Duration::from_secs(2),
+                        |reader| reader.read_exact(&mut byte),
+                    );
                     let _ = notice.set(match (result, byte[0]) {
                         (Ok(()), RELEASED) => "confirmed",
                         (Ok(()), PENDING) => "pending",
@@ -4513,11 +4514,64 @@ mod recovery_tests {
             app.handle_internal_event(event);
             let result = reply.recv_timeout(Duration::from_secs(3)).unwrap();
             assert!(result.contains("agent_prompted"), "{result}");
+            let response: Value = serde_json::from_str(&result).unwrap();
+            assert_eq!(response["result"]["marked"], true);
             let text = bytes.try_recv().unwrap();
             assert!(
                 String::from_utf8_lossy(&text).contains("[h:0000000002] new input"),
                 "{text:?}"
             );
+            assert_eq!(bytes.try_recv().unwrap().as_ref(), b"\r");
+            for change in ["terminal", "child", "registration"] {
+                let response = prompt(&mut app);
+                app.transcripts
+                    .journal
+                    .fence(Duration::from_secs(5))
+                    .unwrap();
+                let mut event = app.event_rx.try_recv().unwrap();
+                let crate::events::AppEvent::ReservedPrompt(p, _) = &mut event else {
+                    panic!()
+                };
+                match change {
+                    "terminal" => p.terminal.push_str("-old"),
+                    "child" => p.child += 1,
+                    _ => app
+                        .transcripts
+                        .journal
+                        .tracked
+                        .lock()
+                        .unwrap()
+                        .children
+                        .clear(),
+                }
+                app.handle_internal_event(event);
+                let response: Value =
+                    serde_json::from_str(&response.recv_timeout(Duration::from_secs(3)).unwrap())
+                        .unwrap();
+                assert_eq!(
+                    response["error"]["code"],
+                    if change == "registration" {
+                        "agent_busy"
+                    } else {
+                        "instance_mismatch"
+                    }
+                );
+                assert!(bytes.try_recv().is_err());
+            }
+            app.transcripts
+                .journal
+                .tracked
+                .lock()
+                .unwrap()
+                .children
+                .insert(pid);
+            let (tx, rx) = mpsc::channel();
+            let req=serde_json::from_value(json!({"id":"slash","method":"agent.prompt","params":{"target":target,"text":"/compact"}})).unwrap();
+            assert!(app.handle_deferred_agent_api_request(req, tx));
+            let response: Value =
+                serde_json::from_str(&rx.recv_timeout(Duration::from_secs(3)).unwrap()).unwrap();
+            assert_eq!(response["result"]["marked"], false);
+            assert_eq!(bytes.try_recv().unwrap().as_ref(), b"/compact");
             app.transcripts.journal.close();
         }
         child.kill().unwrap();

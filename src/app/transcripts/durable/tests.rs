@@ -1862,6 +1862,32 @@ fn rewind_retains_latest_unsettled_inputs() {
 }
 
 #[test]
+fn agy_background_report_before_second_stop_is_progress() {
+    let mut l = Lab::new("agy");
+    let r = candidate_rows("agy");
+    let mut busy = Status::default();
+    busy.agy.background = Some(1_800_000_000_000_000_000);
+    l.add(&[r[0].clone(), r[3].clone()]);
+    l.poll(busy, false).unwrap();
+    let mut input = r[0].clone();
+    input["step_index"] = json!(5);
+    let mut answer = r[4].clone();
+    answer["step_index"] = json!(6);
+    l.add(&[input, answer]);
+    l.poll(busy, false).unwrap();
+    l.resume();
+    let mut report = r[3].clone();
+    report["step_index"] = json!(7);
+    l.add(&[report]);
+    busy.agy.background = Some(1_800_000_000_000_000_001);
+    busy.idle = Some(2);
+    l.twice(busy);
+    let e = l.events();
+    assert_eq!(e[2]["event"]["text"], "Choose?");
+    assert_eq!(e[4]["event"]["final"], e[2]["source_id"], "{e:?}");
+}
+
+#[test]
 fn agy_background_report_cannot_replace_foreground_final() {
     let mut l = Lab::new("agy");
     let r = candidate_rows("agy");

@@ -106,6 +106,7 @@ pub enum ResponseResult {
     },
     AgentPrompted {
         agent: AgentInfo,
+        marked: bool,
     },
     AgentCalled {
         call_id: u64,

@@ -171,9 +171,9 @@ pub(crate) fn accept_and_validate_on(
 ) -> io::Result<UnixStream> {
     let (mut stream, _) = accept_with_timeout(&listener, READY_TIMEOUT)?;
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(READY_TIMEOUT))?;
     stream.set_write_timeout(Some(READY_TIMEOUT))?;
-    let token_line = read_line_unbuffered(&mut stream)?;
+    let token_line =
+        crate::platform::unix_read::timed(&mut stream, READY_TIMEOUT, read_line_unbuffered)?;
     if token_line.trim_end() != token {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -185,8 +185,8 @@ pub(crate) fn accept_and_validate_on(
     stream.write_all(b"\n")?;
     stream.flush()?;
 
-    stream.set_read_timeout(Some(READY_TIMEOUT))?;
-    let validated = read_line_unbuffered(&mut stream)?;
+    let validated =
+        crate::platform::unix_read::timed(&mut stream, READY_TIMEOUT, read_line_unbuffered)?;
     if validated.trim_end() != "validated" {
         return Err(io::Error::other("handoff import did not validate manifest"));
     }
@@ -198,8 +198,7 @@ pub(crate) fn accept_and_validate_on(
 pub(crate) fn send_fds_and_wait_restored(stream: &mut UnixStream, fds: &[RawFd]) -> io::Result<()> {
     send_fds(stream, fds)?;
 
-    stream.set_read_timeout(Some(READY_TIMEOUT))?;
-    let restored = read_line_unbuffered(&mut *stream)?;
+    let restored = crate::platform::unix_read::timed(stream, READY_TIMEOUT, read_line_unbuffered)?;
     if restored.trim_end() != "restored" {
         return Err(io::Error::other(
             "handoff import did not report restored runtimes",
@@ -210,8 +209,7 @@ pub(crate) fn send_fds_and_wait_restored(stream: &mut UnixStream, fds: &[RawFd])
 
 #[cfg(unix)]
 pub(crate) fn wait_ready(stream: &mut UnixStream) -> io::Result<()> {
-    stream.set_read_timeout(Some(READY_TIMEOUT))?;
-    let ready = read_line_unbuffered(&mut *stream)?;
+    let ready = crate::platform::unix_read::timed(stream, READY_TIMEOUT, read_line_unbuffered)?;
     if ready.trim_end() != "ready" {
         return Err(io::Error::other("handoff import did not report ready"));
     }
@@ -226,11 +224,7 @@ pub(crate) fn report_committed(stream: &mut UnixStream) -> io::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn wait_owned_ack(stream: &mut UnixStream) {
-    if let Err(err) = stream.set_read_timeout(Some(OWNED_ACK_TIMEOUT)) {
-        warn!(err = %err, "failed to set handoff ownership ack timeout");
-        return;
-    }
-    match read_line_unbuffered(&mut *stream) {
+    match crate::platform::unix_read::timed(stream, OWNED_ACK_TIMEOUT, read_line_unbuffered) {
         Ok(owned) if owned.trim_end() == "owned" => {}
         Ok(other) => {
             warn!(
@@ -305,8 +299,7 @@ pub(crate) fn report_ready(stream: &mut UnixStream) -> io::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn wait_committed(stream: &mut UnixStream) -> io::Result<()> {
-    stream.set_read_timeout(Some(READY_TIMEOUT))?;
-    let committed = read_line_unbuffered(&mut *stream)?;
+    let committed = crate::platform::unix_read::timed(stream, READY_TIMEOUT, read_line_unbuffered)?;
     if committed.trim_end() != "committed" {
         return Err(io::Error::other("handoff source did not commit"));
     }
@@ -378,7 +371,7 @@ fn accept_with_timeout(
 }
 
 #[cfg(unix)]
-fn read_line_unbuffered(stream: &mut UnixStream) -> io::Result<String> {
+fn read_line_unbuffered(stream: &mut dyn Read) -> io::Result<String> {
     let mut bytes = Vec::new();
     let mut byte = [0u8; 1];
     loop {

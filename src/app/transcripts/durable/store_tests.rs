@@ -67,6 +67,34 @@ fn late_detach_checks_the_replacement_before_flushing_buffered_replies() {
     let page = db.read(&old, "r", None).unwrap();
     assert_eq!(page["last_seq"], 2, "{page}");
     assert_eq!(page["events"][1]["event"]["type"], "exited");
+    let end = |id| {
+        Fact::new(
+            json!(["file", "agy", "main", "turn.ended", id]),
+            json!({"type":"turn.ended","final":reply(id).key}),
+        )
+    };
+    db.save(&new, 1, &json!({}), &[end(1), end(2)]).unwrap();
+    let page = db.read(&new, "r", None).unwrap();
+    assert_eq!(page["events"][1]["event"]["final"], Value::Null);
+    assert_eq!(page["events"][2]["event"]["final"], reply(2).key);
+}
+
+#[test]
+fn prompt_counter_stops_at_forty_bits() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    db.reserve_prompt("first").unwrap();
+    db.conn
+        .execute(
+            "UPDATE sqlite_sequence SET seq=? WHERE name='prompt_tokens'",
+            [0xff_ffff_fffe_i64],
+        )
+        .unwrap();
+    assert_eq!(db.reserve_prompt("last").unwrap(), "ffffffffff");
+    assert_eq!(
+        db.reserve_prompt("excess"),
+        Err(Failure("sequence_exhausted"))
+    );
 }
 #[test]
 fn replay_after_disconnect_is_exact_even_after_ack_loss() {

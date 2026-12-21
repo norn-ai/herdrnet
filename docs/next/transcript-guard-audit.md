@@ -1568,3 +1568,16 @@ passed both tests with the same isolated PTY fixtures.
 
 The fresh fixture also reopens a permanent history conflict using an
 explicit session and verifies that the replacement publishes the transcript.
+
+## macOS journal and handoff
+
+The macOS 27.2.1 rerun of `320dc69e` passed 4,136 of 4,137 tests with six skipped. The remaining failure was the pending release notice. The checks below separate the native controls from the portable socket fault injection.
+
+| Boundary | Control | Expected observation |
+| --- | --- | --- |
+| Writer lease and SQLite transaction | `sqlite_commit_and_read_are_compatible_with_the_writer_lease` | A transaction commits, inspection works, a second writer is refused and the data survives reopen. |
+| Native ownership | `codex_requires_current_writable_vnode_and_detects_successors`, `claude_registry_matches_native_ps_and_rejects_wrong_session_and_birth`, `foreground_pty_checks_identity_before_and_after_open` | Reject a successor writer, a changed session or process birth, and stale foreground identity. |
+| Protected descriptors | `writer_probe_uses_metadata_without_requesting_protected_paths`, `protected_metadata_needs_both_process_and_file_controls` | A denied descriptor alone cannot prove exclusivity. A visible competing writer still blocks publication. |
+| Closed peer | `pending_release_requires_exclusive_reopen_and_matching_identity`, `timeout_failure_still_reads_buffered_release_without_blocking` | Inject EINVAL after peer close. Preserve P, F and R. Distinguish EOF and bound the wait on a live silent peer. Only an exclusive reopen of the expected journal proves ownership. |
+
+Run the native controls on macOS. Linux exercises the injected error and ordinary Unix handoff. Cross-compilation alone cannot validate Darwin socket behavior or vnode visibility. The macOS implementation provides no agy ownership evidence.

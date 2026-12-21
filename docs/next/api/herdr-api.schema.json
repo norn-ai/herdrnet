@@ -11442,6 +11442,9 @@
                 "agent": {
                   "$ref": "#/schemas/success_response/$defs/AgentInfo"
                 },
+                "marked": {
+                  "type": "boolean"
+                },
                 "type": {
                   "const": "agent_prompted",
                   "type": "string"
@@ -11449,7 +11452,8 @@
               },
               "required": [
                 "type",
-                "agent"
+                "agent",
+                "marked"
               ],
               "type": "object"
             },

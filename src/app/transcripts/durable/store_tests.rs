@@ -895,7 +895,9 @@ fn retirement_audit_is_atomic_and_bounded() {
 }
 
 // An after-only directory listing misses WAL files removed at close.
+#[cfg(target_os = "linux")]
 struct Watch(File);
+#[cfg(target_os = "linux")]
 impl Watch {
     fn new(root: &Path) -> Self {
         use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
@@ -1406,4 +1408,53 @@ fn journal_wait_only_signals_a_committed_advance() {
     let retry = crate::api::journal_wait::watch(&log);
     db.append(&log, &facts[0]).unwrap();
     assert!(!retry());
+}
+
+#[cfg(target_os = "macos")]
+struct Watch(File, File);
+#[cfg(target_os = "macos")]
+impl Watch {
+    fn new(root: &Path) -> Self {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let dir = File::open(root).unwrap();
+        // SAFETY: kqueue creates a new descriptor, transferred to File on success.
+        let fd = unsafe { libc::kqueue() };
+        assert!(fd >= 0);
+        let queue = unsafe { File::from_raw_fd(fd) };
+        let change = libc::kevent {
+            ident: dir.as_raw_fd() as usize,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: libc::NOTE_WRITE | libc::NOTE_ATTRIB | libc::NOTE_DELETE | libc::NOTE_RENAME,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: both descriptors and the single change remain live.
+        assert_eq!(
+            unsafe { libc::kevent(fd, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) },
+            0
+        );
+        Self(queue, dir)
+    }
+    fn assert_unchanged(self) {
+        use std::os::fd::AsRawFd;
+        let mut event = std::mem::MaybeUninit::uninit();
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: storage for one result and the timeout are valid through the call.
+        let count = unsafe {
+            libc::kevent(
+                self.0.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                event.as_mut_ptr(),
+                1,
+                &zero,
+            )
+        };
+        drop(self.1);
+        assert_eq!(count, 0, "unexpected database directory activity");
+    }
 }

@@ -121,7 +121,7 @@ impl App {
     ) -> Vec<crate::app::actions::PaneStateUpdate> {
         let mut worktree_restore_failed = false;
         let ev = match ev {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             AppEvent::ReservedPrompt(p, marker) => {
                 self.submit_reserved_prompt(*p, marker);
                 return Vec::new();

@@ -266,7 +266,7 @@ fn handle_connection_with_stop(
         }
     };
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let request = {
         let mut request = request;
         if let Method::AgentJournalRetireReader(p) = &mut request.method {
@@ -388,7 +388,7 @@ fn handle_connection_with_stop(
             }
             result
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Method::AgentJournalRead(params) if params.wait_ms.unwrap_or_default() > 0 => {
             let response = super::journal_wait::read(
                 request_id.clone(),

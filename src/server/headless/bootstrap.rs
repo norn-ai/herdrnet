@@ -180,7 +180,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             std::mem::take(&mut received.manifest.agent_calls),
             &mut imports,
         )?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let app = app.expect_journal(
             received.manifest.journal_id.take(),
             received.manifest.journal_error.take(),
@@ -217,7 +217,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         if let Err(err) = crate::server::handoff::report_owned(&mut received.stream) {
             warn!(err = %err, "failed to report handoff ownership; continuing as owner");
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if received.manifest.journal_release_notice {
             server.app.receive_journal_release(received.stream);
         }

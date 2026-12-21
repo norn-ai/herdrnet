@@ -867,6 +867,9 @@ pub(crate) fn queue_desktop_notification(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod transcript_files;
+
 /// The identity of the process and the open file must remain stable between reads.
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TranscriptOwner {
@@ -877,7 +880,7 @@ pub(crate) struct TranscriptOwner {
     pub inode: u64,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn owned_transcript(
     _: u32,
     _: &str,
@@ -940,12 +943,14 @@ impl AgyHelp {
     }
 }
 
-pub(crate) const TRANSCRIPT_OWNERSHIP: bool = cfg!(target_os = "linux");
+pub(crate) fn transcript_ownership(cli: &str) -> bool {
+    cfg!(target_os = "linux") || cfg!(target_os = "macos") && matches!(cli, "codex" | "claude")
+}
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[derive(Default)]
 pub(crate) struct WriterChecks {}
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl WriterChecks {
     pub(crate) fn fresh_poll(&self) -> Self {
         Self::default()

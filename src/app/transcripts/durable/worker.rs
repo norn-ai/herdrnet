@@ -173,6 +173,9 @@ impl Identity {
         {
             return Err(Failure("binding_mismatch"));
         }
+        if !platform::transcript_ownership(cli) {
+            return Err(Failure("ownership_unverified"));
+        }
         let pid = platform::foreground_process_group_id(p.child)
             .ok_or(Failure("ownership_unverified"))?;
         let born = |pid| platform::journal_birth(pid).ok_or(Failure("ownership_unverified"));
@@ -204,6 +207,11 @@ impl Identity {
             && p.session.as_ref().is_none_or(|s| s == &self.session)
     }
 }
+#[cfg(target_os = "macos")]
+fn boot() -> Result<String> {
+    platform::journal_boot().ok_or(Failure("ownership_unverified"))
+}
+#[cfg(target_os = "linux")]
 fn boot() -> Result<String> {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map_err(|_| Failure("ownership_unverified"))
@@ -1626,7 +1634,7 @@ impl App {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::transcript::tests::{candidate_rows, lines};
@@ -3836,6 +3844,11 @@ mod fault_tests {
         assert_eq!(state["durable_accept"], true);
         for cli in ["claude", "agy"] {
             let caps = &state["integrations"][cli];
+            if !platform::transcript_ownership(cli) {
+                assert_eq!(caps["complete"], false);
+                assert_eq!(caps["final"], false);
+                continue;
+            }
             assert_eq!(caps["complete"], "status");
             assert!(caps.get("complete_paused").is_none());
             assert_eq!(caps["final"], "turn.ended.final");
@@ -4015,25 +4028,44 @@ mod fault_tests {
             ("transfer", json!("handoff_interrupted")),
         ] {
             *status.lock().unwrap() = healthy.clone();
-            assert_eq!(app.transcripts.info()["ready"], true);
+            let before = app.transcripts.info();
+            assert_eq!(before["ready"], platform::transcript_ownership("agy"));
+            for cli in ["claude", "codex"] {
+                assert_eq!(before["integrations"][cli]["ready"], true);
+            }
             status.lock().unwrap()[field] = value;
             let info = app.transcripts.info();
             assert_eq!(info["ready"], false, "{field}");
             assert_eq!(info["integrations"]["codex"]["ready"], false);
             assert_eq!(
                 info["integrations"]["agy"]["ready"],
-                matches!(field, "verified" | "streams")
+                platform::transcript_ownership("agy") && matches!(field, "verified" | "streams")
             );
         }
         *status.lock().unwrap() = healthy;
         for cli in ["claude", "agy"] {
             let caps = &app.transcripts.info()["integrations"][cli];
+            if !platform::transcript_ownership(cli) {
+                assert_eq!(caps["complete"], false);
+                assert_eq!(caps["final"], false);
+                continue;
+            }
             assert_eq!(caps["continuation"], "turn.started.continues_turn_id");
             assert_eq!(caps["background"], "turn.ended.background_pending");
             assert_eq!(
                 caps["end_reasons"],
                 json!(["completed", "cancelled", "unconfirmed"])
             );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let info = app.transcripts.info();
+            for (cli, supported) in [("claude", true), ("codex", true), ("agy", false)] {
+                for flag in ["ownership", "public_messages"] {
+                    assert_eq!(info["integrations"][cli][flag], supported);
+                }
+            }
+            assert_eq!(info["integrations"]["agy"]["complete"], false);
         }
         app.transcripts.journal.close();
         assert_eq!(app.transcripts.info()["ready"], false);
@@ -4757,6 +4789,7 @@ assert not list(box.root.glob("*.json"))
         assert_eq!(s.db.import_epoch(&id), Ok(None));
     }
     #[test]
+    #[cfg(target_os = "linux")]
     fn boot_identity_comes_from_running_kernel() {
         assert_eq!(
             boot().unwrap(),

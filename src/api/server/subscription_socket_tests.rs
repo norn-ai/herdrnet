@@ -357,7 +357,7 @@ fn lagging_subscription_closes_without_interrupting_other_clients() {
     assert_eq!(response["result"]["type"], "workspace_list");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn journal_wait_fans_out_and_releases_cancelled_sockets() {
     use crate::api::journal_wait::{count, notify};

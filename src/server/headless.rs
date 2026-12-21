@@ -317,7 +317,7 @@ impl HeadlessServer {
         api_server: Option<api::ServerHandle>,
         should_quit: Arc<AtomicBool>,
     ) -> io::Result<Self> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let app = {
             let mut app = app;
             app.start_journal();

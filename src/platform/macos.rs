@@ -1,3 +1,9 @@
+mod transcript;
+pub(crate) use transcript::{
+    journal_birth, journal_boot, journal_peer, journal_process, owned_transcript,
+    resumed_transcript, JournalProcess, WriterChecks,
+};
+
 use std::ffi::OsStr;
 use std::io::Write;
 use std::os::fd::RawFd;
@@ -939,6 +945,23 @@ fn comm_from_bsdinfo(info: &libc::proc_bsdinfo) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+// Match only complete argv entries. A truncated vector or unreadable
+// process cannot establish that this is a fresh session.
+pub(crate) fn journal_resume(pid: u32, cli: &str) -> Option<bool> {
+    journal_resume_args(&kern_procargs2(pid)?, cli)
+}
+
+fn journal_resume_args(buf: &[u8], cli: &str) -> Option<bool> {
+    let (count, rest) = buf.split_at_checked(4)?;
+    let argc = usize::try_from(i32::from_ne_bytes(count.try_into().ok()?)).ok()?;
+    if argc == 0 {
+        return None;
+    }
+    let start = procargs2_argv_start(rest)?;
+    let end = skip_nul_strings(rest, start, argc)?;
+    Some(super::transcript_files::resume_args(&rest[start..end], cli))
+}
+
 fn process_argv(pid: u32) -> Option<Vec<String>> {
     let buf = kern_procargs2(pid)?;
     procargs2_argv(&buf)
@@ -1193,6 +1216,24 @@ mod tests {
             buf.push(0);
         }
         buf
+    }
+
+    #[test]
+    fn journal_resume_reads_only_complete_argv() {
+        for (cli, arg) in [
+            ("codex", "resume"),
+            ("codex", "fork"),
+            ("claude", "--resume=abc"),
+            ("claude", "-c"),
+        ] {
+            let args = build_procargs2("/cli", &[cli, arg], &[]);
+            assert_eq!(journal_resume_args(&args, cli), Some(true));
+            let fresh = build_procargs2("/cli", &[cli, "hello"], &[arg]);
+            assert_eq!(journal_resume_args(&fresh, cli), Some(false));
+            let mut truncated = args;
+            truncated[..4].copy_from_slice(&1000i32.to_ne_bytes());
+            assert_eq!(journal_resume_args(&truncated, cli), None);
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@ mod agent_request_wait;
 pub(crate) mod agent_start;
 pub mod client;
 mod event_hub;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod journal_wait;
 pub(crate) mod relay;
 pub mod schema;

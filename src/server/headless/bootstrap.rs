@@ -130,6 +130,61 @@ fn take_startup_cwd() -> Option<PathBuf> {
     (!cwd.is_empty()).then(|| PathBuf::from(cwd))
 }
 
+// A cold restore with native resume disabled leaves the session ID on a
+// shell. If another pane resumed it, layout order must not let that shell
+// reserve the ID before the running Claude is imported. Only discard stale
+// copies when exactly one imported foreground process proves ownership.
+#[cfg(unix)]
+fn retain_live_claude_session(
+    snapshot: &mut crate::persist::SessionSnapshot,
+    imports: &HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
+) {
+    let mut sessions: HashMap<_, Vec<_>> = HashMap::new();
+    for (id, pane) in snapshot
+        .workspaces
+        .iter_mut()
+        .flat_map(|ws| &mut ws.tabs)
+        .flat_map(|tab| &mut tab.panes)
+    {
+        let Some(runtime) = imports.get(id) else {
+            continue;
+        };
+        let Some(session) = &pane.agent_session else {
+            continue;
+        };
+        if session.source == "herdr:claude"
+            && session.agent == "claude"
+            && session.kind == crate::agent_resume::AgentSessionRefKind::Id
+        {
+            sessions
+                .entry(session.value.clone())
+                .or_default()
+                .push((&runtime.state, &mut pane.agent_session));
+        }
+    }
+    let checks = crate::platform::WriterChecks::default();
+    for (session, panes) in sessions {
+        if panes.len() < 2 {
+            continue;
+        }
+        let mut owners = panes.iter().filter_map(|(runtime, _)| {
+            runtime.terminal_id.as_ref()?;
+            let (owner, _, _) =
+                crate::platform::owned_transcript(runtime.child_pid, "claude", &session, &checks)
+                    .ok()?;
+            checks.verify("claude", &session, owner).ok()?;
+            Some(runtime.pane_id)
+        });
+        if let (Some(owner), None) = (owners.next(), owners.next()) {
+            for (runtime, saved) in panes {
+                if runtime.pane_id != owner {
+                    *saved = None;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> {
     let loaded_config = config::Config::load();
@@ -163,6 +218,8 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             },
         );
     }
+
+    retain_live_claude_session(&mut received.manifest.snapshot, &imports);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

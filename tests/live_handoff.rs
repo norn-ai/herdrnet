@@ -63,11 +63,13 @@ fn spawn_server_with_env(
 ) -> SpawnedHerdr {
     fs::create_dir_all(config_home.join("herdr")).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
-    fs::write(
-        config_home.join("herdr/config.toml"),
-        "onboarding = false\n",
-    )
-    .unwrap();
+    if !config_home.join("herdr/config.toml").exists() {
+        fs::write(
+            config_home.join("herdr/config.toml"),
+            "onboarding = false\n",
+        )
+        .unwrap();
+    }
 
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -2863,16 +2865,18 @@ fn check_journal_transfer(delay_release: bool, downgrade: bool, resume: Option<&
 }
 
 #[cfg(target_os = "linux")]
+// After handoff the successor has no SpawnedHerdr guard. Clean up on unwind too.
+struct Cleanup<'a>(&'a Path);
+#[cfg(target_os = "linux")]
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        cleanup_test_base(self.0);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn run_journal_transfer(base: &Path, delay_release: bool, downgrade: bool, resume: Option<&str>) {
     use serde_json::json;
-    // The successor after handoff has no SpawnedHerdr guard. Cover every
-    // return and unwind, including a failed assertion while the job is stopped.
-    struct Cleanup<'a>(&'a Path);
-    impl Drop for Cleanup<'_> {
-        fn drop(&mut self) {
-            cleanup_test_base(self.0);
-        }
-    }
     let _cleanup = Cleanup(base);
     fs::create_dir_all(base).unwrap();
     let old = std::env::var_os("HERDR_TEST_FIRST_ROUND").filter(|_| downgrade);
@@ -3373,4 +3377,206 @@ fn check_degraded_handoff(error: &str, wal: bool) {
     );
     assert_eq!(state["handoff_error"], error, "{state}");
     assert!(state["journal_id"].is_null());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn handoff_keeps_resumed_claude_on_the_live_pane_after_cold_restore() {
+    use serde_json::json;
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let _cleanup = Cleanup(&base);
+    let home = base.join("config");
+    let runtime = base.join("runtime");
+    let api = runtime.join("herdr.sock");
+    let config = home.join(if cfg!(debug_assertions) {
+        "herdr-dev"
+    } else {
+        "herdr"
+    });
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "onboarding = false\n[session]\nresume_agents_on_restore = false\n",
+    )
+    .unwrap();
+    let start = || {
+        let server = spawn_server_with_env(
+            &home,
+            &runtime,
+            &api,
+            &[
+                ("PATH", "/usr/bin:/bin"),
+                ("HOME", base.to_str().unwrap()),
+                ("XDG_STATE_HOME", base.to_str().unwrap()),
+            ],
+        );
+        wait_for_socket(&api, Duration::from_secs(10));
+        register_runtime_dir(&runtime);
+        server
+    };
+    let call = |method: &str, params: serde_json::Value| {
+        let v = request(&api, json!({"id":"proof","method":method,"params":params}));
+        assert!(v.get("error").is_none(), "{method} {v}");
+        v["result"].clone()
+    };
+    let finish = |mut server: SpawnedHerdr| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "server did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let pane_info = |id: &str| call("pane.get", json!({"pane_id":id}))["pane"].clone();
+    let launch = |args: &str, source: &str| {
+        let pane = call("workspace.create", json!({"cwd":base,"focus":true}))["root_pane"]
+            ["pane_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        call(
+            "pane.send_input",
+            json!({"pane_id":pane,"text":format!("HERDR_AGENT=claude /bin/sh -c 'echo online; read line' claude {args}"),"keys":["Enter"]}),
+        );
+        wait_for_agent(&api, &pane, "Claude fixture", |r| {
+            r["result"]["agent"]["agent"] == "claude"
+        });
+        call(
+            "pane.report_agent_session",
+            json!({"pane_id":pane,"agent":"claude","source":"herdr:claude","seq":1,"agent_session_id":"main","session_start_source":source}),
+        );
+        pane
+    };
+
+    // Cold restore starts a shell but retains its previous session ID.
+    let first = start();
+    let old = launch("", "startup");
+    call("server.stop", json!({}));
+    finish(first);
+    let server = start();
+    let dormant = pane_info(&old);
+    assert_eq!(dormant["agent_session"]["value"], "main", "{dormant}");
+    assert!(dormant["agent"].is_null(), "{dormant}");
+
+    let pane = launch("--resume main", "resume");
+    let live = pane_info(&pane);
+    assert_ne!(pane, old);
+    assert_eq!(live["agent_session"], dormant["agent_session"]);
+    assert!(live["terminal_id"].is_string());
+    // Model the CLI registry for the real foreground job in this PTY.
+    let open = || {
+        call("agent.events.open",json!({"target":pane,"instance":"fixture","session_id":"main","reader":"a","start":"process"}))["stream"].clone()
+    };
+    let registered = open();
+    let pid = registered["binding"]["pid"].as_u64().unwrap();
+    let born = registered["binding"]["start_ticks"].to_string();
+    fs::create_dir_all(base.join(".claude/sessions")).unwrap();
+    fs::write(base.join(format!(".claude/sessions/{pid}.json")),json!({"pid":pid,"procStart":born,"sessionId":"main","entrypoint":"cli","kind":"interactive","cwd":"/fixture"}).to_string()).unwrap();
+    let file = base.join(".claude/projects/-fixture/main.jsonl");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+    let journal = || call("agent.events.info", json!({}))["info"]["journal"]["journal_id"].clone();
+    let identity = journal();
+    assert!(identity.is_string());
+    let read = || {
+        call(
+            "agent.events",
+            json!({"log_id":registered["log_id"],"reader":"a"}),
+        )["stream"]
+            .clone()
+    };
+    let append = |mut row: serde_json::Value| {
+        row["sessionId"] = json!("main");
+        row["isSidechain"] = json!(false);
+        row["entrypoint"] = json!("cli");
+        row["version"] = json!("2.1.352");
+        row["timestamp"] = json!("2099-01-01T00:00:00Z");
+        let mut out = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&file)
+            .unwrap();
+        writeln!(out, "{row}").unwrap();
+    };
+    let reply = |id: &str, reason: &str| {
+        append(
+            json!({"type":"assistant","uuid":id,"apiBlockIndex":0,"madeBy":"model","message":{"id":id,"role":"assistant","type":"message","model":"sample","stop_reason":reason,"content":[{"type":"text","text":id}]}}),
+        )
+    };
+    let wait = |count: usize| {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let page = read();
+            assert_eq!(page["continuity_verified"], true, "{page}");
+            if page["events"].as_array().unwrap().len() >= count {
+                return page;
+            }
+            assert!(Instant::now() < until, "{page} {}", agent_info(&api, &pane));
+            thread::sleep(Duration::from_millis(30));
+        }
+    };
+    append(
+        json!({"type":"user","uuid":"input","promptSource":"typed","message":{"role":"user","content":"sample"}}),
+    );
+    reply("first", "tool_use");
+    append(
+        json!({"type":"assistant","uuid":"tool","apiBlockIndex":1,"madeBy":"model","message":{"id":"first","role":"assistant","type":"message","model":"sample","stop_reason":"tool_use","content":[{"type":"tool_use","id":"call","name":"Read","input":{}}]}}),
+    );
+    let before = wait(1);
+    assert_eq!(before["last_seq"], 1);
+    assert_eq!(before["events"][0]["event"]["text"], "first");
+    assert_eq!(before["events"][0]["event"]["turn_id"], "input");
+
+    call("server.live_handoff", json!({}));
+    finish(server);
+    wait_for_api(&api, Duration::from_secs(10));
+    assert_eq!(journal(), identity);
+    reply("last", "end_turn");
+    append(
+        json!({"type":"system","subtype":"stop_hook_summary","parentUuid":"last","preventedContinuation":false}),
+    );
+    let after = wait(3);
+    let events = after["events"].as_array().unwrap();
+    assert_eq!(events.len(), 3, "{after}");
+    assert_eq!(events[0], before["events"][0]);
+    assert_eq!(events[1]["event"]["type"], "reply");
+    assert_eq!(events[1]["event"]["text"], "last");
+    let end = &events[2]["event"];
+    assert_eq!(end["type"], "turn.ended");
+    assert_eq!(end["reason"], "completed");
+    assert_eq!(end["final"], events[1]["source_id"]);
+    for (index, row) in events.iter().enumerate() {
+        assert_eq!(row["seq"], index + 1);
+        assert_eq!(row["event"]["turn_id"], "input");
+        assert_eq!(row["event"]["inputs"], json!(["input"]));
+        assert_eq!(row["event"]["session_id"], "main");
+    }
+    assert!(
+        after["paused"].is_null() && after["gap_from_byte"].is_null(),
+        "{after}"
+    );
+    let resumed = open();
+    assert_eq!(resumed["log_id"], registered["log_id"]);
+    assert_eq!(resumed["binding"], registered["binding"]);
+    assert_eq!(resumed["last_seq"], 3);
+    let current = pane_info(&pane);
+    assert_eq!(current["terminal_id"], live["terminal_id"]);
+    assert_eq!(current["agent_session"], live["agent_session"]);
+    let shell = pane_info(&old);
+    assert_eq!(shell["terminal_id"], dormant["terminal_id"]);
+    assert!(
+        shell["agent"].is_null() && shell["agent_session"].is_null(),
+        "{shell}"
+    );
+    let rejected = request(
+        &api,
+        json!({"id":"old","method":"agent.events.open","params":{
+            "target":old,"instance":"old","session_id":"main","reader":"b","start":"process"
+        }}),
+    );
+    assert_eq!(
+        rejected["error"]["code"], "ownership_unverified",
+        "{rejected}"
+    );
+    call("server.stop", json!({}));
 }

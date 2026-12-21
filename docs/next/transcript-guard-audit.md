@@ -1380,3 +1380,30 @@ selected one mutation per process.
 | Omit the in-memory resume marker | `foreground_return_continues_the_same_stream` |
 | Ignore the marker when admitting subsequent pages | `foreground_return_continues_the_same_stream` |
 | Drop the marker on the next checkpoint | `foreground_return_continues_the_same_stream` |
+
+### Reply hook and exit boundary
+
+The PTY fixture waits for the writer to acknowledge the append. No periodic
+sample runs from that point through process exit. The hook response precedes
+`/exit`. In the successor case a second process also appends and exits before
+the next tick. Replacing the verified limit with the current length published
+the second process's reply. Restoring the immediate response lost the original
+reply and reported a gap at byte 526.
+
+Each independent mutation below failed the named test on Linux with exit 101.
+The unchanged tests passed. The hook only schedules a live ownership check.
+If the writer has already exited or the check cannot run, the existing
+verified limit and gap rules still apply.
+
+| Change | Detecting test |
+| --- | --- |
+| Send the response immediately without scheduling verification | `reply_hook_verifies_the_last_reply_before_exit` |
+| Skip refreshing the pane snapshot | `reply_hook_verifies_the_last_reply_before_exit` |
+| Skip the worker's live sample | `reply_hook_verifies_the_last_reply_before_exit` |
+| Schedule work on an inactive journal | `reply_hook_ack_waits_for_the_worker_but_survives_queue_failure` |
+| Omit response delivery when dropping a pending hook | `reply_hook_ack_waits_for_the_worker_but_survives_queue_failure` |
+| Sample other panes on the same hook | `reply_hook_retries_only_the_reporting_child` |
+| Keep the pending retry deadline | `reply_hook_retries_only_the_reporting_child` |
+| Reuse the previous conflict check | `reply_hook_retries_only_the_reporting_child` |
+| Sample while the journal file is unavailable | `reply_hook_does_not_admit_a_finished_successor` |
+| Read through current EOF at retirement | `reply_hook_does_not_admit_a_finished_successor` |

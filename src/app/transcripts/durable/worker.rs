@@ -526,14 +526,7 @@ impl Session {
         }
         Ok(())
     }
-    fn poll(&mut self, panes: &Panes) -> Value {
-        if let Err(failure) = self.db.check_file() {
-            return json!({"error":failure.0});
-        }
-        if let Err(e) = self.load_page() {
-            return json!({"error":e.0});
-        }
-        let error = self.reconcile_requests(panes).err().map(|e| e.0);
+    fn sample_streams(&mut self, panes: &Panes, reply_child: Option<u32>) -> Vec<Value> {
         let now = Instant::now();
         if now.duration_since(self.round) >= CONFLICT_INTERVAL {
             self.round = now
@@ -545,6 +538,9 @@ impl Session {
         let interrupted = self.interrupted();
         let mut states = Vec::new();
         for (log, a) in &mut self.active {
+            if reply_child.is_some_and(|child| child != a.identity.child) {
+                continue;
+            }
             if a.lane.closed && a.error.is_none() {
                 continue;
             }
@@ -561,6 +557,12 @@ impl Session {
                         | "unsafe_journal"
                 )
             );
+            if reply_child.is_some() {
+                // A Stop hook can be the last chance to check this process.
+                // Do not reuse a pre-reply sweep or wait for a transient retry.
+                a.lane.scan.checked_round = None;
+                a.retry = None;
+            }
             if !permanent && a.retry.is_none_or(|at| at <= now) {
                 let pane = panes.values().find(|p| p.child == a.identity.child);
                 let result = (|| {
@@ -637,6 +639,18 @@ impl Session {
             .then(|| a.lane.saved["position"].as_u64().unwrap_or(0));
             states.push(json!({"log_id":log,"cli":a.identity.cli,"paused":paused,"recovery":paused.map(|reason|a.page_recovery(reason)),"continuity_verified":gap.is_none() && (!interrupted || self.recovered.contains(log)),"elapsed_ms":elapsed.map(|d|d.as_millis()),"gap_from_byte":gap,"position":a.lane.saved["position"],"pending":a.lane.saved["pending"]}));
         }
+        states
+    }
+    fn poll(&mut self, panes: &Panes) -> Value {
+        if let Err(failure) = self.db.check_file() {
+            return json!({"error":failure.0});
+        }
+        if let Err(e) = self.load_page() {
+            return json!({"error":e.0});
+        }
+        let error = self.reconcile_requests(panes).err().map(|e| e.0);
+        let interrupted = self.interrupted();
+        let states = self.sample_streams(panes, None);
         if interrupted
             && self.next.is_none()
             && !states.is_empty()
@@ -761,7 +775,17 @@ const RELEASED: u8 = b'R';
 const PENDING: u8 = b'P';
 const FAILED: u8 = b'F';
 
+// The legacy hook acknowledges even ignored reports. Preserve that response
+// on every worker error, including a full queue or shutdown during handoff.
+struct HookReply(Reply, String);
+impl Drop for HookReply {
+    fn drop(&mut self) {
+        let _ = self.0.send(std::mem::take(&mut self.1));
+    }
+}
+
 enum Work {
+    ReplyCheckpoint(u32, HookReply),
     Notice(std::os::unix::net::UnixStream),
     Release(mpsc::Sender<Result<()>>),
     Fence(mpsc::Sender<Result<Option<String>>>),
@@ -775,7 +799,7 @@ impl Work {
             Work::Fence(tx) => {
                 let _ = tx.send(Err(error));
             }
-            Work::Tick | Work::Release(_) | Work::Notice(_) => {}
+            Work::Tick | Work::Release(_) | Work::Notice(_) | Work::ReplyCheckpoint(..) => {}
         }
     }
 }
@@ -983,7 +1007,10 @@ impl Journal {
                             Work::Fence(tx) => {
                                 let _ = tx.send(Ok(None));
                             }
-                            Work::Tick | Work::Release(_) | Work::Notice(_) => {}
+                            Work::Tick
+                            | Work::Release(_)
+                            | Work::Notice(_)
+                            | Work::ReplyCheckpoint(..) => {}
                         }
                         continue;
                     }
@@ -1040,6 +1067,14 @@ impl Journal {
                     Work::Release(_) => break,
                     Work::Fence(tx) => {
                         let _ = tx.send(s.db.check_file().and_then(|()| s.db.id()).map(Some));
+                    }
+                    Work::ReplyCheckpoint(child, ack) => {
+                        // The hook supplies timing only. Capture bytes through the
+                        // same live identity, inode and writer checks as a tick.
+                        if s.db.check_file().is_ok() {
+                            s.sample_streams(&snapshot, Some(child));
+                        }
+                        drop(ack);
                     }
                     Work::Tick => {
                         let info = s.poll(&snapshot);
@@ -1172,6 +1207,29 @@ impl App {
             })
             .collect()
     }
+    pub(crate) fn acknowledge_reply_hook(&self, pane: &str, tx: Reply, response: String) {
+        let journal = &self.transcripts.journal;
+        let ack = HookReply(tx, response);
+        if !journal.active.load(Ordering::Acquire) {
+            return;
+        }
+        let Some((ws, id)) = self.parse_pane_id(pane) else {
+            return;
+        };
+        let Some(child) = self
+            .state
+            .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws, id)
+            .and_then(|rt| rt.child_pid())
+        else {
+            return;
+        };
+        // A coalesced periodic tick could already have sampled this file.
+        if let Ok(mut panes) = journal.panes.lock() {
+            *panes = self.sample_panes();
+        }
+        let _ = journal.submit(Work::ReplyCheckpoint(child, ack));
+    }
+
     pub(in crate::app::transcripts) fn poll_journal(&self) {
         let j = &self.transcripts.journal;
         if !j.active.load(Ordering::Acquire) || j.scheduled.swap(true, Ordering::AcqRel) {
@@ -2302,7 +2360,7 @@ exit 0"#,
 }
 
 #[cfg(test)]
-mod measurement {
+mod owned_rollouts {
     use super::*;
     use crate::api::schema::JournalOpen;
     use crate::transcript::tests::{codex, lines, message};
@@ -2312,12 +2370,133 @@ mod measurement {
         process::Command,
     };
 
+    #[tokio::test]
+    async fn reply_hook_verifies_the_last_reply_before_exit() {
+        hook_exit(false);
+    }
+
+    #[tokio::test]
+    async fn reply_hook_does_not_admit_a_finished_successor() {
+        hook_exit(true);
+    }
+
+    fn hook_exit(successor: bool) {
+        use crate::transcript::tests::{complete, start};
+        use std::io::Write;
+        let Some(home) = crate::app::transcripts::tests::isolated_home() else {
+            return;
+        };
+        let path = home.join(".codex/sessions/2099/01/01/rollout-test-main.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut rows = codex();
+        rows[1]["payload"]["started_at"] = json!(4102444800_u64);
+        fs::write(&path, lines(&rows)).unwrap();
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .unwrap();
+        let mut cmd = portable_pty::CommandBuilder::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"exec 3>>"$1"; echo ready; read -r go; printf '%s' "$2" >&3; echo written; read -r line; test "$line" = /exit"#,
+            "fixture",
+            path.to_str().unwrap(),
+            &lines(&[
+                message("one", "last", "final_answer", "original"),
+                complete("one", "original"),
+            ]),
+        ]);
+        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        let pid = child.process_id().unwrap();
+        let mut input = pair.master.take_writer().unwrap();
+        let mut output = BufReader::new(pair.master.try_clone_reader().unwrap()).lines();
+        let mut wait = |marker: &str| assert!(output.any(|line| line.unwrap().trim() == marker));
+        wait("ready");
+        let root = home.join("journal");
+        let (mut app, terminal, target) = crate::app::transcripts::tests::bound_app();
+        app.terminal_runtimes
+            .get(&terminal)
+            .unwrap()
+            .test_set_child_pid(pid);
+        app.transcripts.journal.start(root.clone());
+        let (tx, rx) = mpsc::channel();
+        app.dispatch_journal(
+            Request {
+                id: "open".into(),
+                method: Method::AgentJournalOpen(JournalOpen {
+                    target: target.clone(),
+                    instance: "test".into(),
+                    reader: "reader".into(),
+                    session_id: "main".into(),
+                    start: JournalStart::Process,
+                }),
+            },
+            tx.clone(),
+        );
+        let receive = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let opened: Value = serde_json::from_str(&receive()).unwrap();
+        let log = opened["result"]["stream"]["log_id"].as_str().unwrap();
+        app.poll_journal();
+        app.transcripts.journal.wait_for_open().unwrap();
+        // No periodic tick runs between writing the reply and reaping the process.
+        writeln!(input, "write").unwrap();
+        wait("written");
+        let end = path.metadata().unwrap().len();
+        // A reply with the journal temporarily unavailable must still get its
+        // normal response and leave the live reader untouched.
+        if successor {
+            fs::rename(root.join("events.db"), root.join("moved")).unwrap();
+            app.acknowledge_reply_hook(&target, tx.clone(), "unavailable".into());
+            assert_eq!(receive(), "unavailable");
+            fs::rename(root.join("moved"), root.join("events.db")).unwrap();
+        }
+        app.transcripts.journal.panes.lock().unwrap().clear();
+        app.acknowledge_reply_hook(&target, tx, "ack".into());
+        assert_eq!(receive(), "ack");
+        writeln!(input, "/exit").unwrap();
+        assert!(child.wait().unwrap().success());
+        if successor {
+            let mut late = start("two");
+            late[0]["payload"]["started_at"] = json!(4102444801_u64);
+            late.push(message("two", "late", "commentary", "foreign"));
+            assert!(Command::new("/bin/sh")
+                .args(["-c", r#"printf '%s' "$2" >> "$1""#, "successor"])
+                .arg(&path)
+                .arg(lines(&late))
+                .status()
+                .unwrap()
+                .success());
+        }
+        app.poll_journal();
+        app.transcripts.journal.close();
+        let page = Store::open(&root)
+            .unwrap()
+            .read(log, "reader", None)
+            .unwrap();
+        let events = page["events"].as_array().unwrap();
+        assert!(!events.is_empty(), "{page}");
+        assert_eq!(events[0]["event"]["text"], "original", "{page}");
+        assert_eq!(events[0]["event"]["phase"], "final");
+        assert_eq!(events[1]["event"]["type"], "turn.ended");
+        assert_eq!(events.len(), 3, "{page}");
+        let exit = &events[2]["event"];
+        assert_eq!(exit["type"], "exited");
+        assert_eq!(exit["drain_complete"], !successor, "{page}");
+        if successor {
+            assert_eq!(exit["tail_excluded"], true);
+            assert_eq!(exit["gap_from_byte"], end);
+            assert_eq!(page["gap_from_byte"], end);
+        } else {
+            assert!(page["gap_from_byte"].is_null());
+        }
+    }
+
     #[test]
     fn journal_cost_with_one_and_fifteen_owned_rollouts() {
         let Some(path) = std::env::var_os("HERDR_JOURNAL_FIXTURE") else {
             let root = std::env::temp_dir().join(generation());
             fs::create_dir(&root).unwrap();
-            let out=Command::new(std::env::current_exe().unwrap()).args(["--exact","app::transcripts::durable::worker::measurement::journal_cost_with_one_and_fifteen_owned_rollouts","--nocapture"])
+            let out=Command::new(std::env::current_exe().unwrap()).args(["--exact","app::transcripts::durable::worker::owned_rollouts::journal_cost_with_one_and_fifteen_owned_rollouts","--nocapture"])
                 .env("HERDR_JOURNAL_FIXTURE",&root).env("HOME",&root).output().unwrap();
             fs::remove_dir_all(root).unwrap();
             let text = String::from_utf8_lossy(&out.stdout);
@@ -3252,6 +3431,31 @@ mod fault_tests {
     }
 
     #[tokio::test]
+    async fn reply_hook_ack_waits_for_the_worker_but_survives_queue_failure() {
+        let (mut app, _, target) = crate::app::transcripts::tests::bound_app();
+        let (tx, rx) = mpsc::sync_channel(1);
+        app.transcripts.journal.tx = Some(tx);
+        let (reply, responses) = mpsc::channel();
+        app.acknowledge_reply_hook(&target, reply.clone(), "inactive".into());
+        assert_eq!(responses.try_recv().as_deref(), Ok("inactive"));
+        app.transcripts
+            .journal
+            .active
+            .store(true, Ordering::Release);
+        app.acknowledge_reply_hook("unknown", reply.clone(), "ignored".into());
+        assert_eq!(responses.try_recv().as_deref(), Ok("ignored"));
+        app.acknowledge_reply_hook(&target, reply.clone(), "queued".into());
+        assert!(responses.try_recv().is_err());
+        app.acknowledge_reply_hook(&target, reply, "full".into());
+        assert_eq!(responses.try_recv().as_deref(), Ok("full"));
+        let job = rx.try_recv().unwrap();
+        assert!(matches!(job, Work::ReplyCheckpoint(40000, _)));
+        assert!(responses.try_recv().is_err());
+        job.unavailable(Failure("writer_busy"));
+        assert_eq!(responses.try_recv().as_deref(), Ok("queued"));
+    }
+
+    #[tokio::test]
     async fn disconnected_worker_is_not_a_busy_worker() {
         let (mut app, _, _) = crate::app::transcripts::tests::bound_app();
         let (tx, rx) = mpsc::sync_channel(1);
@@ -3463,6 +3667,26 @@ mod recovery_tests {
     use std::fs;
     fn identity() -> Value {
         json!({"child":1,"born":1,"pid":1,"start_ticks":1,"boot":"gone","epoch":1,"cli":"codex","session":"main","start":"process"})
+    }
+
+    #[test]
+    fn reply_hook_retries_only_the_reporting_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::open(&dir.path().join("db")).unwrap();
+        let log = s.db.register("instance", "reader", &identity()).unwrap()["log_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.load(&log, identity()).unwrap();
+        let active = s.active.get_mut(&log).unwrap();
+        active.retry = Some(Instant::now() + Duration::from_secs(60));
+        active.lane.scan.checked_round = Some(s.round);
+        // The synthetic binding is from another boot. Sampling it closes it.
+        s.sample_streams(&Panes::new(), Some(2));
+        assert!(!s.active[&log].lane.closed);
+        s.sample_streams(&Panes::new(), Some(1));
+        assert!(s.active[&log].lane.closed);
+        assert!(s.active[&log].lane.scan.checked_round.is_none());
     }
 
     #[test]

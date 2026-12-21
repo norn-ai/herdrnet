@@ -234,7 +234,11 @@ fn inject_fault() {
 }
 
 fn callback(fallback: i32, f: impl FnOnce() -> i32) -> i32 {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        inject_fault();
+        f()
+    })) {
         Ok(code) => code,
         Err(payload) => {
             // A panic payload can itself panic on drop. Never unwind into SQLite.
@@ -342,8 +346,6 @@ unsafe extern "C" fn read(h: Handle, p: *mut c_void, n: i32, offset: i64) -> i32
 }
 unsafe extern "C" fn write(h: Handle, p: *const c_void, n: i32, offset: i64) -> i32 {
     callback(SQLITE_IOERR_WRITE, || {
-        #[cfg(test)]
-        inject_fault();
         if n <= 0 || offset < 0 || unsafe { (*h.cast::<Slot>()).journal } {
             return SQLITE_IOERR_WRITE;
         }
@@ -356,8 +358,6 @@ unsafe extern "C" fn write(h: Handle, p: *const c_void, n: i32, offset: i64) -> 
 }
 unsafe extern "C" fn truncate(h: Handle, n: i64) -> i32 {
     callback(SQLITE_IOERR_TRUNCATE, || {
-        #[cfg(test)]
-        inject_fault();
         if n < 0 || unsafe { (*h.cast::<Slot>()).journal } {
             return SQLITE_IOERR_TRUNCATE;
         }
@@ -392,11 +392,7 @@ unsafe extern "C" fn close(_: Handle) -> i32 {
     callback(SQLITE_IOERR, || SQLITE_OK)
 }
 unsafe extern "C" fn noop(_: Handle, _: i32) -> i32 {
-    callback(SQLITE_IOERR, || {
-        #[cfg(test)]
-        inject_fault();
-        SQLITE_OK
-    })
+    callback(SQLITE_IOERR, || SQLITE_OK)
 }
 unsafe extern "C" fn reserved(_: Handle, out: *mut i32) -> i32 {
     callback(SQLITE_IOERR, || {
@@ -839,7 +835,7 @@ mod tests {
     }
 
     #[test]
-    fn write_truncate_sync_and_lock_contain_panics() {
+    fn all_fourteen_preview_callbacks_contain_panics() {
         let mut slot = Slot {
             base: sqlite3_file { pMethods: &METHODS },
             journal: false,
@@ -852,8 +848,53 @@ mod tests {
             assert_eq!(call(), code);
             assert!(PANICKED.get());
         };
+        assert!(*REGISTERED.get_or_init(register));
+        let out = std::cell::UnsafeCell::new(0);
+        let size_out = std::cell::UnsafeCell::new(0i64);
+        let buf = std::cell::UnsafeCell::new([0u8; 512]);
         // SAFETY: live main handle and valid callback arguments throughout.
         unsafe {
+            let v = sqlite3_vfs_find(c"herdr-preview".as_ptr());
+            assert!(!v.is_null());
+            check(
+                &|| (*v).xFullPathname.unwrap()(v, DB.as_ptr(), 512, buf.get().cast()),
+                SQLITE_IOERR,
+            );
+            check(
+                &|| (*v).xOpen.unwrap()(v, DB.as_ptr(), h, SQLITE_OPEN_MAIN_DB, out.get()),
+                SQLITE_CANTOPEN,
+            );
+            check(
+                &|| (*v).xAccess.unwrap()(v, DB.as_ptr(), SQLITE_ACCESS_EXISTS, out.get()),
+                SQLITE_IOERR_ACCESS,
+            );
+            check(
+                &|| (*v).xDelete.unwrap()(v, JOURNAL.as_ptr(), 0),
+                SQLITE_IOERR_DELETE,
+            );
+            check(
+                &|| METHODS.xRead.unwrap()(h, buf.get().cast(), 512, 0),
+                SQLITE_IOERR_READ,
+            );
+            check(
+                &|| METHODS.xFileSize.unwrap()(h, size_out.get()),
+                SQLITE_IOERR,
+            );
+            check(&|| METHODS.xClose.unwrap()(h), SQLITE_IOERR);
+            check(
+                &|| METHODS.xCheckReservedLock.unwrap()(h, out.get()),
+                SQLITE_IOERR,
+            );
+            check(
+                &|| METHODS.xFileControl.unwrap()(h, 0, ptr::null_mut()),
+                SQLITE_IOERR,
+            );
+            check(&|| METHODS.xSectorSize.unwrap()(h), 4096);
+            check(&|| METHODS.xDeviceCharacteristics.unwrap()(h), 0);
+            check(
+                &|| METHODS.xUnlock.unwrap()(h, SQLITE_LOCK_NONE),
+                SQLITE_IOERR,
+            );
             check(
                 &|| METHODS.xWrite.unwrap()(h, data.as_ptr().cast(), 512, 0),
                 SQLITE_IOERR_WRITE,

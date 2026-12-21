@@ -151,7 +151,7 @@ fn typed_ingress_rejects_free_text_and_cannot_resurrect_a_request() {
         assert_eq!(
             send(&mut db, invalid, true),
             Err(Failure(if k == "request_id" {
-                "invalid_request"
+                "invalid_fact"
             } else {
                 "invalid_source"
             }))
@@ -352,6 +352,21 @@ fn retirement_pages_a_frozen_tail_before_exit_and_never_appends_later_bytes() {
     )
     .unwrap();
     fs::write(&path, lines(&all)).unwrap();
+    // Verify the backlog while the original writer still owns the file.
+    lane.page(
+        &mut db,
+        &log,
+        &b,
+        (
+            owner,
+            fs::File::open(&path).unwrap(),
+            path.metadata().unwrap().len(),
+        ),
+        true,
+        false,
+        &Sweep::new(Instant::now()),
+    )
+    .unwrap();
     let sweep = Sweep::new(Instant::now());
     lane.retire(&mut db, &log, &b, &sweep).unwrap();
     let late = message("one", "1000", "commentary", "foreign");

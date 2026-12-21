@@ -12,14 +12,46 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum JournalProcess {
+    Running,
+    Stopped,
+    Gone,
+}
+
+fn process_stat(pid: u32) -> std::io::Result<(u64, u8)> {
+    let stat = fs::read(format!("/proc/{pid}/stat"))?;
+    // comm may contain spaces, parentheses or non-UTF-8 bytes.
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    let end = stat.iter().rposition(|b| *b == b')').ok_or_else(invalid)?;
+    let tail = std::str::from_utf8(&stat[end + 1..]).map_err(|_| invalid())?;
+    let mut fields = tail.split_ascii_whitespace();
+    let state = fields
+        .next()
+        .and_then(|v| v.as_bytes().first())
+        .copied()
+        .ok_or_else(invalid)?;
+    let ticks = fields
+        .nth(18)
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(invalid)?;
+    Ok((ticks, state))
+}
+
 pub(crate) fn birth(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(") ")?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
+    process_stat(pid).ok().map(|v| v.0)
+}
+
+pub(crate) fn journal_process(pid: u32, start: u64) -> Result<JournalProcess, &'static str> {
+    match process_stat(pid) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(JournalProcess::Gone),
+        Err(_) => Err(UNVERIFIED),
+        Ok((born, state)) if born != start || matches!(state, b'Z' | b'X' | b'x') => {
+            Ok(JournalProcess::Gone)
+        }
+        Ok((_, b'T' | b't')) => Ok(JournalProcess::Stopped),
+        Ok(_) => Ok(JournalProcess::Running),
+    }
 }
 
 fn matches(path: &Path, home: &Path, cli: &str, id: &str) -> bool {

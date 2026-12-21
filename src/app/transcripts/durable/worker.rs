@@ -2528,7 +2528,10 @@ mod fault_tests {
             Err(Failure("super_journal_requires_review"))
         ));
         assert_eq!(store::PREVIEWS.get() - before, 2);
+        #[cfg(target_os = "linux")]
         let lock = fs::File::open(root.join("events.db")).unwrap();
+        #[cfg(target_os = "macos")]
+        let lock = fs::File::open(&root).unwrap();
         lock.try_lock().unwrap();
         let mut j = Journal::default();
         let base = Instant::now();

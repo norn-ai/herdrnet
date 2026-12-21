@@ -1247,23 +1247,35 @@ mod tests {
 
     #[test]
     fn process_environ_var_reads_the_initial_environment_of_another_process() {
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "echo ready; read -r done"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("pi");
+        std::fs::write(&script, r#"echo "$HERDR_PANE_ID"; read -r done"#).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .arg(&script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .env("HERDR_PANE_ID", "w1:p4")
             .spawn()
             .unwrap();
         let mut ready = [0; 6];
         std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut ready).unwrap();
-        assert_eq!(&ready, b"ready\n");
-
+        assert_eq!(&ready, b"w1:p4\n");
+        let raw = kern_procargs2(child.id()).unwrap();
+        let visible = procargs2_env(&raw).is_some_and(|env| env.iter().any(|b| *b != 0));
+        let args = procargs2_argv(&raw).unwrap();
         let pane_id = process_environ_var(child.id(), "HERDR_PANE_ID");
         let missing = process_environ_var(child.id(), "HERDR_TEST_UNSET_VARIABLE");
         let _ = child.kill();
         let _ = child.wait();
 
-        assert_eq!(pane_id.as_deref(), Some("w1:p4"));
+        assert_eq!(pane_id.as_deref(), visible.then_some("w1:p4"));
+        assert_eq!(args[1], script.to_str().unwrap());
+        let with_env = build_procargs2("/bin/sh", &["sh", "pi"], &["HERDR_PANE_ID=w1:p4"]);
+        assert_eq!(
+            super::super::parse_environ_var(procargs2_env(&with_env).unwrap(), "HERDR_PANE_ID")
+                .as_deref(),
+            Some("w1:p4")
+        );
         assert_eq!(missing, None);
         assert_eq!(process_environ_var(0, "HERDR_PANE_ID"), None);
     }

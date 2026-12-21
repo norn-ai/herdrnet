@@ -83,13 +83,23 @@ mod tests {
     use crate::api::ApiRequestMessage;
     use crate::ipc::LocalStream;
 
-    fn local_stream_pair(name: &str) -> (LocalStream, LocalStream, PathBuf) {
+    fn socket_path(root: &std::path::Path) -> PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("herdr-{name}-{}-{nanos}", std::process::id()));
+        root.join(format!("h-{:x}-{nanos:x}", std::process::id()))
+    }
+
+    #[test]
+    fn macos_temp_directory_fits_the_unix_socket_limit() {
+        let root = PathBuf::from("/var/folders/0g/0123456789abcdefghijklmnopqrst/T/");
+        let path = socket_path(&root);
+        assert!(path.as_os_str().len() < 104, "{path:?}");
+    }
+
+    fn local_stream_pair() -> (LocalStream, LocalStream, PathBuf) {
+        let path = socket_path(&std::env::temp_dir());
         let listener = crate::ipc::bind_local_listener(&path).unwrap();
         let client = crate::ipc::connect_local_stream(&path).unwrap();
         let server = interprocess::local_socket::traits::Listener::accept(&listener).unwrap();
@@ -149,7 +159,7 @@ mod tests {
     #[test]
     fn returns_the_outcome_the_app_delivers() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel();
-        let (_client, server, path) = local_stream_pair("agent-request-answered");
+        let (_client, server, path) = local_stream_pair();
         let done = spawn_wait(server, api_tx, Arc::new(AtomicBool::new(true)));
 
         let (respond_to, waiting) = receive_report(&mut api_rx);
@@ -166,7 +176,7 @@ mod tests {
     #[test]
     fn stops_waiting_when_the_hook_disconnects() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel();
-        let (client, server, path) = local_stream_pair("agent-request-disconnect");
+        let (client, server, path) = local_stream_pair();
         let done = spawn_wait(server, api_tx, Arc::new(AtomicBool::new(true)));
         let (_respond_to, waiting) = receive_report(&mut api_rx);
 
@@ -184,7 +194,7 @@ mod tests {
     #[test]
     fn stops_waiting_when_the_server_stops() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel();
-        let (_client, server, path) = local_stream_pair("agent-request-server-stop");
+        let (_client, server, path) = local_stream_pair();
         let running = Arc::new(AtomicBool::new(true));
         let done = spawn_wait(server, api_tx, Arc::clone(&running));
         let (_respond_to, waiting) = receive_report(&mut api_rx);
@@ -200,7 +210,7 @@ mod tests {
     #[test]
     fn keeps_an_outcome_the_app_claimed_before_the_hook_disconnected() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel();
-        let (client, server, path) = local_stream_pair("agent-request-claimed");
+        let (client, server, path) = local_stream_pair();
         let done = spawn_wait(server, api_tx, Arc::new(AtomicBool::new(true)));
         let (respond_to, waiting) = receive_report(&mut api_rx);
 
@@ -218,7 +228,7 @@ mod tests {
     fn reports_an_unavailable_server() {
         let (api_tx, api_rx) = mpsc::unbounded_channel();
         drop(api_rx);
-        let (_client, server, path) = local_stream_pair("agent-request-no-app");
+        let (_client, server, path) = local_stream_pair();
         let done = spawn_wait(server, api_tx, Arc::new(AtomicBool::new(true)));
 
         let response = done.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
@@ -228,7 +238,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
 
         let (api_tx, mut api_rx) = mpsc::unbounded_channel();
-        let (_client, server, path) = local_stream_pair("agent-request-app-gone");
+        let (_client, server, path) = local_stream_pair();
         let done = spawn_wait(server, api_tx, Arc::new(AtomicBool::new(true)));
         let (respond_to, _waiting) = receive_report(&mut api_rx);
         drop(respond_to);
@@ -242,7 +252,7 @@ mod tests {
     #[test]
     fn the_api_server_answers_the_report_on_the_same_connection() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
-        let (mut client, server, path) = local_stream_pair("agent-request-route");
+        let (mut client, server, path) = local_stream_pair();
         let request = serde_json::json!({
             "id": "hook",
             "method": "pane.report_agent_request",

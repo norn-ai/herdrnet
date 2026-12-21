@@ -667,6 +667,8 @@ Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世�
 
 最初のサンプルまで開いたストリームは `paused="not_sampled"` と `recovery="retry"` を返します。入力を待ってください。読み取りページを優先します。info での `source_conflict` などの表示は一周期遅れることがあります。終了時に末尾の行が未完成なら欠落として報告します。
 
+前景の永続ストリームで `start=process` を指定し、ファイルが未作成、空、またはアイドル時の記録を読み終えた場合、`paused="awaiting_records"` は `recovery="next_turn"` を返します。Claude の完全な起動記録だけがある場合も `awaiting_metadata` と `awaiting_metadata_timeout` は `next_turn` です。最初の入力を一度送信できます。未完の行、所有権確認中、停止中は待機します。引き継ぎ条件は変わりません。
+
 `agent.events` は `result.stream.paused` と並べて `recovery` を返します。`journal.streams[]` も同じです。`null` は停止なし、`next_turn` は新しい入力で隔離解除、`retry` は次の確認まで待機、`new_binding` は再登録または手動確認を示します。通常の送信条件も適用されます。`handoff_interrupted` または `release_unconfirmed` の場合は各ストリームの真偽値 `continuity_verified` を確認してください。所有者とチェックポイントの検証後に個別に読み取りを再開できます。欠落は照合が必要です。読み込みが完了し全件が検証されると `journal.transfer` は `recovered` になります。停止中でも終了イベントを処理してください。
 
 実行中に紐付けが変わると、旧ログは `reason="binding_changed"`、`drain_complete=false`、`gap_from_byte` を持つ一度の `exited` で終了します。プロセスは生存している場合があります。追記時は同じ確認周期内でも所有者を再検証します。ライブ引き継ぎではマニフェストの `panes[].terminal_id` により同一 PTY の `agent.get` の `result.agent.terminal_id` を維持します。コールド復元や新しい PTY では新しい ID を割り当てます。

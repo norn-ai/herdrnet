@@ -93,6 +93,38 @@ struct Active {
     reported: Option<&'static str>,
 }
 impl Active {
+    fn page_recovery(&self, reason: &str) -> &'static str {
+        let scan = &self.lane.scan;
+        // A first prompt can create the transcript or complete startup metadata.
+        // Never invite input to finish a partial record or bypass takeover.
+        let startup = match reason {
+            "awaiting_records" => {
+                scan.owner.is_none()
+                    || scan.reader.as_ref().is_some_and(|r| {
+                        scan.verified_end == Some(r.offset)
+                            && r.readiness() == Some("awaiting_records")
+                    })
+            }
+            "awaiting_metadata" | "awaiting_metadata_timeout" => {
+                self.identity.cli == "claude"
+                    && scan.reader.as_ref().is_some_and(|r| {
+                        scan.verified_end == Some(r.offset)
+                            && r.readiness() == Some("awaiting_metadata")
+                    })
+            }
+            _ => false,
+        };
+        if startup
+            && self.identity.start == JournalStart::Process
+            && !self.suspended
+            && !self.lane.closed
+            && !scan.contested
+        {
+            "next_turn"
+        } else {
+            recovery(reason)
+        }
+    }
     fn step(
         &mut self,
         db: &mut Store,
@@ -379,7 +411,10 @@ impl Session {
                     }
                     page["paused"] = json!(self.active.get(&p.log_id).and_then(|a| a.reported));
                 }
-                page["recovery"] = json!(page["paused"].as_str().map(recovery));
+                page["recovery"] = json!(page["paused"].as_str().map(|reason| self
+                    .active
+                    .get(&p.log_id)
+                    .map_or_else(|| recovery(reason), |a| a.page_recovery(reason))));
                 page["continuity_verified"] = json!(
                     page["gap_from_byte"].is_null()
                         && (!self.interrupted()
@@ -587,7 +622,7 @@ impl Session {
                 Some("source_changed" | "binding_changed" | "file_truncated")
             )
             .then(|| a.lane.saved["position"].as_u64().unwrap_or(0));
-            states.push(json!({"log_id":log,"cli":a.identity.cli,"paused":paused,"recovery":paused.map(recovery),"continuity_verified":gap.is_none() && (!interrupted || self.recovered.contains(log)),"elapsed_ms":elapsed.map(|d|d.as_millis()),"gap_from_byte":gap,"position":a.lane.saved["position"],"pending":a.lane.saved["pending"]}));
+            states.push(json!({"log_id":log,"cli":a.identity.cli,"paused":paused,"recovery":paused.map(|reason|a.page_recovery(reason)),"continuity_verified":gap.is_none() && (!interrupted || self.recovered.contains(log)),"elapsed_ms":elapsed.map(|d|d.as_millis()),"gap_from_byte":gap,"position":a.lane.saved["position"],"pending":a.lane.saved["pending"]}));
         }
         if interrupted
             && self.next.is_none()
@@ -1518,6 +1553,10 @@ exit 0"#,
     fn conflicting_ingest_pauses_only_its_own_stream() {
         resumption("conflict");
     }
+    #[test]
+    fn startup_session_before_first_record_allows_one_input() {
+        resumption("startup");
+    }
     fn resumption(mode: &str) {
         platform::AgyHelp::with_foreground_agy(std::thread::current().name().unwrap(), || {
             let home = std::env::home_dir().unwrap();
@@ -1534,6 +1573,99 @@ exit 0"#,
                 exited: false,
                 waiting: HashMap::new(),
             };
+            if mode == "startup" {
+                fs::remove_file(&path).unwrap();
+                let pid = p.child;
+                fs::create_dir_all(home.join(".claude/sessions")).unwrap();
+                fs::write(home.join(format!(".claude/sessions/{pid}.json")),json!({"pid":pid,"procStart":platform::journal_birth(pid).unwrap().to_string(),"sessionId":"main","entrypoint":"cli","kind":"interactive","cwd":"/fixture"}).to_string()).unwrap();
+                let claude = home.join(".claude/projects/-fixture/main.jsonl");
+                fs::create_dir_all(claude.parent().unwrap()).unwrap();
+                for (cli, file) in [("agy", path), ("claude", claude)] {
+                    p.cli = Some(cli.into());
+                    let panes = Panes::from([("pane".into(), p.clone())]);
+                    let method = |m: &str, params: Value| {
+                        serde_json::from_value::<Request>(
+                            json!({"method":m,"params":params,"id":"q"}),
+                        )
+                        .unwrap()
+                        .method
+                    };
+                    let open = method(
+                        "agent.events.open",
+                        json!({"target":"pane","instance":cli,"session_id":"main","start":"process","reader":"r"}),
+                    );
+                    let log = s.api(open, &panes).unwrap()["log_id"].clone();
+                    let check = |s: &mut Session, reason: &str, how: &str| {
+                        s.round = Instant::now() - CONFLICT_INTERVAL;
+                        let state = s.poll(&panes);
+                        let page = s
+                            .api(
+                                method("agent.events", json!({"log_id":log,"reader":"r"})),
+                                &panes,
+                            )
+                            .unwrap();
+                        assert_eq!(page["paused"], reason, "{cli} {page}");
+                        assert_eq!(page["recovery"], how, "{cli} {page}");
+                        let stream = state["streams"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|v| v["log_id"] == log)
+                            .unwrap();
+                        assert_eq!(stream["recovery"], how);
+                    };
+                    assert!(!file.exists());
+                    check(&mut s, "awaiting_records", "next_turn");
+                    fs::write(&file, "").unwrap();
+                    check(&mut s, "awaiting_records", "next_turn");
+                    if cli == "claude" {
+                        fs::write(&file, lines(&[json!({"type":"file-history-snapshot"})]))
+                            .unwrap();
+                        check(&mut s, "awaiting_metadata", "next_turn");
+                        s.active
+                            .get_mut(log.as_str().unwrap())
+                            .unwrap()
+                            .waiting_since = Some(Instant::now() - METADATA_TIMEOUT);
+                        check(&mut s, "awaiting_metadata_timeout", "next_turn");
+                    } else {
+                        fs::write(&file, "{").unwrap();
+                        check(&mut s, "awaiting_records", "retry");
+                    }
+                    let mut rows = candidate_rows(cli);
+                    for row in &mut rows {
+                        row[if cli == "agy" {
+                            "created_at"
+                        } else {
+                            "timestamp"
+                        }] = json!("2099-01-01T00:00:00Z");
+                    }
+                    use std::io::Write;
+                    fs::OpenOptions::new()
+                        .append(true)
+                        .open(&file)
+                        .unwrap()
+                        .write_all(&lines(&rows).as_bytes()[usize::from(cli == "agy")..])
+                        .unwrap();
+                    s.round = Instant::now() - CONFLICT_INTERVAL;
+                    s.poll(&panes);
+                    let page = s
+                        .api(
+                            method("agent.events", json!({"log_id":log,"reader":"r"})),
+                            &panes,
+                        )
+                        .unwrap();
+                    assert!(
+                        page["paused"].is_null() && page["last_seq"].as_u64().unwrap() > 0,
+                        "{page}"
+                    );
+                    s.api(
+                        method("agent.events.close", json!({"instance":cli,"log_id":log})),
+                        &panes,
+                    )
+                    .unwrap();
+                }
+                return;
+            }
             let mut rows = candidate_rows("agy");
             for row in &mut rows {
                 row["created_at"] = json!("2099-01-01T00:00:00Z");

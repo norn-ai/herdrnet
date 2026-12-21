@@ -784,7 +784,10 @@ impl Session {
                     return Err(Failure("agent_exited"));
                 }
                 if i.session.is_empty()
-                    || (i.fresh.is_some() && (active.lane.rev == 0 || active.error.is_some()))
+                    // The persisted revision may predate a suspension or restart.
+                    || (i.fresh.is_some() && (active.lane.rev == 0
+                        || active.reported == Some("not_sampled")
+                        || active.error.is_some()))
                 {
                     return Err(Failure("pending_ownership"));
                 }
@@ -1520,6 +1523,11 @@ impl App {
         let Some(pid) = child else {
             return false;
         };
+        // Calls and notices also submit input, bypassing marker reservation.
+        // A takeover may still be on a later page of the open registrations.
+        if self.journal_tracks(pid).is_none() {
+            return true;
+        }
         let Ok(gates) = self.transcripts.journal.takeovers.lock() else {
             return true;
         };
@@ -4214,6 +4222,10 @@ mod fault_tests {
             serde_json::from_str::<Value>(&rx.recv_timeout(Duration::from_secs(2)).unwrap())
                 .unwrap()
         };
+        // A partial registry cannot exclude a takeover for this child.
+        app.transcripts.journal.tracked.lock().unwrap().checking = true;
+        assert!(app.takeover_blocks_prompt(Some(40000), &app.state.terminals[&id]));
+        app.transcripts.journal.tracked.lock().unwrap().checking = false;
         // A takeover has not yet observed a stable idle terminal.
         app.transcripts
             .journal
@@ -4725,6 +4737,7 @@ mod recovery_tests {
         for (name, rev, error) in [
             ("", 0, None),
             ("main", 0, None),
+            ("main", 1, None), // Restored revision before this worker's first scan.
             ("main", 1, Some("awaiting_records")),
             ("main", 1, Some("agent_suspended")),
         ] {
@@ -4736,6 +4749,7 @@ mod recovery_tests {
             a.identity.session = name.into();
             a.lane.rev = rev;
             a.error = error;
+            a.reported = error.or(Some("not_sampled"));
             let (tx, rx) = mpsc::channel();
             respond(tx, "q".into(), s.api(fact("main"), &Panes::new()));
             let resp: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
@@ -4751,7 +4765,9 @@ mod recovery_tests {
             }
         }
         assert_eq!(s.db.read(&log, "r", None).unwrap()["last_seq"], 0);
-        s.active.get_mut(&log).unwrap().error = None;
+        let a = s.active.get_mut(&log).unwrap();
+        a.error = None;
+        a.reported = None;
         for _ in 0..2 {
             assert_eq!(s.api(fact("main"), &Panes::new()).unwrap()["seq"], 1);
         }

@@ -1894,9 +1894,10 @@ fn prompt_ids_follow_native_inputs_across_replay() {
         return;
     }
     let prompt = "ab".repeat(32);
-    let tagged = format!("[herdr-prompt:{prompt}] sample");
+    let tagged = "[h:0000000001] sample";
     for cli in ["claude", "agy", "codex"] {
         let mut l = Lab::new(cli);
+        assert_eq!(l.db.reserve_prompt(&prompt).unwrap(), "0000000001");
         let mut rows = if cli == "codex" {
             crate::transcript::tests::codex()
         } else {
@@ -1920,6 +1921,8 @@ fn prompt_ids_follow_native_inputs_across_replay() {
         assert_eq!(exit["inputs"].as_array().unwrap().len(), 1);
     }
     let mut l = Lab::new("claude");
+    assert_eq!(l.db.reserve_prompt(&prompt).unwrap(), "0000000001");
+    assert_eq!(l.db.reserve_prompt(&"cd".repeat(32)).unwrap(), "0000000002");
     let mut first = candidate_rows("claude")[0].clone();
     let mut second = first.clone();
     first["message"]["content"] = json!([{"type":"text","text":tagged}]);

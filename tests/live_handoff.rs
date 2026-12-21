@@ -3158,10 +3158,7 @@ for _ in range(2):
             assert!(Instant::now() < until);
             thread::sleep(Duration::from_millis(20));
         };
-        assert_eq!(
-            input.trim(),
-            format!("[herdr-prompt:{token}] journal input")
-        );
+        assert_eq!(input.trim(), "[h:0000000001] journal input");
         item(
             json!({"type":"UserMessage","id":"prompt","content":[{"type":"text","text":input.trim()}]}),
         );

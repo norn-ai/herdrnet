@@ -722,6 +722,10 @@ const PENDING: u8 = b'P';
 const FAILED: u8 = b'F';
 
 enum Work {
+    Reserve(
+        Box<crate::events::ReservedPrompt>,
+        tokio::sync::mpsc::Sender<crate::events::AppEvent>,
+    ),
     Notice(std::os::unix::net::UnixStream),
     Release(mpsc::Sender<Result<()>>),
     Fence(mpsc::Sender<Result<Option<String>>>),
@@ -731,6 +735,7 @@ enum Work {
 impl Work {
     fn unavailable(self, error: Failure) {
         match self {
+            Work::Reserve(p, _) => respond(p.reply, p.id, Err(error)),
             Work::Call(req, reply) => respond(reply, req.id, Err(error)),
             Work::Fence(tx) => {
                 let _ = tx.send(Err(error));
@@ -939,6 +944,9 @@ impl Journal {
                             *state = json!({"error":"journal_not_open"});
                         }
                         match job {
+                            Work::Reserve(p, _) => {
+                                respond(p.reply, p.id, Err(Failure("journal_missing")))
+                            }
                             Work::Call(req, reply) => {
                                 respond(reply, req.id, Err(Failure("journal_missing")))
                             }
@@ -991,9 +999,7 @@ impl Journal {
                         if let Ok(mut state) = status.lock() {
                             *state = json!({"error":e.0});
                         }
-                        if let Work::Call(req, reply) = job {
-                            respond(reply, req.id, Err(e));
-                        }
+                        job.unavailable(e);
                         continue;
                     }
                 }
@@ -1009,6 +1015,22 @@ impl Journal {
                     }
                 };
                 match job {
+                    Work::Reserve(p, events) => {
+                        let digest = format!("{:x}", Sha256::digest(p.id.as_bytes()));
+                        match s.db.reserve_prompt(&digest) {
+                            Ok(token) => {
+                                let reply = p.reply.clone();
+                                let id = p.id.clone();
+                                if events
+                                    .try_send(crate::events::AppEvent::ReservedPrompt(p, token))
+                                    .is_err()
+                                {
+                                    respond(reply, id, Err(Failure("journal_busy")));
+                                }
+                            }
+                            Err(e) => respond(p.reply, p.id, Err(e)),
+                        }
+                    }
                     Work::Notice(_) => continue,
                     Work::Release(_) => break,
                     Work::Fence(tx) => {
@@ -1115,6 +1137,17 @@ impl App {
         j.expected = id;
         j.transfer_error = issue;
         self
+    }
+    pub(crate) fn reserve_prompt(&self, p: crate::events::ReservedPrompt) {
+        let reply = p.reply.clone();
+        let id = p.id.clone();
+        if let Err(e) = self
+            .transcripts
+            .journal
+            .submit(Work::Reserve(Box::new(p), self.event_tx.clone()))
+        {
+            respond(reply, id, Err(e));
+        }
     }
     pub(crate) fn journal_tracks(&self, child: u32) -> bool {
         self.transcripts

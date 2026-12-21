@@ -714,7 +714,7 @@ Codex 的结束事件可以带 `inputs=[]` 和 `prompt_ids=[]`。主动关闭后
 
 退出时，已有完成或取消证据的轮次先发布 `turn.ended`（`evidence="exit"`），再发布 `exited`。后者只终止未结算输入，包括 Codex 的未结束轮次。绑定变化结束旧流时采用同一规则。
 
-在已登记持久日志的终端上，每次 `agent.prompt` 使用唯一的顶层请求 `id`。服务端给普通对话文本加上可见前缀 `[herdr-prompt:HEX] `，HEX 是请求 ID 的 UTF-8 字节的 SHA-256 小写十六进制摘要。该前缀保留给 API，斜杠命令原样提交。`turn.started`、`turn.ended` 和 `exited` 含 `inputs` 时，同时带有等长数组 `prompt_ids`。第 i 项是 `inputs[i]` 对应的请求摘要，未标记的终端输入为 `null`。按原生输入 ID 去重。空续写轮以两个空数组开始。原生记录必须保留标记。日志不复制输入正文。
+在已登记持久日志的终端上，每次 `agent.prompt` 使用唯一的顶层请求 `id`。可见前缀为 `[h:0000000001] `（十位小写十六进制数，末尾一个空格）。输入前，日志的唯一写入者持久保存单调递增、不复用的 40 位序号和请求 ID 的 UTF-8 字节的完整 SHA-256 摘要。序号耗尽则拒绝提交。接口返回的摘要仍为 64 位小写十六进制。该前缀保留给 API，斜杠命令原样提交。`turn.started`、`turn.ended` 和 `exited` 含 `inputs` 时，同时带有等长数组 `prompt_ids`。第 i 项是 `inputs[i]` 对应的请求摘要，未标记的终端输入为 `null`。按原生输入 ID 去重。空续写轮以两个空数组开始。原生记录必须保留标记。日志不复制输入正文。
 
 Claude 在确认完成前写入的排队输入并入当前轮，确认完成后写入的另起一轮。新一轮可以用 `evidence="next_input"` 结束上一轮。中断记录或模型取消步骤可证明取消。无法证明完成或取消时，上一轮以 `unconfirmed` 结束。隔离记录时也会用 `evidence="isolated"` 结束未决轮次。`cancelled` 和 `unconfirmed` 的 `final` 均为 null。Claude 或 agy 进程退出时，若仍有未结算的轮次，日志会在已验证的回复之后发布一次 `exited`，终止其 `turn_id` 对应的全部未决 `inputs`。
 

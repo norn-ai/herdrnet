@@ -462,7 +462,63 @@ impl App {
             }
             _ => return false,
         };
-        match self.queue_agent_prompt(request.id, params) {
+        #[cfg(target_os = "linux")]
+        if !params.text.is_empty() && !params.text.starts_with('/') {
+            if let Ok(target) = self.resolve_agent_target(&params.target) {
+                if let Some(child) = self
+                    .lookup_runtime_sender(target.ws_idx, target.pane_id)
+                    .and_then(|rt| rt.child_pid())
+                    .filter(|child| self.journal_tracks(*child))
+                {
+                    self.reserve_prompt(crate::events::ReservedPrompt {
+                        id: request.id,
+                        params,
+                        child,
+                        terminal: target.terminal_id,
+                        reply: respond_to,
+                    });
+                    return true;
+                }
+            }
+        }
+        self.finish_prompt(request.id, params, respond_to);
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn submit_reserved_prompt(
+        &mut self,
+        mut p: crate::events::ReservedPrompt,
+        marker: String,
+    ) {
+        // Reservation runs off the app thread. Repeat target and admission
+        // checks before performing the write, including for agent.control.
+        if !self.resolve_agent_target(&p.params.target).is_ok_and(|t| {
+            t.terminal_id == p.terminal
+                && self
+                    .lookup_runtime_sender(t.ws_idx, t.pane_id)
+                    .and_then(|rt| rt.child_pid())
+                    == Some(p.child)
+        }) || !self.journal_tracks(p.child)
+        {
+            let _ = p.reply.send(encode_error(
+                p.id,
+                "instance_mismatch",
+                "target changed while reserving prompt",
+            ));
+            return;
+        }
+        p.params.text = format!("[h:{marker}] {}", p.params.text);
+        self.finish_prompt(p.id, p.params, p.reply);
+    }
+
+    fn finish_prompt(
+        &mut self,
+        id: String,
+        params: AgentPromptParams,
+        respond_to: std::sync::mpsc::Sender<String>,
+    ) {
+        match self.queue_agent_prompt(id, params) {
             Ok((id, agent, completion)) => {
                 std::thread::spawn(move || {
                     let response = match wait_for_submission(completion) {
@@ -476,7 +532,6 @@ impl App {
                 let _ = respond_to.send(response);
             }
         }
-        true
     }
 
     fn queue_agent_prompt(
@@ -509,23 +564,6 @@ impl App {
             .and_then(|wait| wait.submission_deadline);
         #[cfg(not(windows))]
         let submit_deadline = None;
-        #[cfg(target_os = "linux")]
-        let text = if self
-            .lookup_runtime_sender(resolved.ws_idx, resolved.pane_id)
-            .and_then(|rt| rt.child_pid())
-            .is_some_and(|child| self.journal_tracks(child))
-            && !params.text.starts_with('/')
-        {
-            use sha2::{Digest, Sha256};
-            format!(
-                "[herdr-prompt:{:x}] {}",
-                Sha256::digest(id.as_bytes()),
-                params.text
-            )
-        } else {
-            params.text
-        };
-        #[cfg(not(target_os = "linux"))]
         let text = params.text;
         match self.submit_agent_prompt(resolved.ws_idx, resolved.pane_id, &text, submit_deadline) {
             Ok(submission) => Ok((id, submission.agent, submission.completion)),

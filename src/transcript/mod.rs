@@ -439,11 +439,11 @@ impl Reader {
                 .flatten()
         });
         let token = text
-            .and_then(|s| s.strip_prefix("[herdr-prompt:"))
+            .and_then(|s| s.strip_prefix("[h:"))
             .and_then(|s| s.split_once("] "))
             .map(|(token, _)| token)
             .filter(|s| {
-                s.len() == 64
+                s.len() == 10
                     && s.bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             });

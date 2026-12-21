@@ -548,6 +548,23 @@ impl Store {
     }
     // The session worker serializes ownership checks and registration. Include
     // unbound registrations so an explicit open cannot outrun first binding.
+    // Allocate under the single writer before permitting PTY input. Never
+    // recycle identifiers, even if submitting the prompt subsequently fails.
+    pub fn reserve_prompt(&mut self, digest: &str) -> Result<String> {
+        self.check_file()?;
+        let tx = self.conn.transaction()?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS prompt_tokens(token INTEGER PRIMARY KEY AUTOINCREMENT,digest TEXT NOT NULL)")?;
+        tx.execute("INSERT INTO prompt_tokens(digest) VALUES(?)", [digest])?;
+        let token = tx.last_insert_rowid();
+        if token > 0xff_ffff_ffff {
+            return Err(Failure("sequence_exhausted"));
+        }
+        tx.commit()?;
+        self.directory
+            .sync_all()
+            .map_err(|_| Failure("retry_storage"))?;
+        Ok(format!("{token:010x}"))
+    }
     pub fn verify_instance(&self, log: &str, instance: &str) -> Result<()> {
         let matches: bool = self
             .conn
@@ -749,6 +766,25 @@ impl Store {
                             }
                         }
                     }
+                }
+            }
+            if let Some(tokens) = event["prompt_ids"].as_array_mut() {
+                for token in tokens.iter_mut().filter(|v| v.is_string()) {
+                    let n = i64::from_str_radix(token.as_str().unwrap_or_default(), 16)
+                        .map_err(|_| Failure("journal_invalid"))?;
+                    let exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='prompt_tokens')",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    *token = if exists {
+                        json!(tx
+                            .query_row("SELECT digest FROM prompt_tokens WHERE token=?", [n], |r| r
+                                .get::<_, String>(0))
+                            .optional()?)
+                    } else {
+                        Value::Null
+                    };
                 }
             }
             let body = event.to_string();

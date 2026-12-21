@@ -722,25 +722,21 @@ fn output_len(output: &SharedOutput) -> usize {
 }
 
 fn sidebar_row_click(screen: &str, label: &str) -> Vec<u8> {
-    let sidebar_width = screen
-        .lines()
-        .find_map(|line| {
-            line.chars()
-                .position(|character| character == '│')
-                .filter(|column| *column > 0)
-        })
-        .expect("visible sidebar boundary");
-    let row = screen
-        .lines()
-        .position(|line| {
-            line.chars()
-                .take(sidebar_width)
-                .collect::<String>()
-                .contains(label)
-        })
-        .unwrap_or_else(|| panic!("sidebar row {label:?} is not visible: {screen}"))
-        + 1;
-    format!("\x1b[<0;7;{row}M\x1b[<0;7;{row}m").into_bytes()
+    visible_sidebar_click(screen, label).unwrap_or_else(|| panic!("missing {label} in {screen}"))
+}
+fn visible_sidebar_click(screen: &str, label: &str) -> Option<Vec<u8>> {
+    let sidebar_width = screen.lines().find_map(|line| {
+        line.chars()
+            .position(|character| character == '│')
+            .filter(|column| *column > 0)
+    })?;
+    let row = screen.lines().position(|line| {
+        line.chars()
+            .take(sidebar_width)
+            .collect::<String>()
+            .contains(label)
+    })? + 1;
+    Some(format!("\x1b[<0;7;{row}M\x1b[<0;7;{row}m").into_bytes())
 }
 
 #[test]
@@ -1011,7 +1007,48 @@ fn federated_client_starts_without_local_and_survives_its_restart() {
     );
 
     let mut input = client._master.as_ref().unwrap().take_writer().unwrap();
-    send_pane_shell_command(&remote_api, remote_pane, "reconnect_survivor=ALIVE");
+    // A visible frame can precede input admission. Install probes through the
+    // pane API. Only a single function name crosses the reconnecting client,
+    // so a dropped prefix can never leave the shell inside a quoted string.
+    send_pane_shell_command(&remote_api,remote_pane,
+        "reconnect_survivor=ALIVE; a(){ echo REMOTE_${reconnect_survivor}_INPUT_1; }; b(){ echo REMOTE_${reconnect_survivor}_INPUT_2; }; c(){ echo REMOTE_${reconnect_survivor}_INPUT_3; }; d(){ echo REMOTE_${reconnect_survivor}_SURVIVED; }; e(){ echo REMOTE_${reconnect_survivor}_STILL_SELECTED; }");
+    let probe = |input: &mut dyn Write, key: char, expected: &str, seconds| {
+        assert!(
+            wait_until(
+                Duration::from_secs(seconds),
+                Duration::from_millis(100),
+                || {
+                    if screen_text().contains(expected) {
+                        return true;
+                    }
+                    write!(input, "\x15{key}\r").unwrap();
+                    false
+                }
+            ),
+            "missing {expected} after input probe {key}: {}",
+            screen_text()
+        );
+    };
+    let select = |input: &mut dyn Write, label: &str, expected: &str, seconds| {
+        assert!(
+            wait_until(
+                Duration::from_secs(seconds),
+                Duration::from_millis(100),
+                || {
+                    let screen = screen_text();
+                    if screen.contains(expected) {
+                        return true;
+                    }
+                    if let Some(click) = visible_sidebar_click(&screen, label) {
+                        input.write_all(&click).unwrap();
+                    }
+                    false
+                }
+            ),
+            "selecting {label} did not show {expected}: {}",
+            screen_text()
+        );
+    };
     for cycle in 1..=3 {
         let pid: libc::pid_t = fs::read_to_string(&bridge_pid)
             .unwrap()
@@ -1027,19 +1064,11 @@ fn federated_client_starts_without_local_and_survives_its_restart() {
             }),
             "remote reconnect {cycle} must restore the visible screen without switching machines"
         );
-        assert!(
-            wait_until(Duration::from_secs(8), Duration::from_millis(100), || {
-                if screen_text().contains(&format!("REMOTE_ALIVE_INPUT_{cycle}")) {
-                    return true;
-                }
-                write!(
-                    input,
-                    "printf 'REMOTE_%s_INPUT_{cycle}\\n' \"$reconnect_survivor\"\r"
-                )
-                .unwrap();
-                false
-            }),
-            "remote reconnect {cycle} must restore visible input and preserve the shell"
+        probe(
+            &mut input,
+            ['a', 'b', 'c'][cycle - 1],
+            &format!("REMOTE_ALIVE_INPUT_{cycle}"),
+            8,
         );
     }
 
@@ -1063,19 +1092,7 @@ fn federated_client_starts_without_local_and_survives_its_restart() {
     local.child.kill().unwrap();
     local.close_master();
     drop(local);
-    assert!(
-        wait_until(Duration::from_secs(8), Duration::from_millis(20), || {
-            if screen_text().contains("REMOTE_SURVIVED") {
-                return true;
-            }
-            input
-                .write_all(b"printf 'REMOTE_%s\\n' SURVIVED\r")
-                .unwrap();
-            false
-        }),
-        "Local loss must not interrupt remote input or output: {}",
-        screen_text()
-    );
+    probe(&mut input, 'd', "REMOTE_ALIVE_SURVIVED", 8);
     assert!(client.child.try_wait().unwrap().is_none());
 
     let restarted = spawn_server(&config_home, &runtime_dir, &api_socket, &client_socket);
@@ -1095,21 +1112,12 @@ fn federated_client_starts_without_local_and_survives_its_restart() {
         }),
         "Local must reconnect with fresh metadata"
     );
-    input
-        .write_all(b"printf 'REMOTE_%s\\n' STILL_SELECTED\r")
-        .unwrap();
-    assert!(
-        wait_until(Duration::from_secs(8), Duration::from_millis(20), || {
-            screen_text().contains("REMOTE_STILL_SELECTED")
-        }),
-        "Local recovery must not steal selection: {}",
-        screen_text()
-    );
+    probe(&mut input, 'e', "REMOTE_ALIVE_STILL_SELECTED", 8);
     let local_pane = created["result"]["root_pane"]["pane_id"].as_str().unwrap();
     send_pane_shell_command(
         &api_socket,
         local_pane,
-        "printf 'LOCAL_WHILE_REMOTE_STALLED\\n'",
+        "f(){ echo LOCAL_INPUT_''WHILE_REMOTE_STALLED; }; g(){ echo LOCAL_INPUT_''RECOVERED; }; printf 'LOCAL_WHILE_REMOTE_STALLED\\n'",
     );
     {
         struct ResumeBridge(libc::pid_t);
@@ -1125,38 +1133,20 @@ fn federated_client_starts_without_local_and_survives_its_restart() {
             .unwrap();
         assert_eq!(unsafe { libc::kill(bridge, libc::SIGSTOP) }, 0);
         let _resume_bridge = ResumeBridge(bridge);
-        input
-            .write_all(&sidebar_row_click(&screen_text(), "local-returned"))
-            .unwrap();
-        assert!(
-            wait_until(Duration::from_secs(3), Duration::from_millis(20), || {
-                screen_text().contains("LOCAL_WHILE_REMOTE_STALLED")
-            }),
-            "one Local selection must not wait for the remote bridge: {}",
-            screen_text()
+        select(
+            &mut input,
+            "local-returned",
+            "LOCAL_WHILE_REMOTE_STALLED",
+            3,
         );
-        assert!(
-            wait_until(Duration::from_secs(3), Duration::from_millis(100), || {
-                if screen_text().contains("LOCAL_INPUT_WHILE_REMOTE_STALLED") {
-                    return true;
-                }
-                input
-                    .write_all(b"printf 'LOCAL_%s\\n' INPUT_WHILE_REMOTE_STALLED\r")
-                    .unwrap();
-                false
-            }),
-            "Local input must become usable while the remote bridge remains stopped"
-        );
+        probe(&mut input, 'f', "LOCAL_INPUT_WHILE_REMOTE_STALLED", 3);
     }
-    input
-        .write_all(&sidebar_row_click(&screen_text(), "remote-ready"))
-        .unwrap();
-    assert!(wait_until(
-        Duration::from_secs(10),
-        Duration::from_millis(20),
-        || screen_text().contains("REMOTE_STILL_SELECTED")
-    ));
-
+    select(
+        &mut input,
+        "remote-ready",
+        "REMOTE_ALIVE_STILL_SELECTED",
+        10,
+    );
     let watermark = output_len(&output);
     remote_server.child.kill().unwrap();
     assert!(
@@ -1178,30 +1168,8 @@ fn federated_client_starts_without_local_and_survives_its_restart() {
     );
     // Select the fresh workspace below Local's restored workspace.
     // A fast shutdown may leave no saved workspace, so locate the actual row.
-    input
-        .write_all(&sidebar_row_click(&screen_text(), "local-returned"))
-        .unwrap();
-    assert!(
-        wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
-            screen_text().contains("LOCAL_RECOVERED_SURFACE")
-        }),
-        "recovered Local must be selectable: {}",
-        screen_text()
-    );
-    // A coherent frame precedes the final host-effects fence; input stays gated until then.
-    assert!(
-        wait_until(Duration::from_secs(8), Duration::from_millis(100), || {
-            if screen_text().contains("LOCAL_INPUT_RECOVERED") {
-                return true;
-            }
-            input
-                .write_all(b"printf 'LOCAL_%s\\n' INPUT_RECOVERED\r")
-                .unwrap();
-            false
-        }),
-        "recovered Local must accept input: {}",
-        screen_text()
-    );
+    select(&mut input, "local-returned", "LOCAL_RECOVERED_SURFACE", 10);
+    probe(&mut input, 'g', "LOCAL_INPUT_RECOVERED", 8);
     drop(input);
     drop(client);
     drop(restarted);

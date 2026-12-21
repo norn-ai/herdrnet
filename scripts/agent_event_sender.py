@@ -1,7 +1,9 @@
 """Queue one Linux integration event from stdin and attempt delivery (250 ms per RPC).
-Hook exit 0 guarantees durable enqueue only. Use --resume on startup and schedule
-another drain after exit 75 or a nonempty --status. Exit 73 means another sender
-holds the lock. Exit 65 means invalid input. Exit 74 requires outbox review.
+Hook exit 0 guarantees durable enqueue only. Exit 75 can precede enqueue.
+Verify the event and resubmit missing input with the same identifiers.
+Use --resume on startup and schedule another drain after exit 75 or a nonempty
+--status. Exit 73 means another sender holds the lock.
+Exit 65 means invalid input. Exit 74 requires outbox review.
 Eight invalid receipts quarantine the original event. Check --status for quarantines."""
 
 import argparse
@@ -45,9 +47,16 @@ def request(address, params, timeout=HOOK_SECONDS):
             remaining()
             chunk = client.recv(8192 - len(line))
             if not chunk:
-                return {}
+                raise ConnectionError("incomplete reply")
             line.extend(chunk)
-        response = json.loads(line.partition(b"\n")[0])
+        try:
+            response = json.loads(line.partition(b"\n")[0])
+        except (ValueError, RecursionError) as error:
+            raise ConnectionError("undecodable reply") from error
+    # Protocol errors can precede request dispatch and carry an empty id.
+    error = response.get("error") if isinstance(response, dict) else None
+    if isinstance(error, dict) and error.get("code") in ("invalid_request", "server_unavailable"):
+        raise ConnectionError("ingest unavailable")
     if not isinstance(response, dict) or response.get("id") != key:
         raise ValueError("wrong receipt")
     return response

@@ -225,6 +225,14 @@ fn register() -> bool {
 }
 thread_local! { static PANICKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
+#[cfg(test)]
+thread_local! { static INJECT_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+#[cfg(test)]
+fn inject_fault() {
+    assert!(!INJECT_PANIC.replace(false), "injected VFS failure");
+}
+
 fn callback(fallback: i32, f: impl FnOnce() -> i32) -> i32 {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(code) => code,
@@ -334,6 +342,8 @@ unsafe extern "C" fn read(h: Handle, p: *mut c_void, n: i32, offset: i64) -> i32
 }
 unsafe extern "C" fn write(h: Handle, p: *const c_void, n: i32, offset: i64) -> i32 {
     callback(SQLITE_IOERR_WRITE, || {
+        #[cfg(test)]
+        inject_fault();
         if n <= 0 || offset < 0 || unsafe { (*h.cast::<Slot>()).journal } {
             return SQLITE_IOERR_WRITE;
         }
@@ -346,6 +356,8 @@ unsafe extern "C" fn write(h: Handle, p: *const c_void, n: i32, offset: i64) -> 
 }
 unsafe extern "C" fn truncate(h: Handle, n: i64) -> i32 {
     callback(SQLITE_IOERR_TRUNCATE, || {
+        #[cfg(test)]
+        inject_fault();
         if n < 0 || unsafe { (*h.cast::<Slot>()).journal } {
             return SQLITE_IOERR_TRUNCATE;
         }
@@ -380,7 +392,11 @@ unsafe extern "C" fn close(_: Handle) -> i32 {
     callback(SQLITE_IOERR, || SQLITE_OK)
 }
 unsafe extern "C" fn noop(_: Handle, _: i32) -> i32 {
-    callback(SQLITE_IOERR, || SQLITE_OK)
+    callback(SQLITE_IOERR, || {
+        #[cfg(test)]
+        inject_fault();
+        SQLITE_OK
+    })
 }
 unsafe extern "C" fn reserved(_: Handle, out: *mut i32) -> i32 {
     callback(SQLITE_IOERR, || {
@@ -820,6 +836,41 @@ mod tests {
         };
         assert_eq!(rc, SQLITE_IOERR_READ);
         assert!(PANICKED.get());
+    }
+
+    #[test]
+    fn write_truncate_sync_and_lock_contain_panics() {
+        let mut slot = Slot {
+            base: sqlite3_file { pMethods: &METHODS },
+            journal: false,
+        };
+        let h = (&raw mut slot).cast();
+        let data = [0u8; 512];
+        let check = |call: &dyn Fn() -> i32, code| {
+            PANICKED.set(false);
+            INJECT_PANIC.set(true);
+            assert_eq!(call(), code);
+            assert!(PANICKED.get());
+        };
+        // SAFETY: live main handle and valid callback arguments throughout.
+        unsafe {
+            check(
+                &|| METHODS.xWrite.unwrap()(h, data.as_ptr().cast(), 512, 0),
+                SQLITE_IOERR_WRITE,
+            );
+            check(
+                &|| METHODS.xTruncate.unwrap()(h, 512),
+                SQLITE_IOERR_TRUNCATE,
+            );
+            check(
+                &|| METHODS.xSync.unwrap()(h, SQLITE_SYNC_NORMAL),
+                SQLITE_IOERR,
+            );
+            check(
+                &|| METHODS.xLock.unwrap()(h, SQLITE_LOCK_SHARED),
+                SQLITE_IOERR,
+            );
+        }
     }
 
     #[test]

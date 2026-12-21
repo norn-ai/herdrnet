@@ -2852,10 +2852,29 @@ fn suspended_journal_resumes_in_background_after_handoff() {
 }
 #[cfg(target_os = "linux")]
 fn check_journal_transfer(delay_release: bool, downgrade: bool, resume: Option<&str>) {
-    use serde_json::json;
     let _lock = test_lock();
     let base = unique_test_dir();
-    fs::create_dir_all(&base).unwrap();
+    run_journal_transfer(&base, delay_release, downgrade, resume);
+    assert!(
+        !base.exists(),
+        "leaked journal fixture at {}",
+        base.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn run_journal_transfer(base: &Path, delay_release: bool, downgrade: bool, resume: Option<&str>) {
+    use serde_json::json;
+    // The successor after handoff has no SpawnedHerdr guard. Cover every
+    // return and unwind, including a failed assertion while the job is stopped.
+    struct Cleanup<'a>(&'a Path);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            cleanup_test_base(self.0);
+        }
+    }
+    let _cleanup = Cleanup(base);
+    fs::create_dir_all(base).unwrap();
     let old = std::env::var_os("HERDR_TEST_FIRST_ROUND").filter(|_| downgrade);
     let fixture = downgrade && old.is_none();
     let old = if fixture {
@@ -3082,7 +3101,6 @@ fn check_journal_transfer(delay_release: bool, downgrade: bool, resume: Option<&
         reply("after-next-transfer");
         assert_eq!(wait(4)["events"][3]["event"]["text"], "after-next-transfer");
         call("server.stop", json!({}));
-        cleanup_test_base(&base);
         return;
     }
     wait_for_writer();
@@ -3117,6 +3135,7 @@ fn check_journal_transfer(delay_release: bool, downgrade: bool, resume: Option<&
                 r["result"]["agent"]["terminal_id"] == terminal
             });
         }
+        call("server.stop", json!({}));
         return;
     }
     assert_eq!(open()["log_id"], log);
@@ -3161,8 +3180,7 @@ for _ in range(2):
     }
     let state = info();
     call("server.stop", json!({}));
-    let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&base).unwrap());
-    cleanup_test_base(&base);
+    let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(base).unwrap());
     assert!(
         matches!(state["release"].as_str(), Some("confirmed" | "pending")),
         "{state}"

@@ -757,20 +757,12 @@ impl Journal {
                 if matches!(job, Work::Tick) {
                     scheduled.store(false, Ordering::Release)
                 }
-                if session.is_none() {
-                    if let Some(error) = retry.blocked(now()) {
-                        job.unavailable(error);
-                        continue;
-                    }
-                }
-                let Ok(mut snapshot) = panes.lock().map(|v| v.clone()) else {
-                    break;
-                };
-                if session.is_none() {
-                    let creating = matches!(&job,Work::Call(req,_) if matches!(req.method,Method::AgentJournalOpen(_)));
-                    let absent = root
+                let absent = session.is_none()
+                    && root
                         .symlink_metadata()
                         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                if session.is_none() {
+                    let creating = matches!(&job,Work::Call(req,_) if matches!(req.method,Method::AgentJournalOpen(_)));
                     if absent && !recovering && !creating {
                         if let Ok(mut state) = status.lock() {
                             *state = json!({"error":"journal_not_open"});
@@ -786,6 +778,16 @@ impl Journal {
                         }
                         continue;
                     }
+                    // A failed first creation has no identity to transfer.
+                    if let Some(error) = retry.blocked(now()) {
+                        job.unavailable(error);
+                        continue;
+                    }
+                }
+                let Ok(mut snapshot) = panes.lock().map(|v| v.clone()) else {
+                    break;
+                };
+                if session.is_none() {
                     let opened = if absent && recovering {
                         Err(Failure("journal_missing"))
                     } else {
@@ -2055,6 +2057,55 @@ mod fault_tests {
             app.transcripts.journal.close();
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn failed_first_create_does_not_pin_an_absent_journal_at_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("missing");
+        let root = parent.join("agent-events");
+        let open = |target| {
+            Method::AgentJournalOpen(crate::api::schema::JournalOpen {
+                target,
+                instance: "fixture".into(),
+                reader: "reader".into(),
+                session_id: "main".into(),
+                start: JournalStart::Process,
+            })
+        };
+        let (mut app, _, target) = crate::app::transcripts::tests::bound_app();
+        let now = Instant::now();
+        app.transcripts
+            .journal
+            .start_with_clock(root.clone(), move || now);
+        assert_eq!(send(&app, open(target))["error"]["code"], "retry_storage");
+        std::fs::create_dir(&parent).unwrap();
+        let (id, issue) = app.journal_fence();
+        assert_eq!(app.release_journal(), RELEASED);
+        let (next, terminal, target) = crate::app::transcripts::tests::bound_app();
+        let mut next = next.expect_journal(id, issue);
+        next.transcripts.journal.start(root.clone());
+        // Give ownership verification a real foreground process in a private PTY.
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .unwrap();
+        let mut child = pair
+            .slave
+            .spawn_command(portable_pty::CommandBuilder::new("cat"))
+            .unwrap();
+        next.terminal_runtimes
+            .get(&terminal)
+            .unwrap()
+            .test_set_child_pid(child.process_id().unwrap());
+        let reply = send(&next, open(target));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(reply["result"]["stream"]["log_id"].is_string(), "{reply}");
+        assert_eq!(
+            next.journal_fence(),
+            (Some(Store::inspect(&root).unwrap()), None)
+        );
+        next.transcripts.journal.close();
     }
 
     #[tokio::test]

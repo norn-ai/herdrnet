@@ -1475,3 +1475,10 @@ The unchanged implementation passed all five checks.
 
 The reconciliation test injects both failures at the result boundary because
 the read path detects gaps independently of the current ingest implementation.
+
+### Background settlement
+
+Using foreground status during background execution failed
+`bg_keeps_reading_the_original_owner` with exit 101. The fixture supplies
+matching reply proof and two idle polls from the unrelated foreground job.
+The original guard passed and kept the native stream readable.

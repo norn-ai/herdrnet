@@ -1796,8 +1796,12 @@ exit 0"#,
                     .unwrap();
                 // SAFETY: this isolated PTY and its job group belong to the test.
                 let rc = unsafe { libc::tcsetpgrp(0, shell.id() as i32) };
+                p.status.idle = Some(71);
+                p.status.agy.reply(u64::MAX, "Choose?");
                 fs::write(&path, lines(&rows)).unwrap();
                 poll(&mut s, &p);
+                poll(&mut s, &p);
+                assert!(s.active[&log].lane.observed.is_none());
                 let page = s.db.read(&log, "reader", None).unwrap();
                 shell.kill().unwrap();
                 shell.wait().unwrap();

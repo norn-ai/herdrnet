@@ -659,6 +659,10 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 挂起时的 `agent_suspended` 状态跨重启和交接保留。进程在前台或后台恢复后，核验进程、会话和文件归属，再继续读取原日志。前台恢复后，匹配的权限请求可在下一次采样前到达。请复用原 `instance` 和读者。同一进程和会话另用新实例打开会返回 `instance_conflict`，防止重复发布。
 
+`agent.events` 的 `result.stream.recovery` 与 `paused` 同级，`journal.streams[]` 返回相同字段。`null` 表示未暂停，`next_turn` 允许用新输入解除隔离，`retry` 表示等下一次采样，`new_binding` 需要重新绑定或人工处理。仍需通过正常提交检查。遇到 `handoff_interrupted` 或 `release_unconfirmed` 时，逐流检查布尔值 `continuity_verified`。活跃流核验归属和检查点后可独立继续读取。缺口仍需核对。加载完成且各流核验通过后，`journal.transfer` 变为 `recovered`。即使读取页暂停也要处理终止事件。
+
+存活期间绑定改变会以唯一的 `exited` 关闭旧流，携带 `reason="binding_changed"`、`drain_complete=false` 和 `gap_from_byte`，进程可能仍在运行。文件增长会在当前检查周期内重新核验归属。热交接清单的 `panes[].terminal_id` 保留原 PTY 的 `agent.get` 返回值 `result.agent.terminal_id`。冷恢复或更换 PTY 时分配新 ID。
+
 `agent.events` 即使返回空页，也包含 `result.stream.paused`。它是字符串或 `null`，与 `journal.streams[].paused` 使用同一次采样，包括 `waiting_for_clean_turn`、`invalid_record`、`oversized_record` 和 `session_mismatch`。单次请求的 `journal_gap` 或 `source_conflict` 不会设置全局 `journal.error`。持久流中的 Codex 轮次被隔离时，只发一次 `turn.ended`，带 `reason="unconfirmed"`、`evidence="isolated"` 和该轮的 `inputs`。尚无会话记录读取器时退出，`source_id=["exit",session]`，事件没有 `session_id`，带 `drain_complete=false` 和 `gap_from_byte`。
 
 重启后，仍处于隔离状态的读取器报告 `waiting_for_clean_turn`，直到出现新的有效输入。诊断详情不会持久化。

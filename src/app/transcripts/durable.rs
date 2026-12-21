@@ -168,6 +168,21 @@ impl Lane {
         let before = reader.offset;
         let changed = self.scan.verified_end != Some(end) || self.scan.contested;
         reader.decisions = Some(Vec::new());
+        // A growing log needs a fresh writer check even within the same
+        // conflict sweep. A process may exit before the next sweep.
+        // Keep partial records deferred until their newline or the next sweep.
+        if self.scan.checked_round == Some(sweep.round)
+            && self.scan.verified_end != Some(end)
+            && end > 0
+        {
+            use std::os::unix::fs::FileExt;
+            let mut last = [0];
+            file.read_exact_at(&mut last, end - 1)
+                .map_err(|_| Failure("read_failed"))?;
+            if last[0] == b'\n' {
+                self.scan.checked_round = None;
+            }
+        }
         self.scan
             .read_verified(b, owner, (file, end), held, false, sweep);
         if self.scan.deferred {
@@ -261,7 +276,6 @@ impl Lane {
         self.persist(db, log, b)
     }
     fn retire(&mut self, db: &mut Store, log: &str, b: &Binding, sweep: &Sweep) -> Result<()> {
-        let mut exit = None;
         if let (Some(file), Some(owner), Some(reader)) =
             (&self.scan.file, self.scan.owner, &mut self.scan.reader)
         {
@@ -331,22 +345,35 @@ impl Lane {
             self.closed = true;
             return self.persist(db, log, b);
         }
+        self.close_unread(db, log, b, "ownership_unverified")
+    }
+    fn close_unread(
+        &mut self,
+        db: &mut Store,
+        log: &str,
+        b: &Binding,
+        reason: &'static str,
+    ) -> Result<()> {
+        let mut exit = None;
         if let Some(reader) = self.scan.reader.as_mut() {
             let mut batch = Vec::new();
             reader.flush_verified(|r| batch.extend(facts(b, r)));
-            reader.exit(Some("ownership_unverified"));
+            reader.exit(Some(reason));
             batch.extend(facts(b, reader));
             exit = Some(batch);
         }
         let mut facts = exit.unwrap_or_else(|| {
             vec![Fact::new(
                 json!(["exit", b.session]),
-                crate::transcript::exit_event(None, Some("ownership_unverified")),
+                crate::transcript::exit_event(None, Some(reason)),
             )]
         });
         let gap = self.saved["position"].as_u64().unwrap_or(0);
         if let Some(fact) = facts.last_mut() {
             fact.event["gap_from_byte"] = json!(gap);
+            if reason == "binding_changed" {
+                fact.event["reason"] = json!(reason);
+            }
         }
         let mut state = self.saved.clone();
         if self.rev == 0 && state.is_null() {
@@ -358,6 +385,9 @@ impl Lane {
             .insert("closed".into(), json!(true));
         state["gap_from_byte"] = json!(gap);
         state["reader"] = Value::Null;
+        if reason == "binding_changed" {
+            state["binding_changed"] = json!(true);
+        }
         db.save(log, self.rev, &state, &facts)?;
         self.closed = true;
         Ok(())

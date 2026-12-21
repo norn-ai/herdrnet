@@ -663,6 +663,10 @@ Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世�
 
 停止中の `agent_suspended` は再起動や引き継ぎをまたいで保持されます。前景でも背景でも、再開後にプロセス、セッション、ファイルを検証して同じログを読み続けます。前景に戻った直後は次のポーリング前でも一致する権限要求を受け付けます。元の `instance` とリーダーを再利用してください。重複配信を防ぐため、同じプロセスとセッションを別のインスタンスで開くと `instance_conflict` が返ります。
 
+`agent.events` は `result.stream.paused` と並べて `recovery` を返します。`journal.streams[]` も同じです。`null` は停止なし、`next_turn` は新しい入力で隔離解除、`retry` は次の確認まで待機、`new_binding` は再登録または手動確認を示します。通常の送信条件も適用されます。`handoff_interrupted` または `release_unconfirmed` の場合は各ストリームの真偽値 `continuity_verified` を確認してください。所有者とチェックポイントの検証後に個別に読み取りを再開できます。欠落は照合が必要です。読み込みが完了し全件が検証されると `journal.transfer` は `recovered` になります。停止中でも終了イベントを処理してください。
+
+実行中に紐付けが変わると、旧ログは `reason="binding_changed"`、`drain_complete=false`、`gap_from_byte` を持つ一度の `exited` で終了します。プロセスは生存している場合があります。追記時は同じ確認周期内でも所有者を再検証します。ライブ引き継ぎではマニフェストの `panes[].terminal_id` により同一 PTY の `agent.get` の `result.agent.terminal_id` を維持します。コールド復元や新しい PTY では新しい ID を割り当てます。
+
 `agent.events` は空のページでも `result.stream.paused` を返します。この文字列または `null` は `journal.streams[].paused` と同じ観測値で、`waiting_for_clean_turn`、`invalid_record`、`oversized_record`、`session_mismatch` も含みます。個別の要求の `journal_gap` や `source_conflict` は全体の `journal.error` に反映されません。永続ログで Codex の進行中のターンを隔離すると、`reason="unconfirmed"`、`evidence="isolated"` とその `inputs` を持つ `turn.ended` が一度だけ発行されます。読み取り開始前の終了は `source_id=["exit",session]` で、イベントに `session_id` はなく、`drain_complete=false` と `gap_from_byte` を含みます。
 
 再起動後も隔離中のリーダーは新しい有効な入力まで `waiting_for_clean_turn` を報告します。診断の詳細は保存されません。

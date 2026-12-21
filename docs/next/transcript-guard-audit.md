@@ -1335,3 +1335,15 @@ The first 14 repeat the callback checks above. All failures were assertions
 The server process test sends Python requests through a private API socket after
 transfer. A separate socket test closes the dispatch channel to force
 `server_unavailable` deterministically and checks the pending outbox.
+
+### Per-stream recovery and handoff identity
+
+Five independent omissions failed their controls on Linux. Removing the
+page recovery category failed `read_reports_the_last_sample_even_without_events`.
+Skipping the per-log confirmation and skipping the transition to recovered
+each failed `interrupted_transfer_verifies_each_stream`. Dropping the exit
+reason failed `binding_change_closes_old_stream_once`. Keeping a growing
+complete record deferred failed `slash_exit_and_pane_close_drain_before_binding_changes`.
+Partial records still exercise L18. Restoring a freshly allocated terminal
+ID reproduced a mismatch in `live_handoff_reopens_owned_journal_before_resuming_the_same_turn`
+on the original code.

@@ -2151,6 +2151,7 @@ impl PaneRuntime {
             input_state: self.input_state(),
             terminal_title: self.terminal_title(),
             initial_history_ansi: None,
+            terminal_id: None,
             remote_answers: false,
             conversation_epoch: None,
         }
@@ -2363,6 +2364,7 @@ impl PaneRuntime {
             input_state,
             terminal_title,
             initial_history_ansi,
+            terminal_id: _,
             remote_answers: _,
             conversation_epoch: _,
         } = state;

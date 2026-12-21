@@ -579,6 +579,12 @@ fn restore_tab(
         let epoch = imported_runtime
             .as_ref()
             .and_then(|r| r.state.conversation_epoch);
+        #[cfg(unix)]
+        let imported_terminal = imported_runtime
+            .as_ref()
+            .and_then(|r| r.state.terminal_id.clone());
+        #[cfg(not(unix))]
+        let imported_terminal: Option<TerminalId> = None;
         let handoff_remote_answers = imported_runtime
             .as_ref()
             .is_some_and(crate::handoff_runtime::ImportedHandoffRuntime::remote_answers);
@@ -682,7 +688,7 @@ fn restore_tab(
 
         match runtime_result {
             Ok(runtime) => {
-                let terminal_id = TerminalId::alloc();
+                let terminal_id = imported_terminal.unwrap_or_else(TerminalId::alloc);
                 let mut terminal = TerminalState::new(terminal_id.clone(), cwd.clone());
                 if was_imported {
                     if let Some(argv) = saved_launch_argv {

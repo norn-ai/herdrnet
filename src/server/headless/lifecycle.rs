@@ -89,6 +89,7 @@ impl HeadlessServer {
             let terminal = self.app.state.terminals.get(terminal_id);
             let has_agent_session =
                 terminal.is_some_and(|terminal| terminal.persisted_agent_session.is_some());
+            handoff_runtime.terminal_id = Some(terminal_id.clone());
             handoff_runtime.conversation_epoch = terminal
                 .filter(|t| !t.imported_without_epoch)
                 .map(|t| t.conversation_epoch);

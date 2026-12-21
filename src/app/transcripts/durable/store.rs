@@ -438,6 +438,12 @@ impl Store {
             .execute("INSERT OR REPLACE INTO transfer VALUES(1,'released')", [])?;
         Ok(())
     }
+    pub fn finish_recovery(&self) -> Result<()> {
+        self.check_file()?;
+        self.conn
+            .execute("DELETE FROM transfer WHERE state='interrupted'", [])?;
+        Ok(())
+    }
     pub fn claim_transfer(&self, expected: bool) -> Result<Option<&'static str>> {
         self.check_file()?;
         let marker: Option<String> = self
@@ -703,6 +709,12 @@ impl Store {
             positions.push(high);
         }
         if let Some((rev, state)) = checkpoint {
+            if state["binding_changed"] == true {
+                tx.execute(
+                    "UPDATE streams SET fault='binding_changed' WHERE log=?",
+                    [log],
+                )?;
+            }
             if state["closed"] == true {
                 tx.execute("DELETE FROM claude_ids WHERE log=?", [log])?;
             } else if !ids.is_empty() {

@@ -2892,6 +2892,8 @@ fn check_journal_transfer(delay_release: bool, downgrade: bool) {
     let open = || {
         call("agent.events.open",json!({"target":pane,"instance":"fixture","session_id":"main","reader":"a","start":"process"}))["stream"].clone()
     };
+    let terminal = agent_info(&api, pane_id)["terminal_id"].clone();
+    assert!(terminal.is_string());
     let registered = open();
     assert_eq!(
         registered["binding"]["boot"],
@@ -3031,6 +3033,7 @@ fn check_journal_transfer(delay_release: bool, downgrade: bool) {
     }
     wait_for_writer();
     let page = wait(1);
+    assert_eq!(agent_info(&api, pane_id)["terminal_id"], terminal);
     assert_eq!(page["events"][0]["seq"], 1);
     assert_eq!(info()["journal_id"], identity);
     assert_eq!(open()["log_id"], log);

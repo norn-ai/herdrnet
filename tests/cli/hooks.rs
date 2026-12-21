@@ -569,6 +569,7 @@ impl AntigravityHook {
                 .arg(format!("ulimit -v {kib} && exec bash \"$0\" \"$1\""));
         }
         command
+            .env("HOME", &base)
             .arg(hook_path)
             .arg(self.action)
             .env("HERDR_ENV", "1")
@@ -577,6 +578,9 @@ impl AntigravityHook {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        assert!(command
+            .get_envs()
+            .any(|(k, v)| k == "HOME" && v == Some(base.as_os_str())));
         for (key, value) in &self.envs {
             command.env(key, value);
         }
@@ -1471,6 +1475,7 @@ impl PermissionHook {
         let hook_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(self.asset_path);
         let mut command = Command::new("bash");
         command
+            .env("HOME", &base)
             .arg(hook_path)
             .arg("permission")
             .env("HERDR_ENV", "1")
@@ -1482,6 +1487,9 @@ impl PermissionHook {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        assert!(command
+            .get_envs()
+            .any(|(k, v)| k == "HOME" && v == Some(base.as_os_str())));
         for (key, value) in &self.envs {
             command.env(key, value);
         }

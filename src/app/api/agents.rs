@@ -468,16 +468,25 @@ impl App {
                 if let Some(child) = self
                     .lookup_runtime_sender(target.ws_idx, target.pane_id)
                     .and_then(|rt| rt.child_pid())
-                    .filter(|child| self.journal_tracks(*child))
                 {
-                    self.reserve_prompt(crate::events::ReservedPrompt {
-                        id: request.id,
-                        params,
-                        child,
-                        terminal: target.terminal_id,
-                        reply: respond_to,
-                    });
-                    return true;
+                    let Some(tracked) = self.journal_tracks(child) else {
+                        let _ = respond_to.send(encode_error(
+                            request.id,
+                            "agent_busy",
+                            "journal registrations are being restored",
+                        ));
+                        return true;
+                    };
+                    if tracked {
+                        self.reserve_prompt(crate::events::ReservedPrompt {
+                            id: request.id,
+                            params,
+                            child,
+                            terminal: target.terminal_id,
+                            reply: respond_to,
+                        });
+                        return true;
+                    }
                 }
             }
         }
@@ -499,12 +508,19 @@ impl App {
                     .lookup_runtime_sender(t.ws_idx, t.pane_id)
                     .and_then(|rt| rt.child_pid())
                     == Some(p.child)
-        }) || !self.journal_tracks(p.child)
-        {
+        }) {
             let _ = p.reply.send(encode_error(
                 p.id,
                 "instance_mismatch",
                 "target changed while reserving prompt",
+            ));
+            return;
+        }
+        if self.journal_tracks(p.child) != Some(true) {
+            let _ = p.reply.send(encode_error(
+                p.id,
+                "agent_busy",
+                "journal registration changed",
             ));
             return;
         }

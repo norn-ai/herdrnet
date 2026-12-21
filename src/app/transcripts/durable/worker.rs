@@ -287,6 +287,7 @@ fn reconcile_result(result: Result<Value>) -> Result<()> {
     }
 }
 struct Session {
+    awaiting_sample: bool,
     recovered: std::collections::HashSet<String>,
     db: Store,
     active: HashMap<String, Active>,
@@ -303,6 +304,7 @@ impl Session {
     }
     fn resume(db: Store, expected: bool) -> Result<Self> {
         let mut s = Self {
+            awaiting_sample: true,
             recovered: Default::default(),
             retirements: db.retirements()?,
             db,
@@ -405,7 +407,13 @@ impl Session {
                     .as_str()
                     .ok_or(Failure("journal_invalid"))?
                     .to_string();
-                self.load(&log, binding)?;
+                // register already committed. If loading fails, another full
+                // pass must account for this registration before a negative
+                // lookup can authorize an unmarked prompt.
+                if let Err(e) = self.load(&log, binding) {
+                    self.next = Some(String::new());
+                    return Err(e);
+                }
                 let active = self.active.get_mut(&log).ok_or(Failure("unknown_log"))?;
                 if identity.start == JournalStart::Takeover && active.lane.rev == 0 {
                     active.lane.takeover(
@@ -661,6 +669,7 @@ impl Session {
         };
         let more = blocked.len() > 64;
         blocked.truncate(64);
+        self.awaiting_sample = false;
         json!({"version":1,"streams":states,"error":error,"journal_id":self.db.id().ok(),"transfer":self.transfer,"loading":self.next.is_some(),"recent_retirements":self.retirements,"blocked_readers":blocked,"more_blocked_readers":more})
     }
 }
@@ -775,10 +784,18 @@ enum Work {
     Tick,
     Call(Box<Request>, Reply),
 }
+fn prompt_busy(reply: Reply, id: String) {
+    let _ = reply.send(encode_error(
+        id,
+        "agent_busy",
+        "journal cannot reserve a prompt",
+    ));
+}
+
 impl Work {
     fn unavailable(self, error: Failure) {
         match self {
-            Work::Reserve(p, _) => respond(p.reply, p.id, Err(error)),
+            Work::Reserve(p, _) => prompt_busy(p.reply, p.id),
             Work::Call(req, reply) => respond(reply, req.id, Err(error)),
             Work::Fence(tx) => {
                 let _ = tx.send(Err(error));
@@ -787,6 +804,26 @@ impl Work {
         }
     }
 }
+// An empty set is authoritative only after the worker has ruled out
+// an existing journal or finished restoring the open registrations.
+#[derive(Default)]
+struct PromptTargets {
+    checking: bool,
+    children: std::collections::HashSet<u32>,
+}
+
+impl PromptTargets {
+    fn lookup(&self, child: u32) -> Option<bool> {
+        if self.children.contains(&child) {
+            Some(true)
+        } else if self.checking {
+            None
+        } else {
+            Some(false)
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::app::transcripts) struct Journal {
     tx: Option<mpsc::SyncSender<Work>>,
@@ -796,7 +833,7 @@ pub(in crate::app::transcripts) struct Journal {
     transfer_error: Option<String>,
     notice: Arc<std::sync::OnceLock<&'static str>>,
     panes: Arc<Mutex<Panes>>,
-    tracked: Arc<Mutex<std::collections::HashSet<u32>>>,
+    tracked: Arc<Mutex<PromptTargets>>,
     status: Arc<Mutex<Value>>,
     scheduled: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
@@ -931,14 +968,23 @@ impl Journal {
         let panes = self.panes.clone();
         let status = self.status.clone();
         let tracked = self.tracked.clone();
+        // Set this on the app thread, before a prompt can race worker startup.
+        *tracked.lock().unwrap() = PromptTargets {
+            checking: true,
+            ..Default::default()
+        };
         let scheduled = self.scheduled.clone();
         let notice = self.notice.clone();
         let active = self.active.clone();
         let run = move || {
             let mut session = None;
             let mut retry = OpenRetry::default();
-            let existing = recovering || root.symlink_metadata().is_ok();
+            let existing = recovering
+                || !root
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
             if !existing {
+                tracked.lock().unwrap().checking = false;
                 if let Ok(mut state) = status.lock() {
                     *state = json!({"error":"journal_not_open"});
                 }
@@ -987,9 +1033,7 @@ impl Journal {
                             *state = json!({"error":"journal_not_open"});
                         }
                         match job {
-                            Work::Reserve(p, _) => {
-                                respond(p.reply, p.id, Err(Failure("journal_missing")))
-                            }
+                            Work::Reserve(p, _) => prompt_busy(p.reply, p.id),
                             Work::Call(req, reply) => {
                                 respond(reply, req.id, Err(Failure("journal_missing")))
                             }
@@ -1019,7 +1063,8 @@ impl Journal {
                             .and_then(|()| Self::open_checked(&root, expected.as_deref(), &known))
                     };
                     match opened {
-                        Ok(s) => {
+                        Ok(mut s) => {
+                            s.awaiting_sample = existing || !s.active.is_empty();
                             if let Ok(mut state) = status.lock() {
                                 *state = json!({"version":1,"journal_id":known.get(),"transfer":s.transfer,"recent_retirements":s.retirements});
                             }
@@ -1050,11 +1095,20 @@ impl Journal {
                     let children = s
                         .active
                         .values()
-                        .filter(|a| !a.lane.closed)
+                        .filter(|a| {
+                            !a.lane.closed || a.error.is_some() && a.lane.saved["closed"] != true
+                        })
                         .map(|a| a.identity.child)
                         .collect();
                     if let Ok(mut tracked) = tracked.lock() {
-                        *tracked = children;
+                        *tracked = PromptTargets {
+                            checking: s.awaiting_sample || s.next.is_some(),
+                            children: if !s.awaiting_sample {
+                                children
+                            } else {
+                                Default::default()
+                            },
+                        };
                     }
                 };
                 match job {
@@ -1068,10 +1122,10 @@ impl Journal {
                                     .try_send(crate::events::AppEvent::ReservedPrompt(p, token))
                                     .is_err()
                                 {
-                                    respond(reply, id, Err(Failure("journal_busy")));
+                                    prompt_busy(reply, id);
                                 }
                             }
-                            Err(e) => respond(p.reply, p.id, Err(e)),
+                            Err(_) => prompt_busy(p.reply, p.id),
                         }
                     }
                     Work::Notice(_) => continue,
@@ -1092,6 +1146,9 @@ impl Journal {
                             method,
                             Method::AgentJournalOpen(_) | Method::AgentJournalClose(_)
                         );
+                        if opening {
+                            tracked.lock().unwrap().checking = true;
+                        }
                         let retiring = matches!(method, Method::AgentJournalRetireReader(_));
                         let Ok(result) =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1101,7 +1158,7 @@ impl Journal {
                             respond(reply, id, Err(Failure("journal_failed")));
                             break;
                         };
-                        if opening && result.is_ok() {
+                        if opening {
                             publish_targets(s);
                         }
                         if let Ok(mut status) = status.lock() {
@@ -1172,6 +1229,7 @@ impl App {
     pub(crate) fn expect_journal(mut self, id: Option<String>, issue: Option<String>) -> Self {
         let j = &mut self.transcripts.journal;
         if id.is_some() || issue.is_some() {
+            j.tracked.lock().unwrap().checking = true;
             if let Ok(mut state) = j.status.lock() {
                 *state =
                     json!({"error":issue.as_deref().unwrap_or("journal_checking"),"journal_id":id});
@@ -1184,20 +1242,21 @@ impl App {
     pub(crate) fn reserve_prompt(&self, p: crate::events::ReservedPrompt) {
         let reply = p.reply.clone();
         let id = p.id.clone();
-        if let Err(e) = self
+        if self
             .transcripts
             .journal
             .submit(Work::Reserve(Box::new(p), self.event_tx.clone()))
+            .is_err()
         {
-            respond(reply, id, Err(e));
+            prompt_busy(reply, id);
         }
     }
-    pub(crate) fn journal_tracks(&self, child: u32) -> bool {
-        self.transcripts
-            .journal
-            .tracked
-            .lock()
-            .is_ok_and(|s| s.contains(&child))
+    pub(crate) fn journal_tracks(&self, child: u32) -> Option<bool> {
+        let journal = &self.transcripts.journal;
+        if journal.handle.as_ref().is_some_and(|h| h.is_finished()) {
+            return None;
+        }
+        journal.tracked.lock().ok()?.lookup(child)
     }
     pub(crate) fn start_journal(&mut self) {
         self.transcripts
@@ -3645,6 +3704,91 @@ mod fault_tests {
 
 #[cfg(test)]
 mod recovery_tests {
+    #[tokio::test]
+    async fn restored_prompt_waits_for_registration_before_first_sample() {
+        let Some(home) = crate::app::transcripts::tests::isolated_home() else {
+            return;
+        };
+        let script = home.join("codex");
+        fs::write(&script, "echo ready; read -r line\n").unwrap();
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .unwrap();
+        let mut cmd = portable_pty::CommandBuilder::new("/bin/sh");
+        cmd.arg(&script);
+        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        let mut ready = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(pair.master.try_clone_reader().unwrap()),
+            &mut ready,
+        )
+        .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let pid = child.process_id().unwrap();
+        for handoff in [true, false] {
+            let (mut app, id, target) = crate::app::transcripts::tests::bound_app();
+            let (runtime, mut bytes) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+            runtime.test_set_child_pid(pid);
+            app.terminal_runtimes.insert(id.clone(), runtime);
+            let root = home.join(if handoff { "transfer" } else { "restart" });
+            let mut db = Store::open(&root).unwrap();
+            let identity = Identity::capture(
+                &app.sample_panes()[&id.to_string()],
+                "main",
+                JournalStart::Process,
+            )
+            .unwrap();
+            db.register("instance", "reader", &json!(identity)).unwrap();
+            assert_eq!(db.reserve_prompt("earlier").unwrap(), "0000000001");
+            if handoff {
+                db.mark_transfer().unwrap();
+                app = app.expect_journal(Some(db.id().unwrap()), None);
+            }
+            drop(db);
+            app.transcripts.journal.start(root);
+            // Fence opens the database synchronously without submitting a Tick.
+            app.transcripts.journal.wait_for_open().unwrap().unwrap();
+            let prompt = |app: &mut App| {
+                let (tx, rx) = mpsc::channel();
+                let req = serde_json::from_value(json!({
+                    "id":"retry", "method":"agent.prompt",
+                    "params":{"target":target,"text":"new input"}
+                }))
+                .unwrap();
+                assert!(app.handle_deferred_agent_api_request(req, tx));
+                rx
+            };
+            let reply = prompt(&mut app);
+            let response =
+                serde_json::from_str::<Value>(&reply.recv_timeout(Duration::from_secs(3)).unwrap())
+                    .unwrap();
+            assert_eq!(response["error"]["code"], "agent_busy", "{response}");
+            assert!(bytes.try_recv().is_err());
+            app.poll_journal();
+            app.transcripts
+                .journal
+                .fence(Duration::from_secs(5))
+                .unwrap();
+            let reply = prompt(&mut app);
+            app.transcripts
+                .journal
+                .fence(Duration::from_secs(5))
+                .unwrap();
+            let event = app.event_rx.try_recv().unwrap();
+            app.handle_internal_event(event);
+            let result = reply.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(result.contains("agent_prompted"), "{result}");
+            let text = bytes.try_recv().unwrap();
+            assert!(
+                String::from_utf8_lossy(&text).contains("[h:0000000002] new input"),
+                "{text:?}"
+            );
+            app.transcripts.journal.close();
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
     use super::*;
     use std::fs;
     fn identity() -> Value {

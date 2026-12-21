@@ -866,6 +866,8 @@ mod tests {
         File::create_new(dir.path().join("rollback")).unwrap();
         let journal = File::open(dir.path().join("rollback")).unwrap();
         assert_eq!(validate(&main, &journal, Some(&expected)), Ok(()));
+        // xSectorSize is a constant 4096, identical to its panic fallback.
+        // This read-only validation path does not exercise journal creation.
         for name in ["close", "control", "device"] {
             TARGET.set(name);
             let result = validate(&main, &journal, Some(&expected));

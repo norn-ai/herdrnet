@@ -1347,3 +1347,19 @@ complete record deferred failed `slash_exit_and_pane_close_drain_before_binding_
 Partial records still exercise L18. Restoring a freshly allocated terminal
 ID reproduced a mismatch in `live_handoff_reopens_owned_journal_before_resuming_the_same_turn`
 on the original code.
+
+### Journal admission and delivery regression checks
+
+Each of these five independent deletions failed its named test with exit 101.
+The unchanged implementation passed all five checks.
+
+| Removed behavior | Detecting test |
+| --- | --- |
+| Reserve the second slot before isolating a pending Codex reply at a gap | `gap_waits_for_two_free_codex_slots` |
+| Set the active stream error on conflicting ingest | `conflicting_ingest_pauses_only_its_own_stream` |
+| Contain `source_conflict` during reconciliation | `reconciliation_contains_stream_errors` |
+| Contain `journal_gap` during reconciliation | `reconciliation_contains_stream_errors` |
+| Classify `server_unavailable` separately for the full receipt budget | `python_outbox_survives_unavailable_api_dispatch` |
+
+The reconciliation test injects both failures at the result boundary because
+the read path detects gaps independently of the current ingest implementation.

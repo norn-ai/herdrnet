@@ -232,6 +232,12 @@ fn recovery(reason: &str) -> &'static str {
         other => crate::transcript::recovery(other),
     }
 }
+fn reconcile_result(result: Result<Value>) -> Result<()> {
+    match result {
+        Ok(_) | Err(Failure("source_conflict" | "journal_gap")) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
 struct Session {
     recovered: std::collections::HashSet<String>,
     db: Store,
@@ -369,7 +375,7 @@ impl Session {
                 let mut page = self.db.read(&p.log_id, &p.reader, p.after_seq)?;
                 if page["paused"].is_null() {
                     if self.next.is_some() && !self.active.contains_key(&p.log_id) {
-                        self.load(&p.log_id,self.db.binding(&p.log_id)?)?;
+                        self.load(&p.log_id, self.db.binding(&p.log_id)?)?;
                     }
                     page["paused"] = json!(self.active.get(&p.log_id).and_then(|a| a.reported));
                 }
@@ -468,10 +474,7 @@ impl Session {
                 request_id: event["request_id"].as_u64(),
                 action: JournalAction::RequestOpen,
             };
-            match self.api(Method::AgentIngest(request), panes) {
-                Ok(_) | Err(Failure("source_conflict" | "journal_gap")) => {}
-                Err(e) => return Err(e),
-            }
+            reconcile_result(self.api(Method::AgentIngest(request), panes))?;
         }
         Ok(())
     }
@@ -1501,6 +1504,20 @@ exit 0"#,
     fn first_read_waits_for_worker_sample() {
         resumption("unsampled");
     }
+    #[test]
+    fn reconciliation_contains_stream_errors() {
+        for code in ["source_conflict", "journal_gap"] {
+            assert_eq!(reconcile_result(Err(Failure(code))), Ok(()), "{code}");
+        }
+        assert_eq!(
+            reconcile_result(Err(Failure("retry_storage"))),
+            Err(Failure("retry_storage"))
+        );
+    }
+    #[test]
+    fn conflicting_ingest_pauses_only_its_own_stream() {
+        resumption("conflict");
+    }
     fn resumption(mode: &str) {
         platform::AgyHelp::with_foreground_agy(std::thread::current().name().unwrap(), || {
             let home = std::env::home_dir().unwrap();
@@ -1546,6 +1563,24 @@ exit 0"#,
                 return;
             }
             poll(&mut s, &p);
+            if mode == "conflict" {
+                for id in [11, 12] {
+                    p.waiting.insert(id, Arc::new(AtomicBool::new(true)));
+                }
+                let panes = Panes::from([("pane".into(), p)]);
+                let ask = |id: u64| {
+                    method(
+                        "agent.ingest",
+                        json!({"log_id":log,"session_id":"main","turn_id":"t","id":"ask","action":"request_open","version":1,"request_id":id}),
+                    )
+                };
+                s.api(ask(11), &panes).unwrap();
+                assert_eq!(s.api(ask(12), &panes), Err(Failure("source_conflict")));
+                assert_eq!(s.active[&log].error, Some("source_conflict"));
+                assert_eq!(s.reconcile_requests(&panes), Ok(()));
+                assert!(s.poll(&panes)["error"].is_null());
+                return;
+            }
             if matches!(mode, "fault" | "close") {
                 let panes = Panes::from([("pane".into(), p.clone())]);
                 fs::write(&path, lines(&rows[..3])).unwrap();

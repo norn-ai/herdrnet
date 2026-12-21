@@ -2072,6 +2072,15 @@ fn live_handoff_hands_out_agent_seqs_above_those_of_the_previous_server() {
 
 #[test]
 fn live_handoff_reports_restored_agents_above_their_state_change_seq_without_ending_a_turn() {
+    restored_agents(false);
+}
+
+#[test]
+fn live_handoff_waits_for_a_busy_alternate_screen_to_redraw() {
+    restored_agents(true);
+}
+
+fn restored_agents(alternate: bool) {
     let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
@@ -2119,7 +2128,11 @@ fn live_handoff_reports_restored_agents_above_their_state_change_seq_without_end
         (
             &busy,
             "busy",
-            "read -r line && echo Working... && read -r line",
+            if alternate {
+                "read -r line && printf '\\033[?1049hWorking...\\n' && read -r line"
+            } else {
+                "read -r line && echo Working... && read -r line"
+            },
         ),
     ] {
         let path = pi_fixture_path(&base, name);
@@ -2182,6 +2195,11 @@ fn live_handoff_reports_restored_agents_above_their_state_change_seq_without_end
     drop(spawned);
     wait_for_api(&api_socket, Duration::from_secs(10));
 
+    // The alternate screen is absent after import. A real CLI can defer
+    // SIGWINCH handling while a foreground tool runs.
+    if alternate {
+        thread::sleep(Duration::from_secs(5));
+    }
     // A client waits for idle and a state change seq above the one it
     // recorded. Each agent must never report a seq below the one it had,
     // the idle agent must end up idle above it, and the busy agent must not
@@ -2203,7 +2221,10 @@ fn live_handoff_reports_restored_agents_above_their_state_change_seq_without_end
             !(busy_agent["agent_status"] == "idle" && busy_seq > busy_input),
             "the busy agent looks done: {busy_agent}"
         );
-        if idle_agent["agent_status"] == "idle" && busy_agent["agent_status"] == "working" {
+        if idle_agent["agent_status"] == "idle"
+            && (busy_agent["agent_status"] == "working"
+                || alternate && busy_agent["agent_status"] != "idle")
+        {
             break;
         }
         assert!(
@@ -2852,10 +2873,29 @@ fn suspended_journal_resumes_in_background_after_handoff() {
 }
 #[cfg(target_os = "linux")]
 fn check_journal_transfer(delay_release: bool, downgrade: bool, resume: Option<&str>) {
-    use serde_json::json;
     let _lock = test_lock();
     let base = unique_test_dir();
-    fs::create_dir_all(&base).unwrap();
+    run_journal_transfer(&base, delay_release, downgrade, resume);
+    assert!(
+        !base.exists(),
+        "leaked journal fixture at {}",
+        base.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn run_journal_transfer(base: &Path, delay_release: bool, downgrade: bool, resume: Option<&str>) {
+    use serde_json::json;
+    // The successor after handoff has no SpawnedHerdr guard. Cover every
+    // return and unwind, including a failed assertion while the job is stopped.
+    struct Cleanup<'a>(&'a Path);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            cleanup_test_base(self.0);
+        }
+    }
+    let _cleanup = Cleanup(base);
+    fs::create_dir_all(base).unwrap();
     let old = std::env::var_os("HERDR_TEST_FIRST_ROUND").filter(|_| downgrade);
     let fixture = downgrade && old.is_none();
     let old = if fixture {
@@ -3082,7 +3122,6 @@ fn check_journal_transfer(delay_release: bool, downgrade: bool, resume: Option<&
         reply("after-next-transfer");
         assert_eq!(wait(4)["events"][3]["event"]["text"], "after-next-transfer");
         call("server.stop", json!({}));
-        cleanup_test_base(&base);
         return;
     }
     wait_for_writer();
@@ -3102,10 +3141,7 @@ fn check_journal_transfer(delay_release: bool, downgrade: bool, resume: Option<&
             wait_for_agent(&api, pane_id, "resumed Codex", |r| {
                 r["result"]["agent"]["agent"] == "codex"
             });
-            call(
-                "pane.report_agent_session",
-                json!({"pane_id":pane,"agent":"codex","source":"herdr:codex","seq":4,"agent_session_id":"main","session_start_source":"startup"}),
-            );
+            // fg does not run SessionStart again.
         }
         reply("second");
         let page = wait(2);
@@ -3117,6 +3153,7 @@ fn check_journal_transfer(delay_release: bool, downgrade: bool, resume: Option<&
                 r["result"]["agent"]["terminal_id"] == terminal
             });
         }
+        call("server.stop", json!({}));
         return;
     }
     assert_eq!(open()["log_id"], log);
@@ -3204,8 +3241,7 @@ for _ in range(2):
     }
     let state = info();
     call("server.stop", json!({}));
-    let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&base).unwrap());
-    cleanup_test_base(&base);
+    let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(base).unwrap());
     assert!(
         matches!(state["release"].as_str(), Some("confirmed" | "pending")),
         "{state}"
@@ -3376,4 +3412,160 @@ fn check_degraded_handoff(error: &str, wal: bool) {
     );
     assert_eq!(state["handoff_error"], error, "{state}");
     assert!(state["journal_id"].is_null());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn official_requests_follow_the_journal_and_waiting_socket() {
+    use serde_json::json;
+    use std::process::{Command, Stdio};
+    let _lock = test_lock();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            cleanup_test_base(&self.0);
+        }
+    }
+    for cli in ["codex", "claude"] {
+        let base = unique_test_dir();
+        let _cleanup = Cleanup(base.clone());
+        let runtime = base.join("runtime");
+        let api = runtime.join("herdr.sock");
+        let transcript = base.join(if cli == "codex" {
+            ".codex/sessions/2099/01/01/rollout-fixture-main.jsonl"
+        } else {
+            ".claude/projects/-fixture/main.jsonl"
+        });
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::create_dir_all(base.join(".claude/sessions")).unwrap();
+        fs::write(&transcript,if cli=="codex" {concat!(r#"{"type":"session_meta","payload":{"id":"main","session_id":"main","source":"cli","thread_source":"user","originator":"codex-tui","cli_version":"0.177.4"}}"#,"\n")}else{""}).unwrap();
+        let server = spawn_server_with_env(
+            &base.join("config"),
+            &runtime,
+            &api,
+            &[
+                ("HOME", base.to_str().unwrap()),
+                ("XDG_STATE_HOME", base.to_str().unwrap()),
+            ],
+        );
+        wait_for_socket(&api, Duration::from_secs(10));
+        register_runtime_dir(&runtime);
+        let call = |method: &str, params: serde_json::Value| {
+            let v = request(&api, json!({"id":"test","method":method,"params":params}));
+            assert!(v.get("error").is_none(), "{method} {v}");
+            v["result"].clone()
+        };
+        let pane = call("workspace.create", json!({"cwd":base,"focus":true}))["root_pane"]
+            ["pane_id"]
+            .clone();
+        let target = pane.as_str().unwrap();
+        let fixture = base.join(cli);
+        fs::write(&fixture,format!(r#"exec 3>>{}
+python3 - "$$" <<'PY'
+import sys,json
+pid=int(sys.argv[1])
+birth=open(f'/proc/{{pid}}/stat').read().split()[21]
+json.dump(dict(pid=pid,procStart=birth,sessionId="main",entrypoint="cli",kind="interactive",cwd="/fixture"),open(f".claude/sessions/{{pid}}.json","w"))
+PY
+echo online
+while read -r input; do :; done
+"#,transcript.display())).unwrap();
+        call(
+            "pane.send_input",
+            json!({"pane_id":pane,"text":format!("HERDR_AGENT={cli} /bin/sh {}",fixture.display()),"keys":["Enter"]}),
+        );
+        wait_for_agent(&api, target, cli, |r| r["result"]["agent"]["agent"] == cli);
+        call(
+            "pane.report_agent_session",
+            json!({"pane_id":pane,"agent":cli,"source":format!("herdr:{cli}"),"seq":1,"agent_session_id":"main","session_start_source":"startup"}),
+        );
+        call(
+            "pane.set_remote_answers",
+            json!({"pane_id":pane,"enabled":true}),
+        );
+        let log=call("agent.events.open",json!({"target":pane,"instance":"fixture","session_id":"main","reader":"a","start":"process"}))["stream"]["log_id"].clone();
+        let page = || call("agent.events", json!({"log_id":log,"reader":"a"}))["stream"].clone();
+        let wait = |n: usize| {
+            let end = Instant::now() + Duration::from_secs(8);
+            loop {
+                let p = page();
+                let facts = p["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e["event"]["type"] == "integration")
+                    .map(|e| e["event"].clone())
+                    .collect::<Vec<_>>();
+                if facts.len() >= n {
+                    assert_eq!(facts.len(), n, "{p}");
+                    break facts;
+                }
+                assert!(Instant::now() < end, "{cli} wanted {n}: {p}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        };
+        for n in 0..if cli == "claude" { 2 } else { 1 } {
+            let input = if n == 0 {
+                json!({"tool_name":"Bash","tool_input":{"command":"echo example"}})
+            } else {
+                json!({"tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Color?","header":"Color","multiSelect":false,"options":[{"label":"Red","description":"First"},{"label":"Blue","description":"Second"}]}]}})
+            };
+            let mut body = input;
+            body["session_id"] = json!("main");
+            body["hook_event_name"] = json!("PermissionRequest");
+            let mut hook = Command::new("bash")
+                .arg(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join(format!("src/integration/assets/{cli}/herdr-agent-state.sh")),
+                )
+                .arg("permission")
+                .env("HOME", &base)
+                .env("HERDR_ENV", "1")
+                .env("HERDR_SOCKET_PATH", &api)
+                .env("HERDR_PANE_ID", target)
+                .env_remove("CODEX_THREAD_ID")
+                .env_remove("GROK_SESSION_ID")
+                .env_remove("CURSOR_VERSION")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(hook.stdin.take().unwrap(), "{body}").unwrap();
+            let r = wait_for_agent(&api, target, "pending hook", |r| {
+                r["result"]["agent"]["request_ids"][0].is_u64()
+            });
+            let id = r["result"]["agent"]["request_ids"][0].clone();
+            let facts = wait(n * 2 + 1);
+            assert_eq!(facts[n * 2]["action"], "request_open");
+            assert_eq!(facts[n * 2]["request_id"], id);
+            if n == 0 {
+                call("server.live_handoff", json!({}));
+                wait_for_replacement_server_pid(
+                    &runtime,
+                    server.child.process_id().unwrap(),
+                    Duration::from_secs(10),
+                );
+                wait_for_api(&api, Duration::from_secs(10));
+                assert_eq!(
+                    call("agent.requests", json!({"target":pane}))["requests"][0]["id"],
+                    id
+                );
+            }
+            let answer = if n == 0 {
+                json!({"target":pane,"request_id":id,"decision":"allow"})
+            } else {
+                json!({"target":pane,"request_id":id,"answers":{"Color?":["Red"]}})
+            };
+            call("agent.answer", answer);
+            let output = hook.wait_with_output().unwrap();
+            assert!(
+                output.status.success() && !output.stdout.is_empty(),
+                "{output:?}"
+            );
+            let facts = wait(n * 2 + 2);
+            assert_eq!(facts[n * 2 + 1]["action"], "request_withdraw");
+            assert_eq!(facts[n * 2 + 1]["request_id"], id);
+        }
+        call("server.stop", json!({}));
+    }
 }

@@ -2419,6 +2419,11 @@ impl TerminalState {
         &self.agent_tool_calls
     }
 
+    #[cfg(unix)]
+    pub(crate) fn restore_agent_request(&mut self, request: AgentRequest) {
+        self.agent_requests.insert(request);
+    }
+
     pub fn agent_requests(&self) -> &AgentRequests {
         &self.agent_requests
     }

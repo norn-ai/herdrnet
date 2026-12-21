@@ -798,7 +798,7 @@ impl Feeds {
             v["wait_while_paused"] = json!(true);
             let journal = &v["journal"];
             let available = v["generation"] == 2
-                && journal["handoff_error"].is_null()
+                && journal["error"].is_null()
                 && journal["loading"] == false
                 && matches!(
                     journal["transfer"].as_str(),
@@ -900,6 +900,15 @@ impl App {
         tx: mpsc::Sender<String>,
     ) {
         let _ = tx.send(self.handle_api_request(request));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn acknowledge_reply_hook(
+        &self,
+        _pane: &str,
+        tx: mpsc::Sender<String>,
+        response: String,
+    ) {
+        let _ = tx.send(response);
     }
     pub(crate) fn poll_transcripts(&mut self, now: Instant) {
         if self.transcripts.next.is_some_and(|at| at > now) {

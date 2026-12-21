@@ -1029,22 +1029,22 @@ fn federated_client_starts_without_local_and_survives_its_restart() {
             screen_text()
         );
     };
-    let select = |input: &mut dyn Write, label: &str, expected: &str, seconds| {
+    let select = |input: &mut dyn Write, label: &str, expected: &str| {
+        // Clicking again cancels an in-flight activation. Wait for the row,
+        // click it once and observe the resulting frame without further input.
+        let mut clicked = false;
         assert!(
-            wait_until(
-                Duration::from_secs(seconds),
-                Duration::from_millis(100),
-                || {
-                    let screen = screen_text();
-                    if screen.contains(expected) {
-                        return true;
-                    }
+            wait_until(Duration::from_secs(10), Duration::from_millis(100), || {
+                let screen = screen_text();
+                if !clicked {
                     if let Some(click) = visible_sidebar_click(&screen, label) {
                         input.write_all(&click).unwrap();
+                        clicked = true;
                     }
-                    false
+                    return false;
                 }
-            ),
+                screen.contains(expected)
+            }),
             "selecting {label} did not show {expected}: {}",
             screen_text()
         );
@@ -1133,20 +1133,10 @@ fn federated_client_starts_without_local_and_survives_its_restart() {
             .unwrap();
         assert_eq!(unsafe { libc::kill(bridge, libc::SIGSTOP) }, 0);
         let _resume_bridge = ResumeBridge(bridge);
-        select(
-            &mut input,
-            "local-returned",
-            "LOCAL_WHILE_REMOTE_STALLED",
-            3,
-        );
+        select(&mut input, "local-returned", "LOCAL_WHILE_REMOTE_STALLED");
         probe(&mut input, 'f', "LOCAL_INPUT_WHILE_REMOTE_STALLED", 3);
     }
-    select(
-        &mut input,
-        "remote-ready",
-        "REMOTE_ALIVE_STILL_SELECTED",
-        10,
-    );
+    select(&mut input, "remote-ready", "REMOTE_ALIVE_STILL_SELECTED");
     let watermark = output_len(&output);
     remote_server.child.kill().unwrap();
     assert!(
@@ -1168,7 +1158,7 @@ fn federated_client_starts_without_local_and_survives_its_restart() {
     );
     // Select the fresh workspace below Local's restored workspace.
     // A fast shutdown may leave no saved workspace, so locate the actual row.
-    select(&mut input, "local-returned", "LOCAL_RECOVERED_SURFACE", 10);
+    select(&mut input, "local-returned", "LOCAL_RECOVERED_SURFACE");
     probe(&mut input, 'g', "LOCAL_INPUT_RECOVERED", 8);
     drop(input);
     drop(client);

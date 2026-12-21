@@ -112,8 +112,10 @@ impl Lane {
             "rotation":self.rotation,"retiring":self.retiring,"closed":self.closed,"contested":self.scan.contested,"records":records,
             "pending":pending,"position":pending.unwrap_or(reader.offset),"reader":snapshot,
             "parsed":reader.offset,"anchor":boundary});
-        if self.saved["suspended"] == true && !self.closed {
-            state["suspended"] = json!(true);
+        for flag in ["suspended", "resumed"] {
+            if self.saved[flag] == true && !self.closed {
+                state[flag] = json!(true);
+            }
         }
         if let Some(gap) = events
             .last()

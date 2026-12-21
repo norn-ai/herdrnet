@@ -750,6 +750,14 @@ Codex の rollout ファイルがまだない場合にも初回入力が必要�
 
 成功時には `wait` の有無にかかわらず `result.marked` を確認します。`true` の場合だけ印が付きます。`false`（先頭が `/` または永続ログの登録なし）の場合はダイジェストの一致を待たないでください。`agent.call`、`send_text`、手入力でも空値になるため、送信者は特定できません。予約中に対象が変わると `instance_mismatch`、登録の消失や予約の失敗（内部の `sequence_exhausted`、`journal_*`、`writer_busy` を含む）では未入力のまま `agent_busy` が返ります。
 
+登録したストリームで公式の権限確認や質問のフックが待機すると、`type="integration"`、`action="request_open"` が記録されます。回答、タイムアウト、切断、終了、ストリームの閉鎖時には `request_withdraw` が記録されます。数値の `request_id` を `agent.requests` と `agent.answer` に使います。`id` と `turn_id` は共にネイティブのターンから独立した相関キー `request-<request_id>` です。内容は `agent.requests` から取得します。引き継ぎ時には接続と期限を維持します。永続ログに `stuck` イベントはありません。
+
+`journal.handoff_error` は過去の診断情報です。引き継ぎ元の書き込みバリアが失敗した場合、復旧後も受信側の終了まで残ることがあります。配送の可否は `journal.error` と現在のストリームのページで判断してください。
+
+`agent.prompt` の `server_unavailable` は端末に未入力であることを保証します。`agent_busy` と同じく同じ ID で再試行できます。切断や `agent_prompt_failed` は送信後にも起こるため、先に確認してください。カーソル前に下書きが見える場合は `agent_busy` を返します。見えない場合は下書きと結合される可能性があり、入力全体で最初の完全なマーカーを探します。予約済みのマーカーを貼り付けたり偽造したりすると誤認の原因になります。
+
+イベント機能は `feat/6b-prerequisites` のコミットとその子孫で確認してください。`a9b0bbaf` から読み取りページの `recovery`、`continuity_verified` とイベントの `prompt_ids`、`fefac32e` から `agent.events.close` と短いマーカー、`41ddf304` から明示的な結果 `marked` が使えます。上流のバージョン番号と `agent.events.info` だけでは判定できません。`agent.control` 経由のプロンプトでも `server_unavailable` は端末に未入力であることを保証します。
+
 永続ログに登録した端末では、`agent.prompt` ごとに最上位のリクエスト `id` を一意にしてください。可視の接頭辞は `[h:0000000001] `（小文字の十六進数 10 桁と末尾の空白 1 個）です。入力前に唯一の書き込みプロセスが単調増加し再利用しない 40 ビットの番号と UTF-8 リクエスト ID の完全な SHA-256 ダイジェストを永続化します。番号を使い切った場合は送信を拒否します。返す値は引き続き小文字の十六進数 64 桁です。この接頭辞は API 専用です。スラッシュコマンドは変更しません。`turn.started`、`turn.ended`、`exited` に `inputs` があるとき、同じ長さの `prompt_ids` の第 i 要素は `inputs[i]` のリクエストダイジェストです。印のない入力は `null` です。重複排除には元の入力 ID を使います。空の継続ターンでは両方とも空配列です。元の記録に印が残る必要があります。ログには入力本文を保存しません。
 
 `handoff_interrupted` または `release_unconfirmed` の場合は読み取りページの `result.stream.continuity_verified` を確認します。過去のファイル境界を持たない新規のフォアグラウンドプロセスではファイル作成前に連続性を確認できます。初回の観測後、連続性が確認され、停止していないか `next_turn` が許されていれば最初の入力を送れます。既存のチェックポイントは検証が必要です。`agent.control` のプロンプトでも `result.marked` を確認します。

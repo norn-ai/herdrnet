@@ -1598,3 +1598,56 @@ On Linux each of the following 20 Rust substitutions failed its focused test aft
 | Skip receipt lookup, reload a closed stream, omit withdrawal or forbid withdrawal after a source conflict | `saved_hooks_replay_and_pending_permissions_withdraw_after_termination` |
 | Propagate a local rejection to the entire reconciliation pass | `reconciliation_skips_a_stream_with_a_local_fault` |
 | Stop sending other logs on journal gap, invalid journal or busy journal | `test_pending_ownership_only_blocks_the_same_log` |
+### Foreground resume without a second SessionStart
+
+The foreground fixture clears the pane session, resumes the original job,
+then appends two batches and reopens the journal. Each change below failed
+the named test on Linux. The unchanged tests passed. An isolated test build
+selected one mutation per process.
+
+| Change | Detecting test |
+| --- | --- |
+| Require another session report on foreground return | `foreground_return_continues_the_same_stream` |
+| Ignore a different foreground CLI | `foreground_return_requires_the_bound_agent_and_session` |
+| Allow an unconfirmed candidate without a verified prefix to resume | `foreground_return_cannot_confirm_a_candidate_file` |
+| Omit the resume marker from the atomic epoch update | `foreground_return_continues_the_same_stream` |
+| Omit the in-memory resume marker | `foreground_return_continues_the_same_stream` |
+| Ignore the marker when admitting subsequent pages | `foreground_return_continues_the_same_stream` |
+| Drop the marker on the next checkpoint | `foreground_return_continues_the_same_stream` |
+
+### Reply hook and exit boundary
+
+The PTY fixture waits for the writer to acknowledge the append. No periodic
+sample runs from that point through process exit. The hook response precedes
+`/exit`. In the successor case a second process also appends and exits before
+the next tick. Replacing the verified limit with the current length published
+the second process's reply. Restoring the immediate response lost the original
+reply and reported a gap at byte 526.
+
+Each independent mutation below failed the named test on Linux with exit 101.
+The unchanged tests passed. The hook only schedules a live ownership check.
+If the writer has already exited or the check cannot run, the existing
+verified limit and gap rules still apply.
+
+| Change | Detecting test |
+| --- | --- |
+| Send the response immediately without scheduling verification | `reply_hook_verifies_the_last_reply_before_exit` |
+| Skip refreshing the pane snapshot | `reply_hook_verifies_the_last_reply_before_exit` |
+| Skip the worker's live sample | `reply_hook_verifies_the_last_reply_before_exit` |
+| Schedule work on an inactive journal | `reply_hook_ack_waits_for_the_worker_but_survives_queue_failure` |
+| Omit response delivery when dropping a pending hook | `reply_hook_ack_waits_for_the_worker_but_survives_queue_failure` |
+| Sample other panes on the same hook | `reply_hook_retries_only_the_reporting_child` |
+| Keep the pending retry deadline | `reply_hook_retries_only_the_reporting_child` |
+| Reuse the previous conflict check | `reply_hook_retries_only_the_reporting_child` |
+| Sample while the journal file is unavailable | `reply_hook_does_not_admit_a_finished_successor` |
+| Read through current EOF at retirement | `reply_hook_does_not_admit_a_finished_successor` |
+
+### Official hook delivery and handoff
+
+- `official_requests_follow_the_journal_and_waiting_socket` exercises the shipped scripts with isolated homes. Check the same numeric ID before and after handoff, the answer delivered to the original hook and a single open/withdraw pair.
+- `accepted_hook_uses_only_the_original_process_even_if_already_answered` checks owner, session and epoch boundaries. `pending_ownership_retries_until_a_verified_scan` covers delayed verification.
+- `unavailable_prompt_was_never_dispatched` distinguishes failed dispatch from lost replies. `agent_wait_probe_only_translates_agent_disappearance` covers post-submit probes.
+- `restored_prompt_waits_for_registration_before_first_sample` protects visible drafts. `prompt_ids_follow_native_inputs_across_replay` covers embedded markers.
+- `live_handoff_waits_for_a_busy_alternate_screen_to_redraw` checks an empty imported display after startup grace.
+
+Follow up after 6B on cold restart. A CLI relaunched with `--resume` may still lack an adopter when another input arrives, allowing a second process for the same conversation.

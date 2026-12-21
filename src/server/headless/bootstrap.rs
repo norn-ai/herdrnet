@@ -142,6 +142,13 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
 
     let mut imports = HashMap::new();
     let mut ids = std::collections::HashSet::new();
+    // recv_fds transfers ownership, PTYs first and hook sockets last.
+    let hook_fds: Vec<std::os::fd::OwnedFd> = received
+        .fds
+        .split_off(received.manifest.panes.len())
+        .into_iter()
+        .map(|fd| unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
+        .collect();
     for (pane, fd) in received.manifest.panes.into_iter().zip(received.fds) {
         if imports.contains_key(&pane.pane_id)
             || pane
@@ -209,6 +216,13 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         // Carried across before any client attaches, so the first title sent is
         // the override rather than the configured one it replaced.
         server.api_window_title = received.manifest.api_window_title.take();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(batch) = received.manifest.hook_reports.take() {
+            server.app.import_hook_reports(batch)?;
+        }
+        for (r, fd) in received.manifest.requests.into_iter().zip(hook_fds) {
+            server.app.import_hook(r, fd)?;
+        }
         crate::server::handoff::report_ready(&mut received.stream)?;
         crate::server::handoff::wait_committed(&mut received.stream)?;
         server.app.assume_handoff_ownership();

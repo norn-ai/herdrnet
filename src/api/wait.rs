@@ -293,7 +293,7 @@ pub(super) fn prompt_agent(
         };
         initial = match outcome {
             AgentWaitOutcome::Matched(agent) => *agent,
-            AgentWaitOutcome::Response(response) => return Ok(Some(response)),
+            AgentWaitOutcome::Response(response) => return Ok(Some(after_submission(response))),
         };
     }
     if agent_wait_matches(&initial, &until, None) {
@@ -324,7 +324,7 @@ pub(super) fn prompt_agent(
     };
     let agent = match outcome {
         AgentWaitOutcome::Matched(agent) => *agent,
-        AgentWaitOutcome::Response(response) => return Ok(Some(response)),
+        AgentWaitOutcome::Response(response) => return Ok(Some(after_submission(response))),
     };
     agent_prompt_success(request_id, agent, marked).map(Some)
 }
@@ -334,6 +334,17 @@ fn remaining_timeout_ms(total_ms: Option<u64>, started: std::time::Instant) -> O
         let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         total_ms.saturating_sub(elapsed_ms)
     })
+}
+
+// A status probe can be refused at shutdown after the PTY write.
+fn after_submission(response: String) -> String {
+    if let Ok(mut failure) = serde_json::from_str::<ErrorResponse>(&response) {
+        if failure.error.code == "server_unavailable" {
+            failure.error.code = "agent_prompt_failed".into();
+            return serde_json::to_string(&failure).expect("serializable error response");
+        }
+    }
+    response
 }
 
 fn agent_prompt_success(
@@ -859,5 +870,13 @@ mod tests {
         let unavailable: ErrorResponse = serde_json::from_str(&unavailable).unwrap();
         assert_eq!(unavailable.id, "wait");
         assert_eq!(unavailable.error.code, "server_unavailable");
+        let submitted = after_submission(serde_json::to_string(&unavailable).unwrap());
+        assert_eq!(
+            serde_json::from_str::<ErrorResponse>(&submitted)
+                .unwrap()
+                .error
+                .code,
+            "agent_prompt_failed"
+        );
     }
 }

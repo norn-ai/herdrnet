@@ -746,6 +746,14 @@ Codex 的 rollout 文件尚未创建时也可能需要首条输入。持久流�
 
 每次 `agent.prompt` 成功后检查 `result.marked`，带 `wait` 时也一样。仅 `true` 表示已插入标记。`false` 表示原文以 `/` 开头或没有打开的持久登记，此时不要等待摘要匹配。`agent.call`、`send_text` 和手动输入也会产生空值，不能据此判断发送者。预留期间目标改变返回 `instance_mismatch`。登记消失或预留失败（包括内部的 `sequence_exhausted`、`journal_*` 和 `writer_busy`）会返回 `agent_busy`，终端没有收到输入。
 
+已登记的流收到官方权限或提问 hook 的挂起请求后写入 `type="integration"`、`action="request_open"`，回答、超时、断开、退出或关流时写入 `request_withdraw`。用数字 `request_id` 查询 `agent.requests` 或调用 `agent.answer`。事件的 `id` 和 `turn_id` 均为关联键 `request-<request_id>`，与原生轮次 ID 独立。请求内容只通过 `agent.requests` 提供。热交接保留等待连接和到期时间。持久日志没有 `stuck` 事件。
+
+`journal.handoff_error` 是历史诊断。交接时移交方的写入屏障失败会留下此字段，即使已恢复也可能保留到接收进程退出。消费方不能据此阻止投递，应查看 `journal.error` 和当前流的读取页。
+
+`agent.prompt` 返回 `server_unavailable` 保证没有写入终端，可与 `agent_busy` 一样用原 ID 重试。断连或 `agent_prompt_failed` 可能发生在提交之后，需要先核对。光标前可见草稿会触发 `agent_busy`。编辑区不可见时，粘贴可能并入草稿。解析器在整条原生输入中查找第一个完整标记。粘贴或伪造已预留的标记可能造成误归属，请勿手动输入标记。
+
+在 `feat/6b-prerequisites` 上按 Git 提交及其后代判断能力。`a9b0bbaf` 引入读取页的 `recovery`、`continuity_verified` 和事件的 `prompt_ids`。`fefac32e` 引入 `agent.events.close` 和短标记。`41ddf304` 包含显式结果 `marked`。仅看上游版本号和 `agent.events.info` 无法确认这些能力。通过 `agent.control` 交输入时，`server_unavailable` 同样保证没有写入终端。
+
 在已登记持久日志的终端上，每次 `agent.prompt` 使用唯一的顶层请求 `id`。可见前缀为 `[h:0000000001] `（十位小写十六进制数，末尾一个空格）。输入前，日志的唯一写入者持久保存单调递增、不复用的 40 位序号和请求 ID 的 UTF-8 字节的完整 SHA-256 摘要。序号耗尽则拒绝提交。接口返回的摘要仍为 64 位小写十六进制。该前缀保留给 API，斜杠命令原样提交。`turn.started`、`turn.ended` 和 `exited` 含 `inputs` 时，同时带有等长数组 `prompt_ids`。第 i 项是 `inputs[i]` 对应的请求摘要，未标记的输入为 `null`。按原生输入 ID 去重。空续写轮以两个空数组开始。原生记录必须保留标记。日志不复制输入正文。
 
 交接状态为 `handoff_interrupted` 或 `release_unconfirmed` 时检查读取页的 `result.stream.continuity_verified`。没有旧文件边界的新前台进程绑定可在记录文件创建前确认连续性。首次采样后，连续性已确认且页面未暂停或允许 `next_turn` 时可以提交首条输入。已有检查点仍需核验。经 `agent.control` 提交提示也要检查 `result.marked`。

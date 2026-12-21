@@ -1,4 +1,6 @@
 mod agent_request_wait;
+#[cfg(unix)]
+pub(crate) use agent_request_wait::{duplicate_hook_socket, Registration as HookRegistration};
 pub(crate) mod agent_start;
 pub mod client;
 mod event_hub;

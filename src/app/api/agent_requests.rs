@@ -100,6 +100,8 @@ impl App {
             .map_or(MAX_AGENT_REQUEST_WAIT, |timeout_ms| {
                 Duration::from_millis(timeout_ms).min(MAX_AGENT_REQUEST_WAIT)
             });
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let session = params.agent_session_id.clone();
         match self.record_reported_agent_request(&id, params) {
             Err(response) => {
                 hook.respond(response);
@@ -118,11 +120,13 @@ impl App {
                     request_id,
                     AgentRequestWaiter {
                         api_request_id: id,
-                        terminal_id,
+                        terminal_id: terminal_id.clone(),
                         deadline: Instant::now() + wait,
                         hook,
                     },
                 );
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                self.journal_hook(&terminal_id, request_id, session.as_deref());
             }
         }
     }
@@ -316,6 +320,108 @@ fn request_not_found(id: String, request_id: u64) -> String {
         "request_not_found",
         format!("agent request {request_id} is not pending"),
     )
+}
+
+#[cfg(unix)]
+impl App {
+    pub(crate) fn handoff_requests(
+        &self,
+    ) -> std::io::Result<(
+        Vec<crate::handoff_runtime::HandoffRequest>,
+        Vec<std::os::fd::OwnedFd>,
+    )> {
+        let mut requests = Vec::new();
+        let mut fds = Vec::new();
+        for (&id, w) in &self.agent_request_waiters {
+            if w.hook.has_left() {
+                continue;
+            }
+            let Some(req) = self
+                .state
+                .terminals
+                .get(&w.terminal_id)
+                .and_then(|t| t.agent_requests().get(id))
+            else {
+                continue;
+            };
+            fds.push(crate::api::duplicate_hook_socket(&w.hook.waiting)?);
+            requests.push(crate::handoff_runtime::HandoffRequest {
+                api_id: w.api_request_id.clone(),
+                terminal_id: w.terminal_id.clone(),
+                id,
+                content: req.content.clone(),
+                expires: crate::wall_clock::now_unix_ms()
+                    + w.deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as i64,
+            });
+        }
+        Ok((requests, fds))
+    }
+    pub(crate) fn detach_handed_off_hooks(&mut self) {
+        for (_, w) in std::mem::take(&mut self.agent_request_waiters) {
+            w.hook.waiting.store(false, Ordering::Release);
+        }
+    }
+    pub(crate) fn import_hook(
+        &mut self,
+        r: crate::handoff_runtime::HandoffRequest,
+        fd: std::os::fd::OwnedFd,
+    ) -> std::io::Result<()> {
+        use std::{io::Write, os::fd::AsRawFd, sync::mpsc};
+        let t = self
+            .state
+            .terminals
+            .get_mut(&r.terminal_id)
+            .ok_or_else(|| std::io::Error::other("missing hook terminal"))?;
+        t.restore_agent_request(crate::terminal::agent_requests::AgentRequest {
+            id: r.id,
+            content: r.content,
+        });
+        let waiting = Arc::new(AtomicBool::new(true));
+        let registration = crate::api::HookRegistration::new(&waiting, fd.try_clone()?);
+        let (respond_to, rx) = mpsc::channel::<String>();
+        let wait = r
+            .expires
+            .saturating_sub(crate::wall_clock::now_unix_ms())
+            .max(0) as u64;
+        self.agent_request_waiters.insert(
+            r.id,
+            AgentRequestWaiter {
+                api_request_id: r.api_id,
+                terminal_id: r.terminal_id,
+                deadline: Instant::now() + Duration::from_millis(wait).min(MAX_AGENT_REQUEST_WAIT),
+                hook: WaitingHook {
+                    respond_to,
+                    waiting: waiting.clone(),
+                },
+            },
+        );
+        std::thread::Builder::new()
+            .name("hook-wait".into())
+            .spawn(move || {
+                let _registration = registration;
+                let mut socket = std::os::unix::net::UnixStream::from(fd);
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(response) => {
+                            let _ = writeln!(socket, "{response}");
+                            break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if crate::platform::poll_fd_readable(socket.as_raw_fd(), 0)
+                                .unwrap_or(true)
+                                && crate::api::end_connection_wait(&waiting)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

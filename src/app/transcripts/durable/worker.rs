@@ -2505,6 +2505,14 @@ mod fault_tests {
             j.start_with_clock(root.clone(), move || {
                 base + Duration::from_millis(ticks.load(Ordering::Acquire) as u64)
             });
+            let context = || {
+                format!(
+                    "notice={byte} held={held} clock_ms={} elapsed={:?} info={}",
+                    clock.load(Ordering::Acquire),
+                    base.elapsed(),
+                    j.info()
+                )
+            };
             for at in [0, 250, 750, 1750, 3750, 7750, 10000] {
                 clock.store(at, Ordering::Release);
                 let error = if at < 10000 {
@@ -2512,9 +2520,14 @@ mod fault_tests {
                 } else {
                     "writer_lock_stalled"
                 };
-                assert_eq!(j.fence(Duration::from_secs(5)), Err(Failure(error)));
+                assert_eq!(
+                    j.fence(Duration::from_secs(5)),
+                    Err(Failure(error)),
+                    "{}",
+                    context()
+                );
             }
-            assert_eq!(j.info()["retry_delay_ms"], 8000);
+            assert_eq!(j.info()["retry_delay_ms"], 8000, "{}", context());
             if byte == RELEASED {
                 db.mark_transfer().unwrap();
             }
@@ -2529,19 +2542,28 @@ mod fault_tests {
             if held {
                 assert_eq!(
                     j.fence(Duration::from_secs(5)),
-                    Err(Failure("writer_lock_stalled"))
+                    Err(Failure("writer_lock_stalled")),
+                    "{}",
+                    context()
                 );
                 let status = j.info();
-                assert_eq!(status["elapsed_ms"], 10000);
-                assert_eq!(status["retry_delay_ms"], 250);
+                assert_eq!(status["elapsed_ms"], 10000, "{}", context());
+                assert_eq!(status["retry_delay_ms"], 250, "{}", context());
                 drop(holder);
                 clock.store(10249, Ordering::Release);
                 assert_eq!(
                     j.fence(Duration::from_secs(5)),
-                    Err(Failure("writer_lock_stalled"))
+                    Err(Failure("writer_lock_stalled")),
+                    "{}",
+                    context()
                 );
                 clock.store(10250, Ordering::Release);
-                assert_eq!(j.fence(Duration::from_secs(5)), Ok(Some(id)));
+                assert_eq!(
+                    j.fence(Duration::from_secs(5)),
+                    Ok(Some(id)),
+                    "{}",
+                    context()
+                );
                 j.close();
                 continue;
             }
@@ -2551,13 +2573,21 @@ mod fault_tests {
                 if j.supported(&info) {
                     break info;
                 }
-                assert!(start.elapsed() < Duration::from_secs(3), "{info}");
+                assert!(
+                    start.elapsed() < Duration::from_secs(3),
+                    "{info} {}",
+                    context()
+                );
                 std::thread::yield_now();
             };
             eprintln!("notice={byte} ready_us={}", start.elapsed().as_micros());
-            assert_eq!(status["journal_id"], id);
-            assert!(status["retry_delay_ms"].is_null());
-            assert!(matches!(Store::open(&root), Err(Failure("writer_busy"))));
+            assert_eq!(status["journal_id"], id, "{}", context());
+            assert!(status["retry_delay_ms"].is_null(), "{}", context());
+            assert!(
+                matches!(Store::open(&root), Err(Failure("writer_busy"))),
+                "{}",
+                context()
+            );
             j.close();
         }
     }

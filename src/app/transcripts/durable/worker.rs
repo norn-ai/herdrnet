@@ -2876,7 +2876,34 @@ mod owned_rollouts {
 
     fn hook_exit(successor: bool) {
         use crate::transcript::tests::{complete, start};
-        use std::io::Write;
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+        struct Fixture(Box<dyn portable_pty::Child + Send + Sync>);
+        impl Fixture {
+            fn finish(mut self) {
+                let until = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if let Some(status) = self.0.try_wait().unwrap() {
+                        assert!(status.success(), "{status:?}");
+                        return;
+                    }
+                    assert!(Instant::now() < until, "fixture did not exit");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                if matches!(self.0.try_wait(), Ok(None)) {
+                    let _ = self.0.kill();
+                    let until = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < until && matches!(self.0.try_wait(), Ok(None)) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+        }
+
         let Some(home) = crate::app::transcripts::tests::isolated_home() else {
             return;
         };
@@ -2888,24 +2915,52 @@ mod owned_rollouts {
         let pair = portable_pty::native_pty_system()
             .openpty(portable_pty::PtySize::default())
             .unwrap();
+        // Keep the PTY for foreground ownership, but keep both commands
+        // off its line discipline. The shell holds fd 3 until the ack.
+        let control = home.join("control");
+        let written = home.join("written");
+        Fixture(Box::new(
+            Command::new("mkfifo").arg(&control).spawn().unwrap(),
+        ))
+        .finish();
         let mut cmd = portable_pty::CommandBuilder::new("/bin/sh");
         cmd.args([
-            "-c",
-            r#"exec 3>>"$1"; echo ready; read -r go; printf '%s' "$2" >&3; echo written; read -r line; test "$line" = /exit"#,
+            "-ec",
+            r#"exec 3>>"$1" 4<"$3"
+read -r go <&4
+test "$go" = write
+printf '%s' "$2" >&3
+: > "$4"
+read -r line <&4
+test "$line" = /exit"#,
             "fixture",
             path.to_str().unwrap(),
             &lines(&[
                 message("one", "last", "final_answer", "original"),
                 complete("one", "original"),
             ]),
+            control.to_str().unwrap(),
+            written.to_str().unwrap(),
         ]);
-        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        let child = Fixture(pair.slave.spawn_command(cmd).unwrap());
         drop(pair.slave);
-        let pid = child.process_id().unwrap();
-        let mut input = pair.master.take_writer().unwrap();
-        let mut output = BufReader::new(pair.master.try_clone_reader().unwrap()).lines();
-        let mut wait = |marker: &str| assert!(output.any(|line| line.unwrap().trim() == marker));
-        wait("ready");
+        let pid = child.0.process_id().unwrap();
+        // Opening the writer succeeds only after the shell has opened
+        // the transcript and reached the FIFO reader.
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut input = loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&control)
+            {
+                Ok(file) => break file,
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) && Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("fixture control: {e}"),
+            }
+        };
         let root = home.join("journal");
         let (mut app, terminal, target) = crate::app::transcripts::tests::bound_app();
         app.terminal_runtimes
@@ -2934,7 +2989,11 @@ mod owned_rollouts {
         app.transcripts.journal.wait_for_open().unwrap();
         // No periodic tick runs between writing the reply and reaping the process.
         writeln!(input, "write").unwrap();
-        wait("written");
+        let until = Instant::now() + Duration::from_secs(10);
+        while !written.exists() {
+            assert!(Instant::now() < until, "fixture did not write the reply");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let end = path.metadata().unwrap().len();
         // A reply with the journal temporarily unavailable must still get its
         // normal response and leave the live reader untouched.
@@ -2948,18 +3007,20 @@ mod owned_rollouts {
         app.acknowledge_reply_hook(&target, tx, "ack".into());
         assert_eq!(receive(), "ack");
         writeln!(input, "/exit").unwrap();
-        assert!(child.wait().unwrap().success());
+        child.finish();
         if successor {
             let mut late = start("two");
             late[0]["payload"]["started_at"] = json!(4102444801_u64);
             late.push(message("two", "late", "commentary", "foreign"));
-            assert!(Command::new("/bin/sh")
-                .args(["-c", r#"printf '%s' "$2" >> "$1""#, "successor"])
-                .arg(&path)
-                .arg(lines(&late))
-                .status()
-                .unwrap()
-                .success());
+            Fixture(Box::new(
+                Command::new("/bin/sh")
+                    .args(["-c", r#"printf '%s' "$2" >> "$1""#, "successor"])
+                    .arg(&path)
+                    .arg(lines(&late))
+                    .spawn()
+                    .unwrap(),
+            ))
+            .finish();
         }
         app.poll_journal();
         app.transcripts.journal.close();

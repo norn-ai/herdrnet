@@ -596,7 +596,8 @@ fn file_keys_follow_native_identity_and_reject_reattribution() {
                  "seq":5,"observed_at_ms":12,"committed_at_ms":13}),
             );
             let fact = facts(&b, &mut reader).pop().unwrap();
-            for field in ["seq", "observed_at_ms", "committed_at_ms"] {
+            assert_eq!(fact.event["observed_at_ms"], 12);
+            for field in ["seq", "committed_at_ms"] {
                 assert!(fact.event.get(field).is_none());
             }
             fact.key

@@ -38,6 +38,9 @@ impl Reader {
 
     fn input(&mut self, id: String, at: Option<u64>, queued: bool) -> Check {
         if at.ok_or("missing_start")? / 1000 < self.since {
+            if self.fresh {
+                return Err("history_conflict");
+            }
             return Ok(());
         }
         if !self.seen.insert(id.clone()) {
@@ -94,6 +97,9 @@ impl Reader {
         }
         let at = timestamp(&row["timestamp"]);
         let historical = at.is_some_and(|t| t / 1000 < self.since);
+        if historical && self.fresh {
+            return Err("history_conflict");
+        }
         if !historical && row["type"] == "user" && row["promptSource"] == "system" {
             self.continued();
         }

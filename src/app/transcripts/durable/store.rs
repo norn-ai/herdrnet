@@ -303,6 +303,7 @@ impl Store {
                 CREATE TABLE claude_ids(log TEXT REFERENCES streams, rev INTEGER, ids TEXT NOT NULL, PRIMARY KEY(log,rev)) WITHOUT ROWID;
                 PRAGMA user_version=3; COMMIT;")?;
         }
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS event_times(log TEXT, seq INTEGER, source INTEGER, observed INTEGER, committed INTEGER, PRIMARY KEY(log,seq)) WITHOUT ROWID")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let directory = File::open(root).map_err(|_| Failure("retry_storage"))?;
         let db = Self {
@@ -375,6 +376,7 @@ impl Store {
             "UPDATE streams SET fault=? WHERE log=?",
             params![reason, log],
         )?;
+        crate::api::journal_wait::notify(log);
         Ok(())
     }
     pub fn fault(&self, log: &str) -> Result<Option<&'static str>> {
@@ -388,6 +390,7 @@ impl Store {
             Some("source_conflict") => Some("source_conflict"),
             Some("source_changed") => Some("source_changed"),
             Some("file_truncated") => Some("file_truncated"),
+            Some("history_conflict") => Some("history_conflict"),
             Some("binding_changed") => Some("binding_changed"),
             _ => return Err(Failure("journal_invalid")),
         })
@@ -458,6 +461,26 @@ impl Store {
             out.push((log, parse(binding)?));
         }
         Ok(out)
+    }
+    pub fn existing(&self, instance: &str) -> Result<Option<Value>> {
+        self.check_file()?;
+        self.conn
+            .query_row(
+                "SELECT binding FROM streams WHERE instance=?",
+                [instance],
+                |r| r.get(0),
+            )
+            .optional()?
+            .map(parse)
+            .transpose()
+    }
+    pub fn bind_session(&self, log: &str, before: &Value, after: &Value) -> Result<()> {
+        self.check_file()?;
+        let changed=self.conn.execute("UPDATE streams SET binding=? WHERE log=? AND binding=? AND rev=0 AND high=0 AND paused IS NULL AND fault IS NULL",params![after.to_string(),log,before.to_string()])?;
+        if changed != 1 {
+            return Err(Failure("binding_changed"));
+        }
+        Ok(())
     }
     pub fn binding(&self, log: &str) -> Result<Value> {
         self.check_file()?;
@@ -570,7 +593,14 @@ impl Store {
         let mut positions = Vec::new();
         for f in facts {
             let key = f.key.to_string();
-            let body = f.event.to_string();
+            // Keep informational clocks out of receipts, including after reclamation.
+            let mut event = f.event.clone();
+            if let Some(map) = event.as_object_mut() {
+                for key in ["observed_at_ms", "source_at_ms", "committed_at_ms"] {
+                    map.remove(key);
+                }
+            }
+            let body = event.to_string();
             let digest = Sha256::digest(body.as_bytes()).to_vec();
             let prior: Option<(Vec<u8>, u64)> = tx
                 .query_row(
@@ -586,12 +616,23 @@ impl Store {
                         "UPDATE streams SET paused='source_conflict' WHERE log=?",
                         [log],
                     )?;
+                    crate::api::journal_wait::notify(log);
                     return Err(Failure("source_conflict"));
                 }
                 positions.push(seq);
                 continue;
             }
             high = high.checked_add(1).ok_or(Failure("sequence_exhausted"))?;
+            tx.execute(
+                "INSERT INTO event_times VALUES(?,?,?,?,?)",
+                params![
+                    log,
+                    high,
+                    f.event["source_at_ms"].as_i64(),
+                    f.event["observed_at_ms"].as_i64(),
+                    now_unix_ms()
+                ],
+            )?;
             tx.execute(
                 "INSERT INTO events VALUES(?,?,?,?)",
                 params![log, high, key, body],
@@ -648,6 +689,9 @@ impl Store {
         self.directory
             .sync_all()
             .map_err(|_| Failure("retry_storage"))?;
+        if high > previous_high {
+            crate::api::journal_wait::notify(log);
+        }
         Ok(positions)
     }
     pub fn save(&mut self, log: &str, rev: u64, state: &Value, facts: &[Fact]) -> Result<Vec<u64>> {
@@ -684,7 +728,7 @@ impl Store {
         let (floor, high, paused, gap): (u64, u64, Option<String>, Option<u64>) = tx.query_row(
             "SELECT floor,high,coalesce(paused,fault),
             coalesce(json_extract(checkpoint,'$.gap_from_byte'),
-              CASE WHEN fault IN ('binding_changed','source_changed','file_truncated')
+              CASE WHEN fault IN ('history_conflict','binding_changed','source_changed','file_truncated')
               THEN coalesce(json_extract(checkpoint,'$.position'),0) END) FROM streams WHERE log=?",
             [log],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -701,7 +745,8 @@ impl Store {
         let mut bytes = 0;
         {
             let mut q = tx.prepare(
-                "SELECT e.seq,e.source,e.body,r.digest FROM events e
+                "SELECT e.seq,e.source,e.body,r.digest,t.source,t.observed,t.committed FROM events e
+                  LEFT JOIN event_times t ON t.log=e.log AND t.seq=e.seq
                   JOIN receipts r ON r.log=e.log AND r.source=e.source AND r.seq=e.seq
                   WHERE e.log=? AND e.seq>? ORDER BY e.seq LIMIT 64",
             )?;
@@ -719,7 +764,20 @@ impl Store {
                 if bytes > 512 * 1024 && !page.is_empty() {
                     break;
                 }
-                page.push(json!({"seq":seq,"source_id":parse(row.get(1)?)?,"event":parse(body)?}));
+                let mut event = parse(body)?;
+                if event.is_object() {
+                    for (index, key) in ["source_at_ms", "observed_at_ms", "committed_at_ms"]
+                        .iter()
+                        .enumerate()
+                    {
+                        if let Some(time) = row.get::<_, Option<i64>>(4 + index)? {
+                            event[*key] = json!(time);
+                        } else if event.get(*key).is_none() {
+                            event[*key] = Value::Null;
+                        }
+                    }
+                }
+                page.push(json!({"seq":seq,"source_id":parse(row.get(1)?)?,"event":event}));
                 through = seq;
             }
         }
@@ -815,6 +873,10 @@ impl Store {
             r.get(0)
         })?;
         let floor = low / 256 * 256;
+        tx.execute(
+            "DELETE FROM event_times WHERE log=? AND seq<=?",
+            params![log, floor],
+        )?;
         tx.execute(
             "DELETE FROM events WHERE log=? AND seq<=?",
             params![log, floor],

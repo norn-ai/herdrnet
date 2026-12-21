@@ -356,3 +356,72 @@ fn lagging_subscription_closes_without_interrupting_other_clients() {
     assert_eq!(response["id"], "ordinary");
     assert_eq!(response["result"]["type"], "workspace_list");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_wait_fans_out_and_releases_cancelled_sockets() {
+    use crate::api::journal_wait::{count, notify};
+    let mut server = SocketTest::new();
+    let log = "wait-fan-out";
+    let request = |ms| json!({"method":"agent.events","id":"w","params":{"reader":"r","log_id":log,"wait_ms":ms}});
+    let page = |events| ResponseResult::AgentEvents {
+        stream: json!({"events":events}),
+    };
+    let mut invalid = server.connect();
+    invalid.send(request(25001));
+    assert_eq!(invalid.response()["error"]["code"], "invalid_request");
+    let mut timeout = server.connect();
+    let start = Instant::now();
+    timeout.send(request(60));
+    reply(server.app_request(), page(json!([])));
+    assert_eq!(timeout.response()["result"]["stream"]["events"], json!([]));
+    assert!(start.elapsed() >= Duration::from_millis(55));
+    let mut clients = Vec::new();
+    for _ in 0..17 {
+        let mut c = server.connect();
+        c.send(request(25000));
+        reply(server.app_request(), page(json!([])));
+        clients.push(c);
+    }
+    assert_eq!(count(log), 17);
+    drop(clients.pop());
+    let until = Instant::now() + Duration::from_secs(1);
+    while count(log) != 16 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5))
+    }
+    assert_eq!(count(log), 16);
+    assert!(server.api_rx.try_recv().is_err());
+    notify(log);
+    for _ in 0..16 {
+        reply(server.app_request(), page(json!([{"seq":1}])));
+    }
+    for mut c in clients {
+        assert_eq!(c.response()["result"]["stream"]["events"][0]["seq"], 1);
+    }
+    let mut race = server.connect();
+    race.send(request(25000));
+    let initial = server.app_request();
+    notify(log);
+    reply(initial, page(json!([])));
+    reply(server.app_request(), page(json!([{"seq":2}])));
+    assert_eq!(race.response()["result"]["stream"]["events"][0]["seq"], 2);
+    let mut early = server.connect();
+    early.send(request(25000));
+    let pending = server.app_request();
+    drop(early);
+    let until = Instant::now() + Duration::from_secs(1);
+    while count(log) != 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5))
+    }
+    assert_eq!(count(log), 0);
+    drop(pending);
+    let mut cancel = server.connect();
+    cancel.send(request(25000));
+    reply(server.app_request(), page(json!([])));
+    server.running.store(false, Ordering::Relaxed);
+    let until = Instant::now() + Duration::from_secs(1);
+    while count(log) != 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5))
+    }
+    assert_eq!(count(log), 0);
+}

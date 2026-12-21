@@ -388,6 +388,17 @@ fn handle_connection_with_stop(
             }
             result
         }
+        #[cfg(target_os = "linux")]
+        Method::AgentJournalRead(params) if params.wait_ms.unwrap_or_default() > 0 => {
+            let response = super::journal_wait::read(
+                request_id.clone(),
+                params,
+                &mut stream,
+                api_tx,
+                running,
+            )?;
+            finish_wait_response(&mut stream, response, &request_id, method, changes_ui)
+        }
         Method::EventsWait(params) => {
             let response = wait_for_event(
                 request_id.clone(),
@@ -651,6 +662,7 @@ pub(crate) fn api_method_name(method: &Method) -> &'static str {
         Method::AgentGet(_) => "agent.get",
         Method::AgentRead(_) => "agent.read",
         Method::AgentExplain(_) => "agent.explain",
+        Method::AgentControl(_) => "agent.control",
         Method::AgentJournalOpen(_) => "agent.events.open",
         Method::AgentJournalRead(_) => "agent.events",
         Method::AgentJournalAck(_) => "agent.ack",

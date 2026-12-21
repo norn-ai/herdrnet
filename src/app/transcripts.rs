@@ -787,6 +787,34 @@ impl Feeds {
                     }
                 }
             }
+            v["control"] = json!("agent.control");
+            v["max_wait_ms"] = json!(25000);
+            let journal = &v["journal"];
+            let available = v["generation"] == 2
+                && journal["handoff_error"].is_null()
+                && journal["loading"] == false
+                && matches!(
+                    journal["transfer"].as_str(),
+                    None | Some("verified" | "recovered")
+                );
+            let mut all = true;
+            for cli in ["claude", "codex", "agy"] {
+                let ready = available
+                    && v["journal"]["verified"]
+                        .as_array()
+                        .is_some_and(|set| set.iter().any(|name| name == cli))
+                    && v["integrations"][cli]["failures"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty)
+                    && v["journal"]["streams"].as_array().is_some_and(|streams| {
+                        streams
+                            .iter()
+                            .all(|s| s["cli"] != cli || s["paused"].is_null())
+                    });
+                v["integrations"][cli]["ready"] = json!(ready);
+                all &= ready;
+            }
+            v["ready"] = json!(all);
             v
         };
         info
@@ -820,7 +848,7 @@ impl Feeds {
             "exited":self.exited.iter().map(|f|f.status(&f.terminal)).collect::<Vec<_>>(),
             "integrations":{
                 "codex":{
-                    "format":"event_msg.item_completed", "owner_evidence":"writable_transcript",
+                    "ready":false,"format":"event_msg.item_completed", "owner_evidence":"writable_transcript",
                     "failures":failures("codex"),
                     "ownership":linux, "public_messages":linux,
                     "identity":["thread_id","turn_id","item.id"],
@@ -829,7 +857,7 @@ impl Feeds {
                     "cancel":"turn_aborted", "tools":"CommandExecution", "answerable":[]
                 },
                 "claude":{
-                    "format":"assistant.text", "failures":failures("claude"), "ownership":linux,
+                    "ready":false,"format":"assistant.text", "failures":failures("claude"), "ownership":linux,
                     "mode":"interactive","owner_evidence":"interactive_session_registry",
                     "public_messages":linux, "complete_paused":"status_evidence_and_transcript_drain_pending",
                     "identity":["sessionId","uuid","apiBlockIndex"],
@@ -837,7 +865,7 @@ impl Feeds {
                     "tools":false, "answerable":[]
                 },
                 "agy":{
-                    "format":"PLANNER_RESPONSE.content", "failures":failures("agy"), "ownership":linux,
+                    "ready":false,"format":"PLANNER_RESPONSE.content", "failures":failures("agy"), "ownership":linux,
                     "mode":"interactive","owner_evidence":"writable_presence_lock",
                     "excluded_launch_modes":help.excluded_launch_modes(),
                     "public_messages":linux, "complete_paused":"status_evidence_and_transcript_drain_pending",

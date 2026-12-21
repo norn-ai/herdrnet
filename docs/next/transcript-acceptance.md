@@ -219,7 +219,7 @@ For each guard that selects a process, session or file, or excludes internal con
 
 ## Generation 2 on Linux
 
-The four live methods above retain their generation 1 semantics. The local journal uses a separate registration and cursor. A successful capability check covers the journal protocol, including writer transfer between compatible servers. Check the selected log, current ownership failures and sender support individually. Legacy hook success and the old volatile feed provide no replay guarantee. Global `ready` stays false.
+The four live methods above retain their generation 1 semantics. The local journal uses a separate registration and cursor. A successful capability check covers the journal protocol, including writer transfer between compatible servers. Check the selected log, current ownership failures and sender support individually. Legacy hook success and the old volatile feed provide no replay guarantee. See the per-integration readiness requirements below.
 
 ### Storage and boundaries
 
@@ -461,3 +461,43 @@ Both readers returned 3 while the command was running. agy also recorded a runni
 A separate early Escape probe in agy showed interruption on screen with only USER_INPUT in the file. There is no cancellation proof in that sample. A missing Stop pair, a mismatched body or a missing interruption record can leave an open turn. Check the file and integration before dispatching more input. A later input in an open agy turn joins that turn. Status sampling cannot predict a continuation written after a confirmed idle boundary. The source must remain append-only.
 
 Run `cargo nextest run --locked --bin herdr -E 'test(transcript) | test(agy_status_requires_the_official_stop_pair_for_this_session)'` for focused coverage. The PTY handoff test uses a private presence lock, a real journal transfer marker and a replacement writer without a live service. See the status section of the [mutation audit](transcript-guard-audit.md) for individual checks.
+
+## Registration before the first prompt
+
+Open a fresh process before sending any input. Omit `session_id` only for a new conversation. Explicit resume arguments and takeover require a session. A retry must use the original instance and process. Verify the same log ID, child, foreground group, boot, process birth ticks and conversation epoch after reopening. With the session still unknown, the log holds the boundary and no transcript body. The first official session report completes the stored binding with a conditional update. It cannot advance a cursor. Reading still requires matching writer ownership. The first scan starts at byte zero so it includes a turn already finished when the report arrived.
+
+The Linux check relies on append-only native logs, a consistent host clock and filesystem birth times for files discovered later. Unavailable birth evidence prevents publication. An already identified session may have a pinned startup prefix of at most 512 KiB containing only complete metadata records. Recheck its device, inode, length and digest. A pre-existing transcript with conversation data or historical input copied into a new file must pause with `history_conflict` and a gap. Recheck after reopening the database. Native start records have second precision. The file boundary protects that overlapping second. This assumes trustworthy native records and cannot authenticate rewritten or fabricated history.
+
+### Waiting, timing and control
+
+Use one socket per request. Register before checking the reader position. A commit advancing the high-water mark signals all readers of that log after the journal sync. Each socket obtains a new page through the normal cursor checks. A notification carries no event data. A permanent gap also wakes readers. A rollback or duplicate receipt must produce no event. With 17 idle sockets, disconnect one, verify prompt cleanup, commit and check all 16 remaining responses. Cancel during dispatch as well as during the wait. The socket checks for closure and shutdown at intervals of up to 20 ms. The 25 s limit covers the wait for changes. Ordinary dispatch and transport time can add latency.
+
+Store source time, observation time and the writer's transaction timestamp in `event_times` alongside each new event. The last value is sampled while recording the event, before SQLite commit and directory sync. It does not measure sync completion. Missing values read as null. Preserve the first accepted values on retry and reclaim them with the payload. Duplicate comparison excludes all three. Replay uses sequence numbers. Never infer a missing event or completion from elapsed time.
+
+Submit through local `agent.control` using the pane's terminal ID. This ID exists before the CLI reports a session and follows the terminal across pane moves. The application checks it after draining pending changes, before executing the original handler in the same turn. Test a mismatched terminal with a live hook waiter and a channel collecting input. No bytes, answers, closes or changes in remote answer ownership are permitted. A terminal can run a different foreground program without changing its ID. Managed callers should allocate a new terminal for each process. A separate method ensures older servers reject unsupported guarded operations. Never retry a rejected guard as an unconditional operation.
+
+### Readiness
+
+Start with a negative check immediately after worker startup, including after handoff. Each CLI needs a completed turn committed by this worker and read back through `agent.events` on that active stream. Replaying a prior worker's history alone cannot qualify. Run a controlled verification turn before enabling dispatch. Evidence lasts for the worker lifetime. Require generation 2, an available journal and worker, complete restoration, a healthy transfer, no CLI failures and no paused durable stream of that kind. Check `integrations[cli].ready` separately. Global `ready` requires all three. These flags cover settlement and journal readback. They cannot certify a downstream consumer, hook outbox or a future CLI version.
+
+### Interactive results
+
+On a disposable Linux server, submit a synthetic concatenation prompt through the terminal guard, wait with `wait_ms=25000`, then replay from zero. For each CLI the log held exactly one reply at sequence 1 and one completed end at sequence 2. Its final reference matched the reply's source ID. An incorrect terminal ID returned `instance_mismatch` and left each pane open. All three readiness flags and the global flag became true.
+
+| CLI | First session visible in pane state | File observation to waiting reader |
+| --- | --- | ---: |
+| Claude Code 2.1.352 | Before first input, during startup | 398 ms |
+| Codex 0.177.4 | After first submission, about 0.61 s from the prompt call | 1119 ms |
+| agy 1.6.1 | After first submission, about 3.25 s from the prompt call | 48 ms |
+
+These are individual samples. Poll for the first complete matching native line at roughly 10 ms intervals, then subtract its observation time from receipt time on the same host. Codex uses the completed item. The estimates include transcript polling and settlement delays. They exclude model generation time and may understate latency by the file sampling interval. agy returned an empty page after the first 25 seconds. Continuing at the same cursor delivered the first reply.
+
+A second disposable server ran the final build alongside the full test suite. Five extra waiting sockets per CLI used the same reader as the timed call. All 15 received committed pages. Three capability samples while the sockets waited each took about 1 ms. The first-turn measurements below include concurrent host load. The second turn used only the three timed sockets. These samples do not isolate the cost of fan-out.
+
+| CLI | First reply with 15 additional waits | Second reply with no additional waits |
+| --- | ---: | ---: |
+| Claude | 2332 ms | 990 ms |
+| Codex | 3894 ms | 1513 ms |
+| agy | 4249 ms | 104 ms |
+
+In this run Codex and agy first showed session IDs about 1.92 s and 8.50 s after the prompt call respectively. Both turns replayed exactly once on all three logs with matching final references. Guarded enable and disable succeeded for all three panes. Both disposable sessions were closed after the panes exited.

@@ -1268,3 +1268,58 @@ The Linux follow-up covered 35 single changes. An isolated test build selected o
 | ST33 | Omit the worker's agy proof update | `status_handoff_requires_a_new_idle_observation_without_a_client` |
 | ST34 | Allow a tool-bearing step as the final candidate | `status_agy_tool_or_resumed_cancel_is_not_terminal` |
 | ST35 | Remove the worker's idle observation | `status_handoff_requires_a_new_idle_observation_without_a_client` |
+
+## Fresh sessions, long reads and guarded control
+
+In a separate Linux test build, each listed test passed with all checks intact. Each of the following 48 changes was then enabled individually. Every named test failed with its change enabled. The socket tests include response deadlines. The worker tests use an isolated child PTY. P47 changed only the generated schema in memory before comparison with the original fixture. No mutation switches or changed fixtures are part of the build.
+
+| ID | Removed check or injected fault | Failing test |
+| --- | --- | --- |
+| P01 | Accept takeover without a session | `fresh_binding_preserves_boundary_across_restart` |
+| P02 | Skip the first-file boundary | `fresh_binding_preserves_boundary_across_restart` |
+| P03 | Skip durable session assignment | `fresh_binding_preserves_boundary_across_restart` |
+| P04 | Recapture the boundary on retry | `fresh_binding_preserves_boundary_across_restart` |
+| P05 | Leave the active instance unbound | `fresh_binding_preserves_boundary_across_restart` |
+| P06 | Discard a registration on a missing hook | `fresh_binding_preserves_boundary_across_restart` |
+| P07 | Let old replay certify a new worker | `fresh_binding_preserves_boundary_across_restart` |
+| P08 | Skip the first verified page | `fresh_binding_preserves_boundary_across_restart` |
+| P09 | Remove resume recognition for Codex | `journal_resume_requires_native_session` |
+| P10 | Remove resume recognition for Claude and agy | `journal_resume_requires_native_session` |
+| P11 | Remove resume recognition for agy conversation IDs | `journal_resume_requires_native_session` |
+| P12 | Ignore historical agy input | `fresh_sessions_reject_copied_history_for_every_cli` |
+| P13 | Ignore historical Claude records | `fresh_sessions_reject_copied_history_for_every_cli` |
+| P14 | Ignore historical Codex turns | `fresh_sessions_reject_copied_history_for_every_cli` |
+| P15 | Suppress the post-commit wake | `journal_wait_only_signals_a_committed_advance` |
+| P16 | Signal duplicate retries | `journal_wait_only_signals_a_committed_advance` |
+| P17 | Remove the commit fence and signal a rollback | `journal_wait_only_signals_a_committed_advance` |
+| P18 | Remove the wait limit | `journal_wait_fans_out_and_releases_cancelled_sockets` |
+| P19 | Ignore disconnect during the initial read | `journal_wait_fans_out_and_releases_cancelled_sockets` |
+| P20 | Ignore disconnect while parked | `journal_wait_fans_out_and_releases_cancelled_sockets` |
+| P21 | Leak cancelled registrations | `journal_wait_fans_out_and_releases_cancelled_sockets` |
+| P22 | Wake only one reader | `journal_wait_fans_out_and_releases_cancelled_sockets` |
+| P23 | Return an empty page immediately | `journal_wait_fans_out_and_releases_cancelled_sockets` |
+| P24 | Park on a nonempty page | `journal_wait_fans_out_and_releases_cancelled_sockets` |
+| P25 | Discard source time | `clocks_survive_replay_without_affecting_receipts_or_order` |
+| P26 | Discard observed time | `clocks_survive_replay_without_affecting_receipts_or_order` |
+| P27 | Trust a supplied commit time | `clocks_survive_replay_without_affecting_receipts_or_order` |
+| P28 | Include event clocks in duplicate comparison | `clocks_survive_replay_without_affecting_receipts_or_order` |
+| P29 | Drop the first observation during conversion | `file_keys_follow_native_identity_and_reject_reattribution` |
+| P30 | Bypass terminal comparison for Prompt | `a_reported_agent_request_is_answered_on_the_hook_channel` |
+| P31 | Bypass terminal comparison for Answer | `a_reported_agent_request_is_answered_on_the_hook_channel` |
+| P32 | Bypass terminal comparison for SendKeys | `a_reported_agent_request_is_answered_on_the_hook_channel` |
+| P33 | Bypass terminal comparison for Close | `a_reported_agent_request_is_answered_on_the_hook_channel` |
+| P34 | Bypass terminal comparison for RemoteAnswers | `a_reported_agent_request_is_answered_on_the_hook_channel` |
+| P35 | Ignore unavailable journal | `journal_capabilities_require_a_successful_open` |
+| P36 | Allow partial restoration | `journal_capabilities_require_a_successful_open` |
+| P37 | Ignore failed handoff | `journal_capabilities_require_a_successful_open` |
+| P38 | Ignore a paused stream | `journal_capabilities_require_a_successful_open` |
+| P39 | Assume every CLI is verified | `journal_capabilities_require_a_successful_open` |
+| P40 | Always report global readiness | `journal_capabilities_require_a_successful_open` |
+| P41 | Omit evidence from a verified read | `status_handoff_requires_a_new_idle_observation_without_a_client` |
+| P42 | Forward guarded prompts through the relay | `transcript_event_methods_never_leave_the_local_server` |
+| P43 | Remove the original subscription handler | `subscriptions_drain_retained_bursts_without_per_event_poll_delay` |
+| P44 | Drop unguarded cross-machine close routing | `targets_on_another_machine_go_to_the_relay_without_the_machine` |
+| P45 | Skip the original release of remote answers | `turning_remote_answers_off_closes_pending_requests` |
+| P46 | Suppress delivery of a legacy answer to the hook | `a_reported_agent_request_is_answered_on_the_hook_channel` |
+| P47 | Add terminal_id to the generated generation 1 PaneTarget before shape comparison | `advertised_client_shell_method_shapes_stay_at_the_v1_contract` |
+| P48 | Accept an existing conversation as startup metadata | `fresh_binding_preserves_boundary_across_restart` |

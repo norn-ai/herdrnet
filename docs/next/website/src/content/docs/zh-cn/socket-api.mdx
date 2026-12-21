@@ -637,7 +637,19 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 ### 持久智能体事件
 
-在 Linux 本地服务上查询 `agent.events.info`，核对第 2 代的 `durable_accept`、`continuous_replay`、`ack`、`handoff`。恢复前检查 `journal.error` 和 `journal.streams` 中对应的实例。上述能力仅覆盖显式登记的持久日志。下方实时缓存仍在内存中。端到端集成完成前 `ready` 保持 false。
+在 Linux 本地服务上查询 `agent.events.info`，核对第 2 代的 `durable_accept`、`continuous_replay`、`ack`、`handoff`。恢复前检查 `journal.error` 和 `journal.streams` 中对应的实例。上述能力仅覆盖显式登记的持久日志。下方实时缓存仍在内存中。
+
+分别检查 Claude、Codex、agy 的 `integrations[cli].ready`。日志线程每次启动或交接后都从 false 开始。先运行一轮受控验证，再读回当前线程提交的完成事件 `turn.ended`。日志须健康且已加载完毕，交接无未决问题，该类无读取故障和暂停实例。三类都就绪时全局 `ready` 才为真。此项只验证日志结算，发件箱和消费端需另行检查。
+
+仅新建对话可在首条输入前用 `start=process` 登记并省略 `session_id`。`binding.session` 缺失时保留原实例和日志，首次上报会话后绑定一次。查看 `journal.streams[].session_id` 和 `paused`。发现旧历史时以 `history_conflict` 暂停。恢复和接管必须传 `session_id`（`session_required`）。
+
+`agent.events` 省略 `wait_ms` 或传零时立即读取。最多等待 `max_wait_ms`（25000）毫秒，游标之后有已提交事件即返回。超限返回 `invalid_request`，断开连接可取消。先检查暂停和缺口，空页沿用原位置续等。事件中的 `source_at_ms`、`observed_at_ms`、`committed_at_ms` 为可空的 Unix 毫秒时间。按 `seq` 排序，按 `source_id` 去重。
+
+当 `control` 为 `agent.control` 时，本地调用传入预期 `terminal_id`、`operation` 和原操作的 `params`。支持 `agent.prompt`（仅 target 和 text）、`agent.answer`、`agent.send_keys`、`pane.close` 和 `pane.set_remote_answers`（开启或关闭）。终端缺失或不匹配时返回 `instance_mismatch`，不执行操作。此条件能识别终端替换，无法识别同一终端内的前台进程更替。无条件调用仍用原方法。
+
+```json
+{"id":"guard","method":"agent.control","params":{"terminal_id":"term_example","operation":"agent.prompt","params":{"target":"w1:p1","text":"Hello"}}}
+```
 
 队列满时返回 `journal_busy`。线程退出时报告 `journal_failed`，由接手服务重新启动日志线程。数据库损坏、版本不受支持、使用 WAL 模式或存在 WAL 配套文件时报告 `journal_invalid`。回退后请保留完整目录，恢复兼容的写入器后再重读未确认事件。日志不可用时仍可交接 pane。接手方验证日志并取得写锁后，重新核对能力和日志身份再续读。
 
@@ -670,7 +682,7 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 ```
 
 ```json
-{"id":"next","method":"agent.events","params":{"log_id":"log-from-open","reader":"adapter","after_seq":0}}
+{"id":"next","method":"agent.events","params":{"log_id":"log-from-open","reader":"adapter","after_seq":0,"wait_ms":25000}}
 ```
 
 ```json
@@ -681,7 +693,7 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 {"id":"phase","method":"agent.ingest","params":{"version":1,"log_id":"log-from-open","session_id":"session-7","turn_id":"turn-1","id":"call-1","action":"tool_start"}}
 ```
 
-1. 用稳定的实例名、读者名和预期原生会话 ID 调用 `agent.events.open`。首条输入前用 `process`，接管时用 `takeover` 排除已有字节并等待新轮次。在途工作另行登记。`result.stream` 原子快照包含 `binding`、`log_id`、`ack`、`floor`、`last_seq`。重开须保持绑定一致。用这里的实例日志 ID 替换示例占位值。能力查询中的 ID 标识整个数据库。
+1. 用稳定的实例名和读者名 调用 `agent.events.open`。首条输入前用 `process`，接管时用 `takeover` 排除已有字节并等待新轮次。在途工作另行登记。`result.stream` 原子快照包含 `binding`、`log_id`、`ack`、`floor`、`last_seq`。重开须保持绑定一致。用这里的实例日志 ID 替换示例占位值。能力查询中的 ID 标识整个数据库。
 2. 用本地最后提交的位置调用 `agent.events`，省略 `after_seq` 时从服务端确认位置开始。核对 `log_id`、前驱位置和 `events` 中连续的 `seq`。每项带 `source_id` 和 `event`。读到快照边界后沿同一日志继续，每页最多 64 条。遇到 `cursor_expired`、`cursor_not_delivered`、`journal_gap` 或身份改变，停止推进并核对。来源缺口用 `gap_from_byte` 标明起点，上界未知。
 3. 在本地一次提交事件和游标，再用 `agent.ack` 确认该页的 `through`。确认丢失可重发。读者不能超过已提供的连续位置。全部登记读者确认后才可回收每 256 条组成的完整日志段。新读者从保留下界开始。
 4. 仅在支持 `ingest.version` 1 且有私有持久发件箱时使用 `agent.ingest`。发送前先保存稳定标识和动作阶段。超时或收到 `retry`、`unavailable` 时保留原始操作等待重试。按 `error.code` 核对原因，按 `error.message` 处置。遇到 `review`（`source_conflict`）、`register`（`unknown_log`）或 `rejected` 时，将该条与原因单独隔离，继续发送其他操作。须核对 `result.stream.status` 为 `saved`、日志与动作匹配且 `seq` 为正数。旧 hook 的成功响应不能充当回执。可用阶段为 `tool_start`、`tool_success`、`tool_failure`、`completed`、`cancelled`、`request_open`、`request_withdraw`。请求两阶段都要原始数字 `request_id`，等待连接消失后重报打开只会得到撤回。完成记录仅作证据，公开正文一律来自已核验的文件。

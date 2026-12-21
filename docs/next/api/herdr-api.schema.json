@@ -1422,6 +1422,111 @@
           ],
           "type": "object"
         },
+        "AgentControl": {
+          "oneOf": [
+            {
+              "properties": {
+                "operation": {
+                  "const": "agent.prompt",
+                  "type": "string"
+                },
+                "params": {
+                  "properties": {
+                    "target": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "target",
+                    "text"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "operation",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "operation": {
+                  "const": "agent.answer",
+                  "type": "string"
+                },
+                "params": {
+                  "$ref": "#/schemas/request/$defs/AgentAnswerParams"
+                }
+              },
+              "required": [
+                "operation",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "operation": {
+                  "const": "agent.send_keys",
+                  "type": "string"
+                },
+                "params": {
+                  "$ref": "#/schemas/request/$defs/AgentSendKeysParams"
+                }
+              },
+              "required": [
+                "operation",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "operation": {
+                  "const": "pane.close",
+                  "type": "string"
+                },
+                "params": {
+                  "$ref": "#/schemas/request/$defs/PaneTarget"
+                }
+              },
+              "required": [
+                "operation",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "operation": {
+                  "const": "pane.set_remote_answers",
+                  "type": "string"
+                },
+                "params": {
+                  "$ref": "#/schemas/request/$defs/PaneSetRemoteAnswersParams"
+                }
+              },
+              "required": [
+                "operation",
+                "params"
+              ],
+              "type": "object"
+            }
+          ],
+          "properties": {
+            "terminal_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "terminal_id"
+          ],
+          "type": "object"
+        },
         "AgentDeliverCallNoticeParams": {
           "description": "Queues a notice of a call that an agent on another machine took, for the\ncalling agent in `pane_id`. The notice waits for that agent the way the\nnotices of local calls do.",
           "properties": {
@@ -2744,7 +2849,10 @@
               "type": "string"
             },
             "session_id": {
-              "type": "string"
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "start": {
               "$ref": "#/schemas/request/$defs/JournalStart"
@@ -2756,7 +2864,6 @@
           "required": [
             "target",
             "instance",
-            "session_id",
             "reader",
             "start"
           ],
@@ -2778,6 +2885,14 @@
             },
             "reader": {
               "type": "string"
+            },
+            "wait_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           },
           "required": [
@@ -6345,6 +6460,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/AgentTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.control",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentControl"
             }
           },
           "required": [

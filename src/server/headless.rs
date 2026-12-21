@@ -2988,7 +2988,7 @@ impl HeadlessServer {
 
     fn handle_api_request_with_shutdown_check_inner(
         &mut self,
-        msg: api::ApiRequestMessage,
+        mut msg: api::ApiRequestMessage,
         skip_default_workspace_for_request: bool,
     ) -> bool {
         if self.shutting_down {
@@ -3143,6 +3143,23 @@ impl HeadlessServer {
         };
 
         self.sync_foreground_client_state();
+        // Resolve after draining changes and dispatch in this same app turn.
+        if let api::schema::Method::AgentControl(control) = msg.request.method {
+            let Some(method) = self.app.checked_control(control) else {
+                let response = api::schema::ErrorResponse {
+                    id: msg.request.id,
+                    error: api::schema::ErrorBody {
+                        code: "instance_mismatch".into(),
+                        message: "target terminal changed or unavailable".into(),
+                    },
+                };
+                let _ = msg
+                    .respond_to
+                    .send(serde_json::to_string(&response).unwrap_or_default());
+                return changed;
+            };
+            msg.request.method = method;
+        }
         if let Some(error) = self.agent_read_not_idle_error(&msg.request) {
             let response = serde_json::to_string(&api::schema::ErrorResponse {
                 id: msg.request.id.clone(),

@@ -106,7 +106,7 @@ impl Reader {
             "completed"
         };
         self.publish(
-            json!({"type":"turn.ended","source":self.cli,"turn_id":self.turn,
+            json!({"type":"turn.ended","observed_at_ms":now_unix_ms(),"source":self.cli,"turn_id":self.turn,
             "inputs":self.inputs,"reason":reason,"evidence":"status_idle",
             "offset":self.offset,"final":self.settlement.candidate}),
         );

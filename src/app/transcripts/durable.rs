@@ -17,7 +17,7 @@ fn facts(b: &Binding, reader: &mut Reader) -> Vec<Fact> {
         .map(|mut event| {
             let key = crate::transcript::source_id(&b.cli, &b.session, &event);
             if let Some(map) = event.as_object_mut() {
-                for k in ["seq", "committed_at_ms", "observed_at_ms"] {
+                for k in ["seq", "committed_at_ms"] {
                     map.remove(k);
                 }
             }
@@ -44,6 +44,7 @@ struct Status {
 
 #[derive(Default)]
 struct Lane {
+    first_settled: Option<u64>,
     status: Status,
     // This observation is intentionally local to the current writer. An
     // imported status sequence can never confirm a pre-handoff observation.
@@ -78,6 +79,7 @@ impl Lane {
             saved,
             status: Status::default(),
             observed: None,
+            first_settled: None,
         })
     }
     fn persist(&mut self, db: &mut Store, log: &str, b: &Binding) -> Result<()> {
@@ -115,7 +117,14 @@ impl Lane {
                 state[key] = self.saved[key].clone();
             }
         }
-        db.save_with_ids(log, self.rev, &state, &events, &ids)?;
+        let seqs = db.save_with_ids(log, self.rev, &state, &events, &ids)?;
+        if self.first_settled.is_none() {
+            self.first_settled = events
+                .iter()
+                .zip(seqs)
+                .find(|(e, _)| e.event["type"] == "turn.ended" && e.event["reason"] == "completed")
+                .map(|(_, n)| n);
+        }
         self.saved = state;
         self.rev += 1;
         Ok(())
@@ -173,6 +182,9 @@ impl Lane {
             return Ok(());
         }
         let reason = self.scan.error;
+        if reason == Some("history_conflict") {
+            return Err(Failure("history_conflict"));
+        }
         if let Some(reader) = self.scan.reader.as_mut() {
             let mut proof = false;
             if reason.is_none()
@@ -247,7 +259,7 @@ fn ingest(db: &mut Store, p: Ingest, session: &str, waiting: bool) -> Result<Val
         action = JournalAction::RequestWithdraw
     }
     let key = json!(["hook", session, p.turn_id, p.id, action]);
-    let body = json!({"type":"integration","session_id":session,"turn_id":p.turn_id,"id":p.id,"action":action,"request_id":p.request_id});
+    let body = json!({"type":"integration","observed_at_ms":crate::wall_clock::now_unix_ms(),"session_id":session,"turn_id":p.turn_id,"id":p.id,"action":action,"request_id":p.request_id});
     let seq = db.append(&p.log_id, &Fact::new(key, body))?;
     Ok(json!({"status":"saved","log_id":p.log_id,"seq":seq,"action":action}))
 }

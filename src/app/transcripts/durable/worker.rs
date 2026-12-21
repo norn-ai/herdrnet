@@ -33,15 +33,139 @@ pub(super) struct Identity {
     pub(super) start_ticks: u64,
     epoch: u64,
     pub(super) cli: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fresh: Option<Boundary>,
     start: JournalStart,
 }
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+struct Boundary {
+    at: std::time::SystemTime,
+    prefix: Option<StartupPrefix>,
+}
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+struct StartupPrefix {
+    device: u64,
+    inode: u64,
+    end: u64,
+    digest: String,
+}
+impl Boundary {
+    // Some CLIs create a rollout with startup metadata before the first
+    // prompt. Pin only an entirely recognized, complete metadata prefix.
+    fn capture(i: &Identity) -> Result<Self> {
+        use std::os::unix::fs::FileExt;
+        let mut boundary = Self {
+            at: std::time::SystemTime::now(),
+            prefix: None,
+        };
+        if i.session.is_empty() {
+            return Ok(boundary);
+        }
+        let snapshot = platform::owned_transcript(i.child, &i.cli, &i.session, &Default::default());
+        match snapshot {
+            Ok((owner, file, end)) if (owner.pid, owner.born) == (i.pid, i.start_ticks) => {
+                if end > 512 * 1024 {
+                    return Ok(boundary);
+                }
+                let mut bytes = vec![0; end as usize];
+                file.read_exact_at(&mut bytes, 0)
+                    .map_err(|_| Failure("read_failed"))?;
+                if bytes.split_inclusive(|c| *c == 10).all(|line| {
+                    line.ends_with(b"\n")
+                        && serde_json::from_slice::<Value>(line).is_ok_and(|v| {
+                            matches!(
+                                (i.cli.as_str(), v["type"].as_str()),
+                                ("codex", Some("session_meta"))
+                                    | ("claude", Some("file-history-snapshot"))
+                            )
+                        })
+                }) {
+                    boundary.prefix = Some(StartupPrefix {
+                        device: owner.device,
+                        inode: owner.inode,
+                        end,
+                        digest: format!("{:x}", Sha256::digest(&bytes)),
+                    });
+                }
+            }
+            Err("awaiting_records") => {}
+            _ => return Err(Failure("ownership_unverified")),
+        }
+        Ok(boundary)
+    }
+    fn verify(&self, (owner, file, end): &Snapshot) -> Result<()> {
+        if let Some(prefix) = &self.prefix {
+            use std::os::unix::fs::FileExt;
+            if prefix.end > 512 * 1024
+                || (owner.device, owner.inode) != (prefix.device, prefix.inode)
+                || *end < prefix.end
+            {
+                return Err(Failure("history_conflict"));
+            }
+            let mut bytes = vec![0; prefix.end as usize];
+            file.read_exact_at(&mut bytes, 0)
+                .map_err(|_| Failure("read_failed"))?;
+            if format!("{:x}", Sha256::digest(&bytes)) != prefix.digest {
+                return Err(Failure("history_conflict"));
+            }
+        } else if file
+            .metadata()
+            .and_then(|m| m.created())
+            .map_err(|_| Failure("ownership_unverified"))?
+            < self.at
+        {
+            return Err(Failure("history_conflict"));
+        }
+        Ok(())
+    }
+}
 impl Identity {
+    fn registration(p: &Pane, open: &crate::api::schema::JournalOpen, db: &Store) -> Result<Self> {
+        if let Some(id) = &open.session_id {
+            let mut current = Self::capture(p, id, open.start.clone())?;
+            if let Some(value) = db.existing(&open.instance)? {
+                let stored: Self =
+                    serde_json::from_value(value).map_err(|_| Failure("journal_invalid"))?;
+                current.fresh = stored.fresh;
+            }
+            return Ok(current);
+        }
+        if open.start != JournalStart::Process {
+            return Err(Failure("session_required"));
+        }
+        let mut current = Self::process(p, p.session.as_deref(), JournalStart::Process)?;
+        if let Some(value) = db.existing(&open.instance)? {
+            let stored: Self =
+                serde_json::from_value(value).map_err(|_| Failure("journal_invalid"))?;
+            if stored.fresh.is_none()
+                || (!stored.session.is_empty()
+                    && p.session.as_ref().is_some_and(|s| s != &stored.session))
+            {
+                return Err(Failure("instance_conflict"));
+            }
+            current.fresh = stored.fresh;
+            current.session = stored.session;
+        } else {
+            if platform::journal_resume(current.pid, &current.cli)
+                .ok_or(Failure("ownership_unverified"))?
+            {
+                return Err(Failure("session_required"));
+            }
+            current.fresh = Some(Boundary::capture(&current)?);
+        }
+        Ok(current)
+    }
     fn capture(p: &Pane, session: &str, start: JournalStart) -> Result<Self> {
+        Self::process(p, Some(session), start)
+    }
+    fn process(p: &Pane, known: Option<&str>, start: JournalStart) -> Result<Self> {
+        let session = known.unwrap_or_default();
         let cli = p.cli.as_deref().ok_or(Failure("ownership_unverified"))?;
         if p.exited
             || !matches!(cli, "agy" | "claude" | "codex")
-            || session.is_empty()
+            || known == Some("")
             || !session
                 .bytes()
                 .all(|x| x.is_ascii_alphanumeric() || x == b'-')
@@ -61,6 +185,7 @@ impl Identity {
             epoch: p.epoch,
             cli: cli.into(),
             session: session.into(),
+            fresh: None,
             start,
         })
     }
@@ -111,7 +236,9 @@ impl Active {
             return self.lane.retire(db, log, &b, sweep);
         }
         if let Some(p) = pane {
-            if p.epoch != i.epoch || p.session.as_ref().is_some_and(|s| s != &i.session) {
+            if p.epoch != i.epoch
+                || !i.session.is_empty() && p.session.as_ref().is_some_and(|s| s != &i.session)
+            {
                 return Err(Failure("binding_changed"));
             }
         }
@@ -126,6 +253,23 @@ impl Active {
         if i.start == JournalStart::Takeover && self.lane.rev == 0 {
             return Err(Failure("takeover_pending"));
         }
+        if i.session.is_empty() {
+            let p = pane.ok_or(Failure("ownership_unverified"))?;
+            let Some(session) = p.session.as_deref() else {
+                return Ok(());
+            };
+            let mut next = Identity::capture(p, session, JournalStart::Process)?;
+            next.fresh = i.fresh.clone();
+            let mut expected = i.clone();
+            expected.session = session.into();
+            if next != expected {
+                return Err(Failure("binding_changed"));
+            }
+            db.bind_session(log, &json!(i), &json!(next))?;
+            self.identity = next;
+        }
+        let i = &self.identity;
+        let b = i.binding();
         let p = pane
             .filter(|p| i.matches(p))
             .ok_or(Failure("ownership_unverified"))?;
@@ -133,6 +277,28 @@ impl Active {
             .map_err(Failure)?;
         if (snapshot.0.pid, snapshot.0.born) != (i.pid, i.start_ticks) {
             return Err(Failure("ownership_unverified"));
+        }
+        if let Some(boundary) = &i.fresh {
+            if p.session.is_none() {
+                return Err(Failure("ownership_unverified"));
+            }
+            if self.lane.rev == 0 {
+                boundary.verify(&snapshot)?;
+            }
+            self.lane
+                .scan
+                .reader
+                .get_or_insert_with(|| {
+                    // Native turn starts have second precision. File birth or
+                    // a pinned metadata prefix covers the overlapping second.
+                    let since = boundary
+                        .at
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    Reader::new(&b.cli, &b.session, snapshot.0.since.max(since))
+                })
+                .fresh = true;
         }
         // A path can rotate between polls. Freeze the old descriptor and
         // reconcile its tail before reporting the unknown successor boundary.
@@ -173,6 +339,7 @@ impl Active {
     }
 }
 struct Session {
+    verified: std::collections::BTreeSet<String>,
     db: Store,
     active: HashMap<String, Active>,
     imports: HashMap<u32, Identity>,
@@ -189,6 +356,7 @@ impl Session {
     fn resume(db: Store, expected: bool) -> Result<Self> {
         let mut s = Self {
             retirements: db.retirements()?,
+            verified: Default::default(),
             db,
             active: HashMap::new(),
             imports: HashMap::new(),
@@ -272,7 +440,7 @@ impl Session {
                 let pane = panes
                     .get(&p.target)
                     .ok_or(Failure("ownership_unverified"))?;
-                let identity = Identity::capture(pane, &p.session_id, p.start)?;
+                let identity = Identity::registration(pane, &p, &self.db)?;
                 let binding =
                     serde_json::to_value(&identity).map_err(|_| Failure("journal_invalid"))?;
                 let mut result = self.db.register(&p.instance, &p.reader, &binding)?;
@@ -283,7 +451,7 @@ impl Session {
                 let active = self.active.entry(log.clone()).or_insert(Active {
                     identity: identity.clone(),
                     lane: Lane::load(&self.db, &log)?,
-                    error: None,
+                    error: self.db.fault(&log)?,
                     retry: None,
                     waiting_since: None,
                 });
@@ -299,7 +467,25 @@ impl Session {
                 result["version"] = json!(1);
                 Ok(result)
             }
-            Method::AgentJournalRead(p) => self.db.read(&p.log_id, &p.reader, p.after_seq),
+            Method::AgentJournalRead(p) => {
+                let page = self.db.read(&p.log_id, &p.reader, p.after_seq)?;
+                if let Some(a) = self.active.get(&p.log_id) {
+                    if a.error.is_none()
+                        && a.lane.first_settled.is_some_and(|first| {
+                            page["events"].as_array().is_some_and(|events| {
+                                events.iter().any(|e| {
+                                    e["seq"].as_u64() >= Some(first)
+                                        && e["event"]["type"] == "turn.ended"
+                                        && e["event"]["reason"] == "completed"
+                                })
+                            })
+                        })
+                    {
+                        self.verified.insert(a.identity.cli.clone());
+                    }
+                }
+                Ok(page)
+            }
             Method::AgentJournalAck(p) => self.db.ack(&p.log_id, &p.reader, p.through),
             Method::AgentJournalRetireReader(p) => {
                 if !p.confirm {
@@ -321,6 +507,11 @@ impl Session {
                 }
                 let active = self.active.get(&p.log_id).ok_or(Failure("unknown_log"))?;
                 let i = &active.identity;
+                if i.session.is_empty()
+                    || (i.fresh.is_some() && (active.lane.rev == 0 || active.error.is_some()))
+                {
+                    return Err(Failure("ownership_unverified"));
+                }
                 let waiting = panes
                     .values()
                     .filter(|v| i.matches(v) && !v.exited && v.session.is_some())
@@ -383,7 +574,8 @@ impl Session {
             let permanent = matches!(
                 a.error,
                 Some(
-                    "source_conflict"
+                    "history_conflict"
+                        | "source_conflict"
                         | "binding_changed"
                         | "source_changed"
                         | "file_truncated"
@@ -432,7 +624,10 @@ impl Session {
                     }
                     if matches!(
                         reason,
-                        "source_changed" | "file_truncated" | "binding_changed"
+                        "history_conflict"
+                            | "source_changed"
+                            | "file_truncated"
+                            | "binding_changed"
                     ) {
                         if let Err(e) = self.db.mark_gap(log, reason) {
                             a.error = Some(e.0);
@@ -453,10 +648,10 @@ impl Session {
             };
             let gap = matches!(
                 paused,
-                Some("source_changed" | "binding_changed" | "file_truncated")
+                Some("history_conflict" | "source_changed" | "binding_changed" | "file_truncated")
             )
             .then(|| a.lane.saved["position"].as_u64().unwrap_or(0));
-            states.push(json!({"log_id":log,"cli":a.identity.cli,"paused":paused,"elapsed_ms":elapsed.map(|d|d.as_millis()),"gap_from_byte":gap,"position":a.lane.saved["position"],"pending":a.lane.saved["pending"]}));
+            states.push(json!({"log_id":log,"cli":a.identity.cli,"session_id":(!a.identity.session.is_empty()).then_some(&a.identity.session),"paused":paused,"elapsed_ms":elapsed.map(|d|d.as_millis()),"gap_from_byte":gap,"position":a.lane.saved["position"],"pending":a.lane.saved["pending"]}));
         }
         self.active
             .retain(|_, entry| !entry.lane.closed || entry.error.is_some());
@@ -466,7 +661,7 @@ impl Session {
         };
         let more = blocked.len() > 64;
         blocked.truncate(64);
-        json!({"version":1,"streams":states,"error":error,"journal_id":self.db.id().ok(),"transfer":self.transfer,"loading":self.next.is_some(),"recent_retirements":self.retirements,"blocked_readers":blocked,"more_blocked_readers":more})
+        json!({"version":1,"verified":self.verified,"streams":states,"error":error,"journal_id":self.db.id().ok(),"transfer":self.transfer,"loading":self.next.is_some(),"recent_retirements":self.retirements,"blocked_readers":blocked,"more_blocked_readers":more})
     }
 }
 
@@ -1005,8 +1200,13 @@ impl App {
             p.target = target.terminal_id;
         }
         let j = &self.transcripts.journal;
-        if let Ok(mut panes) = j.panes.lock() {
-            *panes = self.sample_panes();
+        if !matches!(
+            request.method,
+            Method::AgentJournalRead(_) | Method::AgentJournalAck(_)
+        ) {
+            if let Ok(mut panes) = j.panes.lock() {
+                *panes = self.sample_panes();
+            }
         }
         let id = request.id.clone();
         if let Err(error) = j.submit(Work::Call(Box::new(request), response.clone())) {
@@ -1028,6 +1228,119 @@ mod tests {
     #[test]
     fn status_handoff_requires_a_new_idle_observation_without_a_client() {
         platform::AgyHelp::with_foreground_agy("app::transcripts::durable::worker::tests::status_handoff_requires_a_new_idle_observation_without_a_client", exercise_status_handoff);
+    }
+
+    #[test]
+    fn fresh_binding_preserves_boundary_across_restart() {
+        platform::AgyHelp::with_foreground_agy("app::transcripts::durable::worker::tests::fresh_binding_preserves_boundary_across_restart",exercise_fresh);
+    }
+    fn exercise_fresh() {
+        let home = std::env::home_dir().unwrap();
+        let path =
+            home.join(".gemini/antigravity-cli/brain/main/.system_generated/logs/transcript.jsonl");
+        let mut rows = candidate_rows("agy");
+        for row in &mut rows {
+            row["created_at"] = json!("2099-01-01T00:00:00Z");
+        }
+        let mut panes = Panes::from([(
+            "pane".into(),
+            Pane {
+                child: std::process::id(),
+                epoch: 7,
+                imported_without_epoch: false,
+                cli: Some("agy".into()),
+                session: None,
+                held: false,
+                exited: false,
+                status: Status {
+                    idle: Some(1),
+                    agy_stop: Some((u64::MAX, Sha256::digest(b"Choose?").into())),
+                },
+                waiting: HashMap::new(),
+            },
+        )]);
+        let open = |start| {
+            Method::AgentJournalOpen(crate::api::schema::JournalOpen {
+                target: "pane".into(),
+                instance: "fresh".into(),
+                reader: "r".into(),
+                session_id: None,
+                start,
+            })
+        };
+        for case in ["existing", "known", "copied", "new"] {
+            let root = home.join(case);
+            let mut s = Session::open(&root).unwrap();
+            assert_eq!(
+                s.api(open(JournalStart::Takeover), &panes),
+                Err(Failure("session_required"))
+            );
+            panes.get_mut("pane").unwrap().session = (case == "known").then(|| "main".into());
+            if matches!(case, "existing" | "known") {
+                fs::write(&path, lines(&rows)).unwrap()
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            let result = s.api(open(JournalStart::Process), &panes).unwrap();
+            let log = result["log_id"].as_str().unwrap();
+            assert_eq!(result["binding"]["session"].is_null(), case != "known");
+            drop(s);
+            std::thread::sleep(Duration::from_millis(20));
+            if case == "new" {
+                fs::write(&path, lines(&rows)).unwrap()
+            }
+            if case == "copied" {
+                let mut old = rows.clone();
+                old[0]["created_at"] = json!("2000-01-01T00:00:00Z");
+                fs::write(&path, lines(&old)).unwrap()
+            }
+            let mut s = Session::open(&root).unwrap();
+            assert_eq!(s.api(open(JournalStart::Process), &panes).unwrap(), result);
+            s.poll(&panes);
+            assert_eq!(s.db.read(log, "r", None).unwrap()["last_seq"], 0);
+            panes.get_mut("pane").unwrap().session = Some("main".into());
+            s.poll(&panes);
+            s.poll(&panes);
+            assert_eq!(s.db.binding(log).unwrap()["session"], "main");
+            assert!(s.verified.is_empty());
+            drop(s);
+            let mut s = Session::open(&root).unwrap();
+            s.poll(&panes);
+            let page = s.db.read(log, "r", None).unwrap();
+            if case != "new" {
+                assert_eq!(page["paused"], "history_conflict", "{case}");
+                assert_eq!(page["last_seq"], 0);
+                assert_eq!(page["gap_from_byte"], 0);
+            } else {
+                assert_eq!(page["last_seq"], 5, "{page}");
+                let Method::AgentJournalOpen(mut explicit) = open(JournalStart::Process) else {
+                    unreachable!()
+                };
+                explicit.session_id = Some("main".into());
+                assert_eq!(
+                    s.api(Method::AgentJournalOpen(explicit), &panes).unwrap()["log_id"],
+                    log
+                );
+                assert_eq!(
+                    page["events"][4]["event"]["final"],
+                    page["events"][3]["source_id"]
+                );
+                let read = || {
+                    Method::AgentJournalRead(crate::api::schema::JournalRead {
+                        log_id: log.into(),
+                        reader: "r".into(),
+                        after_seq: None,
+                        wait_ms: None,
+                    })
+                };
+                s.api(read(), &panes).unwrap();
+                assert!(s.verified.is_empty());
+                panes.get_mut("pane").unwrap().session = Some("different".into());
+                s.poll(&panes);
+                assert_eq!(s.db.fault(log).unwrap(), Some("binding_changed"));
+                assert_eq!(s.db.binding(log).unwrap()["session"], "main");
+            }
+        }
     }
 
     fn exercise_status_handoff() {
@@ -1064,7 +1377,7 @@ mod tests {
                     target: "pane".into(),
                     instance: "lab".into(),
                     reader: "offline".into(),
-                    session_id: "main".into(),
+                    session_id: Some("main".into()),
                     start: JournalStart::Process,
                 }),
                 &panes,
@@ -1089,7 +1402,19 @@ mod tests {
         );
         successor.poll(&panes);
         successor.poll(&panes);
-        let page = successor.db.read(log, "offline", None).unwrap();
+        assert!(successor.verified.is_empty());
+        let page = successor
+            .api(
+                Method::AgentJournalRead(crate::api::schema::JournalRead {
+                    log_id: log.into(),
+                    reader: "offline".into(),
+                    after_seq: None,
+                    wait_ms: None,
+                }),
+                &panes,
+            )
+            .unwrap();
+        assert!(successor.verified.contains("agy"));
         assert_eq!(page["last_seq"], 5);
         assert_eq!(
             page["events"][4]["event"]["final"],
@@ -1132,7 +1457,7 @@ mod tests {
                 target: "pane".into(),
                 instance: "first".into(),
                 reader: "adapter".into(),
-                session_id: "main".into(),
+                session_id: Some("main".into()),
                 start: JournalStart::Process,
             })
         };
@@ -1514,7 +1839,7 @@ mod measurement {
                             target: name.clone(),
                             instance: name.clone(),
                             reader: "reader".into(),
-                            session_id: name.clone(),
+                            session_id: Some(name.clone()),
                             start: JournalStart::Process,
                         }),
                         &panes,
@@ -1568,6 +1893,7 @@ mod transfer {
             epoch: 1,
             cli: "codex".into(),
             session: "main".into(),
+            fresh: None,
             start: JournalStart::Process,
         };
         let r = db
@@ -2163,7 +2489,34 @@ mod fault_tests {
             Ok(Some(id))
         );
         assert_eq!(app.transcripts.info()["durable_accept"], true);
+        let status = app.transcripts.journal.status.clone();
+        let healthy = json!({"journal_id":"test","verified":["agy","codex","claude"],"streams":[],"loading":false});
+        for (field, value) in [
+            ("verified", json!(["agy", "claude"])),
+            (
+                "streams",
+                json!([{"cli":"codex","paused":"awaiting_metadata"}]),
+            ),
+            ("error", json!("journal_failed")),
+            ("journal_id", Value::Null),
+            ("loading", json!(true)),
+            ("handoff_error", json!("failed")),
+            ("transfer", json!("handoff_interrupted")),
+        ] {
+            *status.lock().unwrap() = healthy.clone();
+            assert_eq!(app.transcripts.info()["ready"], true);
+            status.lock().unwrap()[field] = value;
+            let info = app.transcripts.info();
+            assert_eq!(info["ready"], false, "{field}");
+            assert_eq!(info["integrations"]["codex"]["ready"], false);
+            assert_eq!(
+                info["integrations"]["agy"]["ready"],
+                matches!(field, "verified" | "streams")
+            );
+        }
+        *status.lock().unwrap() = healthy;
         app.transcripts.journal.close();
+        assert_eq!(app.transcripts.info()["ready"], false);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2260,7 +2613,7 @@ mod fault_tests {
                 target,
                 instance: "fixture".into(),
                 reader: "reader".into(),
-                session_id: "foreign".into(),
+                session_id: Some("foreign".into()),
                 start: JournalStart::Process,
             })
         };

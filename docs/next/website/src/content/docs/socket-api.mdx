@@ -987,7 +987,19 @@ Use `seq` when a hook may send updates out of order. For the same `source`, repo
 
 ### Durable agent events
 
-On a local Linux server, check `agent.events.info` for generation 2, `durable_accept`, `continuous_replay`, `ack` and `handoff`. Check `journal.error` and the matching `journal.streams` entry before resuming. These flags cover explicitly managed journals. The live cache below remains volatile. `ready` stays false until end-to-end integration is available.
+On a local Linux server, check `agent.events.info` for generation 2, `durable_accept`, `continuous_replay`, `ack` and `handoff`. Check `journal.error` and the matching `journal.streams` entry before resuming. These flags cover explicitly managed journals. The live cache below remains volatile.
+
+Check `integrations[cli].ready` separately for Claude, Codex and agy. Each starts false on worker startup, including handoff. Run a controlled turn and read its completed `turn.ended` from the current writer. The journal must be healthy and fully restored with no unresolved handoff, CLI failure or paused stream for that CLI. Global `ready` requires all three. This verifies journal settlement only. Check your own outbox and consumer separately.
+
+For a new conversation only, open with `start=process` before the first prompt and omit `session_id`. Keep the same instance and log while `binding.session` is absent. The first reported session binds once. Check `journal.streams[].session_id` and `paused`. An old transcript pauses with `history_conflict`. Supply `session_id` on resume and takeover (`session_required`).
+
+On `agent.events`, omit `wait_ms` or use zero for an immediate read. Values through `max_wait_ms` (25000) wait for committed events after the cursor. Larger values return `invalid_request`. Close the connection to cancel. Repeat empty reads at the same position. Inspect pauses and gaps first. Each event carries nullable Unix milliseconds in `source_at_ms`, `observed_at_ms` and `committed_at_ms`. Order by `seq` and deduplicate by `source_id`.
+
+When `control` is `agent.control`, send the expected `terminal_id`, an `operation` and its usual `params` locally. Operations are `agent.prompt` (target and text only), `agent.answer`, `agent.send_keys`, `pane.close` and `pane.set_remote_answers` (enable or disable). A missing or different terminal returns `instance_mismatch` without acting. This guards terminal replacement. It cannot detect a new foreground process inside the same terminal. Keep the original method names for unconditional calls.
+
+```json
+{"id":"guard","method":"agent.control","params":{"terminal_id":"term_example","operation":"agent.prompt","params":{"target":"w1:p1","text":"Hello"}}}
+```
 
 A full queue returns `journal_busy`. A stopped worker reports `journal_failed` until a replacement server takes over. A damaged journal, unsupported schema, WAL format or WAL sidecar reports `journal_invalid`. After a downgrade, keep the directory intact and restore a compatible writer to replay unacknowledged events. Pane handoff can proceed with the journal unavailable. Wait for the successor to verify the journal and acquire its lock, then recheck capabilities and identity before replay.
 
@@ -1020,7 +1032,7 @@ Use `confirm=true` only after reconciling the reader. Omission returns `invalid_
 ```
 
 ```json
-{"id":"next","method":"agent.events","params":{"log_id":"log-from-open","reader":"adapter","after_seq":0}}
+{"id":"next","method":"agent.events","params":{"log_id":"log-from-open","reader":"adapter","after_seq":0,"wait_ms":25000}}
 ```
 
 ```json
@@ -1031,7 +1043,7 @@ Use `confirm=true` only after reconciling the reader. Omission returns `invalid_
 {"id":"phase","method":"agent.ingest","params":{"version":1,"log_id":"log-from-open","session_id":"session-7","turn_id":"turn-1","id":"call-1","action":"tool_start"}}
 ```
 
-1. Call `agent.events.open` with a stable instance, reader and expected native session. Use `process` before first input or `takeover` to exclude existing bytes and wait for a fresh turn. Register in-flight work separately. The atomic snapshot in `result.stream` contains `binding`, `log_id`, `ack`, `floor` and `last_seq`. Reopening requires the same binding. Use this per-instance log ID in place of the examples' placeholder. The ID in server info identifies the whole database.
+1. Call `agent.events.open` with a stable instance and reader. Use `process` before first input or `takeover` to exclude existing bytes and wait for a fresh turn. Register in-flight work separately. The atomic snapshot in `result.stream` contains `binding`, `log_id`, `ack`, `floor` and `last_seq`. Reopening requires the same binding. Use this per-instance log ID in place of the examples' placeholder. The ID in server info identifies the whole database.
 2. Call `agent.events` from your last committed position. Omitting `after_seq` starts at the server acknowledgment. Verify `log_id`, predecessor and consecutive `seq` values in `events`. Each entry carries `source_id` and `event`. Read through the snapshot boundary and continue on the same log. Pages contain up to 64 events. Stop and reconcile on `cursor_expired`, `cursor_not_delivered`, `journal_gap` or a changed identity. A source gap reports `gap_from_byte` with an unknown upper bound.
 3. Commit the page and cursor together locally, then send its `through` via `agent.ack`. Repeat lost acknowledgments. A reader cannot advance past its offered prefix. Complete segments of 256 entries become reclaimable after every registered reader acknowledges them. A new reader starts at the retained floor.
 4. Use `agent.ingest` only with `ingest.version` 1 and a private durable outbox. Persist stable identifiers and the phase before sending. On timeout, `retry` or `unavailable`, keep the original operation pending. Inspect `error.code` and use `error.message` for disposition. Isolate `review` (`source_conflict`), `register` (`unknown_log`) and `rejected` individually with their reasons and continue sending other operations. Require `result.stream.status` equal to `saved`, matching log and action, and a positive `seq`. Legacy hook success gives no receipt. The allowed phases are `tool_start`, `tool_success`, `tool_failure`, `completed`, `cancelled`, `request_open` and `request_withdraw`. Both request phases require the original numeric `request_id`. An open without a live waiter returns a withdrawal. Completion is evidence only. All public text comes from verified files.

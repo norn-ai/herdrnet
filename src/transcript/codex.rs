@@ -45,6 +45,9 @@ impl Reader {
         if kind == "task_started" {
             let turn = required(&p["turn_id"])?;
             if p["started_at"].as_u64().ok_or("missing_start")? < self.since {
+                if self.fresh {
+                    return Err("history_conflict");
+                }
                 return Ok(());
             }
             if self.end.is_some() && !held {

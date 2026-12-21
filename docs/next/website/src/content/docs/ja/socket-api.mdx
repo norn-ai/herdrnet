@@ -641,7 +641,19 @@ workspace の get/list 応答は結果の `tokens` マップを公開し、ス�
 
 ### エージェントイベントの永続化
 
-Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世代の `durable_accept`、`continuous_replay`、`ack`、`handoff` を確認します。再開前に `journal.error` と `journal.streams` の該当項目を確認します。対象は明示的に登録した永続ログに限ります。下記のライブキャッシュは揮発性です。統合が完了するまで `ready` は false です。
+Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世代の `durable_accept`、`continuous_replay`、`ack`、`handoff` を確認します。再開前に `journal.error` と `journal.streams` の該当項目を確認します。対象は明示的に登録した永続ログに限ります。下記のライブキャッシュは揮発性です。
+
+Claude、Codex、agy ごとに `integrations[cli].ready` を確認します。ワーカーの起動時や引き継ぎ直後は false です。検証用に 1 ターン実行し、現在のワーカーが記録した完了イベント `turn.ended` を読み取ります。ログの復元が完了し、引き継ぎに未解決の問題がなく、対象 CLI に読み取り障害や一時停止中のストリームがないことも必要です。3 種類すべてが使用可能になると全体の `ready` が true になります。送信キューと受信側は別途確認してください。
+
+新規の会話に限り、最初の入力前に `start=process` で登録し、`session_id` を省略できます。`binding.session` がなくても同じインスタンスとログを使います。最初に報告されたセッションに一度だけ関連付けます。`journal.streams[].session_id` と `paused` を確認してください。過去の履歴があると `history_conflict` で停止します。再開と引き継ぎには `session_id` が必要です（`session_required`）。
+
+`agent.events` の `wait_ms` が未指定またはゼロなら即時に読み取ります。カーソル以降に確定したイベントが届くまで最大 `max_wait_ms`（25000）ミリ秒待機できます。上限を超えると `invalid_request` が返ります。切断すると待機を中止します。空のページでは停止や欠落を確認し、同じ位置で待機を続けます。イベントの `source_at_ms`、`observed_at_ms`、`committed_at_ms` は Unix 時刻のミリ秒値または null です。順序には `seq`、重複排除には `source_id` を使います。
+
+`control` が `agent.control` の場合、ローカルで想定する `terminal_id`、`operation`、元の操作の `params` を渡します。`agent.prompt`（target と text のみ）、`agent.answer`、`agent.send_keys`、`pane.close`、`pane.set_remote_answers`（有効化と無効化）に対応します。端末がない場合や一致しない場合は操作せず `instance_mismatch` を返します。同一端末内のフォアグラウンドプロセスの交代は検出できません。条件を付けない場合は元のメソッドを使います。
+
+```json
+{"id":"guard","method":"agent.control","params":{"terminal_id":"term_example","operation":"agent.prompt","params":{"target":"w1:p1","text":"Hello"}}}
+```
 
 キューが満杯のときは `journal_busy`、ワーカー終了時は `journal_failed`、データベースの破損、未対応のスキーマ、WAL 形式または WAL 関連ファイルを検出したときは `journal_invalid` が返ります。ダウングレード後はディレクトリをそのまま残し、対応するバージョンに戻してから未確認のイベントを再読してください。ログを利用できなくてもペインの引き継ぎは続行できます。引き継ぎ先がワーカーを起動し、ログを検証して書き込みロックを取得した後、機能とログ ID を再確認してから読み取りを再開します。
 
@@ -674,7 +686,7 @@ Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世�
 ```
 
 ```json
-{"id":"next","method":"agent.events","params":{"log_id":"log-from-open","reader":"adapter","after_seq":0}}
+{"id":"next","method":"agent.events","params":{"log_id":"log-from-open","reader":"adapter","after_seq":0,"wait_ms":25000}}
 ```
 
 ```json
@@ -685,7 +697,7 @@ Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世�
 {"id":"phase","method":"agent.ingest","params":{"version":1,"log_id":"log-from-open","session_id":"session-7","turn_id":"turn-1","id":"call-1","action":"tool_start"}}
 ```
 
-1. 固定のインスタンス名、読者名、想定するネイティブセッション ID で `agent.events.open` を呼びます。最初の入力前は `process`、既存のバイト列を除外して次のターンを待つ場合は `takeover` を指定します。進行中の作業は別途登録します。`result.stream` の同一時点のスナップショットには `binding`、`log_id`、`ack`、`floor`、`last_seq` が含まれます。再登録には同じバインドが必要です。例の仮の値をこのインスタンスのログ ID に置き換えます。サーバー情報の ID はデータベース全体を識別します。
+1. 固定のインスタンス名と読者名で `agent.events.open` を呼びます。最初の入力前は `process`、既存のバイト列を除外して次のターンを待つ場合は `takeover` を指定します。進行中の作業は別途登録します。`result.stream` の同一時点のスナップショットには `binding`、`log_id`、`ack`、`floor`、`last_seq` が含まれます。再登録には同じバインドが必要です。例の仮の値をこのインスタンスのログ ID に置き換えます。サーバー情報の ID はデータベース全体を識別します。
 2. ローカルで最後にコミットした位置から `agent.events` を呼びます。`after_seq` を省略するとサーバー側の確認位置から始まります。`log_id`、直前の位置、`events` の `seq` の連続性を確認します。各項目には `source_id` と `event` が入ります。スナップショットの境界を越えて同じログを読み続けます。1 ページは最大 64 件です。`cursor_expired`、`cursor_not_delivered`、`journal_gap`、識別子変更時は停止して照合します。ソース欠落の開始位置は `gap_from_byte` で、上限は不明です。
 3. イベントとカーソルをローカルで同時にコミットしてから、`agent.ack` でページの `through` を確認します。応答消失時は再送できます。提供済みの連続位置を越える確認はできません。全登録読者の確認後に 256 件単位で完全な区間を回収できます。新規読者は保持範囲の下限から開始します。
 4. `ingest.version` 1 と非公開の永続送信キューを利用できる場合にのみ `agent.ingest` を使います。送信前に固定 ID と段階を保存します。タイムアウト、`retry`、`unavailable` の場合は元の操作を再送用に保持します。`error.code` で原因を確認し、`error.message` に従って処理します。`review`（`source_conflict`）、`register`（`unknown_log`）、`rejected` の場合は該当する操作だけを理由とともに隔離し、ほかの操作の送信を続けます。`result.stream.status` が `saved`、ログと段階が一致し、`seq` が正数であることを確認します。旧フックの成功応答では確認できません。段階は `tool_start`、`tool_success`、`tool_failure`、`completed`、`cancelled`、`request_open`、`request_withdraw` です。要求の両段階には元の数値の `request_id` が必要です。待機接続が切れた場合、開始の再送は取り下げとして記録されます。完了は証拠に限り、公開本文は検証済みファイルからのみ取得します。

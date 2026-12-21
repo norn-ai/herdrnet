@@ -31,6 +31,39 @@ enum RuntimeExitAction {
 }
 
 impl App {
+    pub(crate) fn checked_control(
+        &self,
+        c: crate::api::schema::AgentControl,
+    ) -> Option<crate::api::schema::Method> {
+        use crate::api::schema::{AgentPromptParams, ControlOperation as Op, Method};
+        let pane = |target: &str| {
+            let (ws, id) = self.parse_pane_id(target)?;
+            self.state
+                .terminal_id_for_pane(ws, id)
+                .map(|id| id.to_string())
+        };
+        let agent = |target: &str| {
+            self.resolve_agent_target(target)
+                .ok()
+                .map(|a| a.terminal_id)
+        };
+        let (actual, method) = match c.action {
+            Op::Prompt { target, text } => (
+                agent(&target),
+                Method::AgentPrompt(AgentPromptParams {
+                    target,
+                    text,
+                    wait: None,
+                }),
+            ),
+            Op::Answer(p) => (agent(&p.target), Method::AgentAnswer(p)),
+            Op::SendKeys(p) => (agent(&p.target), Method::AgentSendKeys(p)),
+            Op::Close(p) => (pane(&p.pane_id), Method::PaneClose(p)),
+            Op::RemoteAnswers(p) => (pane(&p.pane_id), Method::PaneSetRemoteAnswers(p)),
+        };
+        (actual? == c.terminal_id).then_some(method)
+    }
+
     pub(crate) fn handle_internal_event_with_render_impact(&mut self, ev: AppEvent) -> bool {
         match ev {
             AppEvent::GitStatusRefreshed {
@@ -1142,7 +1175,8 @@ impl App {
             }
             Method::AgentRead(params) => return self.handle_agent_read(request.id, params),
             Method::AgentExplain(target) => return self.handle_agent_explain(request.id, target),
-            Method::AgentJournalOpen(_)
+            Method::AgentControl(_)
+            | Method::AgentJournalOpen(_)
             | Method::AgentJournalRead(_)
             | Method::AgentJournalAck(_)
             | Method::AgentJournalRetireReader(_)

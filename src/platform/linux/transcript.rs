@@ -22,6 +22,41 @@ pub(crate) fn birth(pid: u32) -> Option<u64> {
         .ok()
 }
 
+pub(crate) fn journal_resume(pid: u32, cli: &str) -> Option<bool> {
+    let args = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    if args.is_empty() {
+        return None;
+    }
+    Some(resume_args(&args, cli))
+}
+
+fn resume_args(args: &[u8], cli: &str) -> bool {
+    args.split(|b| *b == 0).skip(1).any(|arg| {
+        let name = arg.split(|b| *b == b'=').next().unwrap_or_default();
+        match cli {
+            "codex" => matches!(arg, b"resume" | b"fork"),
+            "claude" | "agy" => {
+                matches!(name, b"--resume" | b"-r" | b"--continue" | b"-c")
+                    || cli == "agy" && name == b"--conversation"
+            }
+            _ => false,
+        }
+    })
+}
+
+#[test]
+fn journal_resume_requires_native_session() {
+    for (cli, args) in [
+        ("claude", "claude\0--resume\0old"),
+        ("codex", "codex\0resume\0old"),
+        ("agy", "agy\0--conversation=old"),
+        ("agy", "agy\0-c"),
+    ] {
+        assert!(resume_args(args.as_bytes(), cli));
+        assert!(!resume_args(b"cli\0--model\0new", cli));
+    }
+}
+
 fn matches(path: &Path, home: &Path, cli: &str, id: &str) -> bool {
     let Ok(relative) = path.strip_prefix(home) else {
         return false;

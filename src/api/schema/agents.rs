@@ -569,13 +569,16 @@ pub enum JournalStart {
 pub struct JournalOpen {
     pub target: String,
     pub instance: String,
-    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub reader: String,
     pub start: JournalStart,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JournalRead {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
     pub log_id: String,
     pub reader: String,
     pub after_seq: Option<u64>,
@@ -597,4 +600,51 @@ pub struct JournalRetireReader {
     pub confirm: bool,
     #[serde(skip)]
     pub(crate) peer: Option<(u32, i32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentControl {
+    pub terminal_id: String,
+    #[serde(flatten)]
+    pub action: ControlOperation,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "operation", content = "params")]
+pub enum ControlOperation {
+    #[serde(rename = "agent.prompt")]
+    Prompt { target: String, text: String },
+    #[serde(rename = "agent.answer")]
+    Answer(AgentAnswerParams),
+    #[serde(rename = "agent.send_keys")]
+    SendKeys(AgentSendKeysParams),
+    #[serde(rename = "pane.close")]
+    Close(super::PaneTarget),
+    #[serde(rename = "pane.set_remote_answers")]
+    RemoteAnswers(super::PaneSetRemoteAnswersParams),
+}
+
+#[test]
+fn prerequisites_wire_contract() {
+    for (method, params) in [
+        (
+            "agent.events.open",
+            serde_json::json!({"target":"p","instance":"i","reader":"r","start":"process"}),
+        ),
+        (
+            "agent.events",
+            serde_json::json!({"log_id":"l","reader":"r","wait_ms":25000}),
+        ),
+        (
+            "agent.control",
+            serde_json::json!({"terminal_id":"t","operation":"pane.close","params":{"pane_id":"p"}}),
+        ),
+    ] {
+        let input = serde_json::json!({"method":method,"params":params});
+        let parsed: super::Method = serde_json::from_value(input.clone()).unwrap();
+        let encoded = serde_json::to_value(parsed).unwrap();
+        for (key, value) in input["params"].as_object().unwrap() {
+            assert_eq!(&encoded["params"][key], value);
+        }
+    }
 }

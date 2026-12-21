@@ -82,6 +82,8 @@ pub(crate) struct TurnIssues {
 pub(crate) struct Reader {
     cli: String,
     session: String,
+    #[serde(default)]
+    pub(crate) fresh: bool,
     since: u64,
     pub(crate) offset: u64,
     #[serde(skip)]

@@ -66,7 +66,7 @@ fn replay_after_disconnect_is_exact_even_after_ack_loss() {
             after += 1;
             assert_eq!(event["seq"], after);
             assert_eq!(event["source_id"], f.key);
-            assert_eq!(event["event"], f.event);
+            assert_body(&event["event"], &f.event);
         }
     }
     assert!(db.read(&log, "unknown", None).is_err());
@@ -407,7 +407,7 @@ fn saved_position_survives_loss_of_unsynced_journal_deletion() {
         let page = db.read(&log, "first", Some(expected - 1)).unwrap();
         assert_eq!(page["last_seq"], saved, "acknowledged event rolled back");
         assert_eq!(page["events"][0]["source_id"], event.key);
-        assert_eq!(page["events"][0]["event"], event.event);
+        assert_body(&page["events"][0]["event"], &event.event);
         assert_eq!(db.append(&log, &event).unwrap(), saved);
     }
     FAIL_SYNC.store(true, Ordering::SeqCst);
@@ -1317,4 +1317,57 @@ fn killed_preview_leaves_no_plaintext_copy_or_directory_activity() {
             .unwrap(),
         id
     );
+}
+
+fn assert_body(actual: &Value, expected: &Value) {
+    let mut body = actual.clone();
+    let map = body.as_object_mut().unwrap();
+    assert!(map.remove("committed_at_ms").unwrap().is_number());
+    for key in ["observed_at_ms", "source_at_ms"] {
+        assert_eq!(map.remove(key), Some(Value::Null));
+    }
+    assert_eq!(&body, expected);
+}
+#[test]
+fn clocks_survive_replay_without_affecting_receipts_or_order() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let log = bind(&mut db);
+    let event = |id, at| {
+        Fact::new(
+            json!(["file", id]),
+            json!({"type":"reply","source_at_ms":at,"observed_at_ms":at+1,"committed_at_ms":10}),
+        )
+    };
+    assert_eq!(db.append(&log, &event(1, 99)).unwrap(), 1);
+    assert_eq!(db.append(&log, &event(2, 11)).unwrap(), 2);
+    let page = db.read(&log, "first", None).unwrap();
+    let e = &page["events"][0]["event"];
+    assert_eq!(e["source_at_ms"], 99);
+    assert_eq!(e["observed_at_ms"], 100);
+    assert!(e["committed_at_ms"].as_i64().unwrap() > 10);
+    drop(db);
+    let mut db = tmp.open();
+    assert_eq!(db.append(&log, &event(1, 0)).unwrap(), 1);
+    assert_eq!(db.read(&log, "first", None).unwrap(), page);
+}
+
+#[test]
+fn journal_wait_only_signals_a_committed_advance() {
+    let tmp = Temp::new();
+    let mut db = tmp.open();
+    let log = bind(&mut db);
+    let signalled = crate::api::journal_wait::watch(&log);
+    let facts = events();
+    assert_eq!(
+        db.save(&log, 99, &json!({}), &facts[..1]),
+        Err(Failure("checkpoint_changed"))
+    );
+    assert!(!signalled());
+    assert_eq!(db.read(&log, "first", None).unwrap()["last_seq"], 0);
+    db.append(&log, &facts[0]).unwrap();
+    assert!(signalled());
+    let retry = crate::api::journal_wait::watch(&log);
+    db.append(&log, &facts[0]).unwrap();
+    assert!(!retry());
 }

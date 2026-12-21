@@ -1704,3 +1704,19 @@ fn blocked_notification_cannot_wrap_the_reader_sequence() {
     assert_eq!(r.paused, Some("invalid_event_sequence"));
     assert!(r.events.is_empty());
 }
+
+#[test]
+fn fresh_sessions_reject_copied_history_for_every_cli() {
+    for cli in ["agy", "codex", "claude"] {
+        let mut reader = Reader::new(cli, "main", 1_800_000_000);
+        reader.fresh = true;
+        let rows = if cli == "codex" {
+            codex()
+        } else {
+            candidate_rows(cli)
+        };
+        reader.poll(Cursor::new(lines(&rows)), false, false);
+        assert_eq!(reader.readiness(), Some("history_conflict"), "{cli}");
+        assert!(reader.events.is_empty());
+    }
+}

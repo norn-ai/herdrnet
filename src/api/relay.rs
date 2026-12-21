@@ -522,6 +522,14 @@ mod tests {
         for (method, params) in [
             ("agent.events.info", json!({})),
             (
+                "agent.control",
+                json!({"operation":"agent.prompt","terminal_id":"t","params":{"target":"agent@cpu1","text":"local"}}),
+            ),
+            (
+                "agent.events",
+                json!({"reader":"r","log_id":"l","wait_ms":25000}),
+            ),
+            (
                 "agent.events.open",
                 json!({"target":"name@other","instance":"i","reader":"r","start":"process","session_id":"s"}),
             ),

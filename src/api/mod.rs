@@ -2,6 +2,8 @@ mod agent_request_wait;
 pub(crate) mod agent_start;
 pub mod client;
 mod event_hub;
+#[cfg(target_os = "linux")]
+pub(crate) mod journal_wait;
 pub(crate) mod relay;
 pub mod schema;
 mod server;
@@ -57,6 +59,7 @@ pub(crate) fn request_changes_ui(request: &Request) -> bool {
             | Method::AgentShow(_)
             | Method::AgentStart(_)
             | Method::AgentStartInNewWorkspace(_)
+            | Method::AgentControl(_)
             | Method::AgentPrompt(_)
             | Method::AgentCall(_)
             | Method::AgentSendKeys(_)

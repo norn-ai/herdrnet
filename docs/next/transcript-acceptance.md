@@ -443,7 +443,7 @@ Use a disposable named Linux session with isolated configuration and data paths.
 
 The worker samples the effective idle state (including panes displayed as done). A second observation must match both the state change sequence and the verified byte boundary. It rechecks ownership and writers on the confirmation pass. A busy sample, a wait, a partial line, a new length or a new writer invalidates the observation. An elapsed interval cannot establish completion. A transfer preserves the parsed evidence and discards the first observation. The accepted end and cleared turn share one checkpoint transaction. Reply keys remain unchanged. End keys contain the native turn ID or opening input ID.
 
-Claude requires a main-chain `end_turn` text block followed by a linked `stop_hook_summary` with `preventedContinuation=false`. The observed chain sometimes included a prompt snapshot attachment. Excluded placeholder text yields a null reference. Interruption requires the harness record for the current assistant message. agy uses the official Stop session report with pending work false and its same-session reply at the next hook sequence. The integration emits this pair for `NO_TOOL_CALL` without pending work. Match a digest of the recorded display text, check the step creation time and reject a previously consumed sequence. Only the file supplies reply text. A canceled model step requires confirmed idle and no intervening work.
+Claude requires a main-chain `end_turn` text block followed by a linked `stop_hook_summary` with `preventedContinuation=false`. The observed chain sometimes included a prompt snapshot attachment. Excluded placeholder text yields a null reference. A linked interruption identifies the current assistant message. A tool refusal without a message ID needs the exact tool interruption marker and an active tool. Accept a missing row source but reject a conflicting one. agy uses the official Stop session report with pending work false and its same-session reply at the next hook sequence. The integration emits this pair for `NO_TOOL_CALL` without pending work. Match a digest of the recorded display text, check the step creation time and reject a previously consumed sequence. Only the file supplies reply text. A canceled model step requires confirmed idle and no intervening work.
 
 ### Interactive comparison
 
@@ -456,9 +456,28 @@ Claude Code 2.1.352 and agy 1.6.1 each produced four distinct turns. Both stream
 | Escape during a verified sleep process | LABHALT | 6 | 7 | cancelled | null |
 | Next input | LABNEXT | 8 | 9 | completed | 8 |
 
-Both readers returned 3 while the command was running. agy also recorded a running tool, a thinking step and a system notification before the answer. The canceled tool produced a GENERIC CANCELED step. Closing each CLI produced only `exited` at 10. The disposable servers were closed. No installed configuration, live handoff or deployment was involved.
+Both readers returned 3 while the command was running. agy also recorded a running tool, a thinking step and a system notification before the answer. The canceled tool produced a GENERIC CANCELED step. Pane closure and CLI `/exit` are separate cases. A binding change can currently interrupt retirement on `/exit`. Do not infer an exit event from the last reply. The disposable servers were closed. No installed configuration, live handoff or deployment was involved.
 
-A separate early Escape probe in agy showed interruption on screen with only USER_INPUT in the file. There is no cancellation proof in that sample. A missing Stop pair, a mismatched body or a missing interruption record can leave an open turn. Check the file and integration before dispatching more input. A later input in an open agy turn joins that turn. Status sampling cannot predict a continuation written after a confirmed idle boundary. The source must remain append-only.
+### Background work and interrupted input
+
+Use a private Claude home and configuration directory. Disable automatic settings sources and load an explicit settings file containing only the test hooks and permission rules. Never invoke the owner's reporting hooks. The following disposable runs used Claude Code 2.1.352 and agy 1.6.1. Numbers identify journal entries within each stream. Each recorded input occurred in exactly one end. The continuation had no input.
+
+| CLI and observation | Journal result | Final reply |
+| --- | --- | --- |
+| Claude background sleep, one shell still running | 1 LABSTARTED, 2 completed with `background_pending=true` | 1 |
+| Claude task notification | 3 started, 4 LABBGDONE, 5 completed. Both boundaries referenced the turn at 2 | 4 |
+| Claude Escape before output, twice | 6 and 7 unconfirmed at the next typed boundaries | null |
+| Claude Escape during streaming | 8 cancelled. The aborted fragment remained excluded | null |
+| Claude permission denied | 9 cancelled without an interrupted message ID | null |
+| Claude input delivered as a tool-time attachment | 10 LABQUEUETWO, 11 completed. No separate queued user row | 10 |
+| Claude queued user row 23 ms after Stop | 12 ending LABONEEND, 13 completed, 14 LABSECOND, 15 completed | 12 and 14 respectively |
+| agy Escape with only USER_INPUT | 1 unconfirmed at the next input | null |
+| agy background command, pane remained working | 2 LABAGYSTART, 3 LABAGYDONE, 4 completed | 3 |
+| agy long answer | 5 marked truncated, 4120 stored bytes, 6 completed | 5 |
+
+A verified input boundary (`next_input`) or irreversible isolation (`isolated`) can close an unresolved turn without waiting for another idle sample. Without either proof or a boundary, a lone input remains open. Isolation yields `unconfirmed`. A queued Claude input preceding completion joins the active work. New model work or a Claude system prompt invalidates the open candidate. After settlement, a system prompt or resumed agy planner response starts a separate turn with `inputs=[]` and `continues_turn_id`. Claude task IDs identify the launching turn across intervening input. Without a task match the reference uses the preceding settled turn.
+
+Background evidence includes Claude background tool calls, Monitor, scheduled wakeups and outstanding task IDs. It signals possible continuation and does not delay idle confirmation. For agy a normal Stop reporting background work has no reply pair. Require a fresh report after the tool-free candidate and an idle screen even when the background indicator masks idle. Otherwise verify the paired reply digest, reconstructing the marked native truncation from the two retained edges and omitted byte count. Ignore a trailing SYSTEM_MESSAGE. The handoff manifest preserves session-scoped evidence without reply bodies.
 
 Run `cargo nextest run --locked --bin herdr -E 'test(transcript) | test(agy_status_requires_the_official_stop_pair_for_this_session)'` for focused coverage. The PTY handoff test uses a private presence lock, a real journal transfer marker and a replacement writer without a live service. See the status section of the [mutation audit](transcript-guard-audit.md) for individual checks.
 

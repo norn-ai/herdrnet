@@ -21,7 +21,7 @@ pub(super) struct Evidence {
     blocks: HashSet<(String, u64)>,
     #[serde(skip)]
     #[cfg(target_os = "linux")]
-    new_ids: Vec<(String, Option<u64>)>,
+    pub(super) new_ids: Vec<(String, Option<u64>)>,
     #[serde(skip)]
     pub(super) before_tool: Vec<Value>,
 }
@@ -50,6 +50,7 @@ impl Reader {
         if self.cli == "claude" && self.decisions.is_some() {
             self.evidence.new_ids.push((id.clone(), None));
         }
+        self.before_input(queued);
         self.continued();
         if !queued || self.turn.is_none() {
             self.turn = Some(id.clone());
@@ -90,18 +91,29 @@ impl Reader {
         if row["type"] == "user" && msg["role"] != "user" {
             return Err("invalid_input_format");
         }
-        if row["type"] == "user" && row["interruptedMessageId"].is_string() {
-            self.claude_interrupted(row);
-            self.evidence.before_tool.clear();
-            return Ok(());
-        }
         let at = timestamp(&row["timestamp"]);
         let historical = at.is_some_and(|t| t / 1000 < self.since);
         if historical && self.fresh {
             return Err("history_conflict");
         }
-        if !historical && row["type"] == "user" && row["promptSource"] == "system" {
-            self.continued();
+        // Even an unverified interruption breaks the pending text/tool pair.
+        // Settling as cancelled separately requires a verified marker.
+        if row["type"] == "user" && row["interruptedMessageId"].is_string() {
+            self.evidence.before_tool.clear();
+            if !historical {
+                self.claude_interrupted(row);
+            }
+            return Ok(());
+        }
+        if !historical && row["type"] == "user" && row["entrypoint"] == "cli" {
+            if row["promptSource"] == "system" {
+                self.system_prompt(row)?;
+            } else if row.get("promptSource").is_none() {
+                if self.status_journal() {
+                    self.background_task(row);
+                }
+                self.claude_interrupted(row);
+            }
         }
         // Historical user-role rows include tool results and local commands.
         // Without promptSource they can establish idleness only.
@@ -185,6 +197,9 @@ impl Reader {
         }
         self.claude_output(row);
         if block["type"] == "tool_use" {
+            if self.status_journal() {
+                self.background_tool(block)
+            }
             if msg["stop_reason"] == "tool_use" {
                 for event in std::mem::take(&mut self.evidence.before_tool) {
                     if event["message_id"] == model
@@ -218,6 +233,9 @@ impl Reader {
                 self.claude_end(uuid, Some(&event));
                 self.publish(event)
             }
+            // A streamed partial can be followed by a linked interrupt.
+            // Keep its message identity, never treat the fragment as final.
+            None if self.status_journal() && msg.get("stop_reason") == Some(&Value::Null) => {}
             _ => return Err("unknown_phase"),
         }
         Ok(())
@@ -237,8 +255,7 @@ impl Reader {
         if input {
             let id = row["step_index"].as_u64().ok_or("missing_step")?;
             self.format_verified = true;
-            // Only the journal records per-line decisions and closes turns
-            // from status. While its turn is open, another input joins it.
+            // Only the journal can distinguish an active tool from a stopped turn.
             return self.input(id.to_string(), at, self.decisions.is_some());
         }
         if row["type"] == "PLANNER_RESPONSE"
@@ -246,7 +263,20 @@ impl Reader {
         {
             return Err("invalid_planner_format");
         }
-        if self.turn.is_none() || at.is_some_and(|t| t / 1000 < self.since) {
+        if at.is_some_and(|t| t / 1000 < self.since) || row["type"] == "SYSTEM_MESSAGE" {
+            return Ok(());
+        }
+        if row["type"] == "PLANNER_RESPONSE" && row["source"] == "MODEL" {
+            if let Some(step) = row["step_index"].as_u64() {
+                if self.evidence.blocks.contains(&(self.session.clone(), step)) {
+                    return Ok(());
+                }
+                if row["status"] == "DONE" {
+                    self.begin_continuation(&step.to_string(), None);
+                }
+            }
+        }
+        if self.turn.is_none() {
             return Ok(());
         }
         self.agy_step(row);

@@ -3,6 +3,15 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Continuation {
+    pub(super) previous: Option<String>,
+    parent: Option<String>,
+    tasks: std::collections::BTreeMap<String, String>,
+    background: bool,
+}
+
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(super) struct Settlement {
     candidate: Option<Value>,
     claude_message: Option<String>,
@@ -10,10 +19,86 @@ pub(super) struct Settlement {
     agy_digest: Option<[u8; 32]>,
     agy_created: Option<u64>,
     confirmed: bool,
+    clipped: bool,
+    background: bool,
+    tool: bool,
     cancelled: bool,
 }
 
 impl Reader {
+    pub(super) fn status_journal(&self) -> bool {
+        self.decisions.is_some() && matches!(self.cli.as_str(), "claude" | "agy")
+    }
+    pub(super) fn before_input(&mut self, queued: bool) {
+        if !self.status_journal() || self.turn.is_none() {
+            return;
+        }
+        // A queued Claude prompt may join work up to the linked Stop.
+        // agy has no queued flag. Only a live tool step establishes a join.
+        if self.settlement.confirmed
+            || self.settlement.cancelled
+            || !queued
+            || (self.cli == "agy" && !self.settlement.tool)
+        {
+            self.close_status("next_input", false);
+        }
+    }
+
+    pub(super) fn background_tool(&mut self, block: &Value) {
+        self.settlement.tool = true;
+        if block["input"]["run_in_background"] == true
+            || matches!(
+                block["name"].as_str(),
+                Some("Monitor" | "ScheduleWakeup" | "CronCreate")
+            )
+        {
+            self.continuation.background = true;
+        }
+    }
+    pub(super) fn system_prompt(&mut self, row: &Value) -> Check {
+        if !self.status_journal() {
+            self.continued();
+            return Ok(());
+        }
+        let uuid = required(&row["uuid"])?;
+        if !self.seen.insert(uuid.into()) {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        self.evidence.new_ids.push((uuid.into(), None));
+        let task = row["message"]["content"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("<task-notification>"))
+            .and_then(|s| s.split_once("<task-id>"))
+            .and_then(|(_, s)| s.split_once("</task-id>"))
+            .map(|(id, _)| id);
+        let parent = task.and_then(|id| self.continuation.tasks.remove(id));
+        self.continued();
+        self.evidence.before_tool.clear();
+        self.begin_continuation(uuid, parent);
+        Ok(())
+    }
+    pub(super) fn background_task(&mut self, row: &Value) {
+        if let (Some(id), Some(turn)) = (
+            row["toolUseResult"]["backgroundTaskId"].as_str(),
+            self.turn.as_ref(),
+        ) {
+            self.continuation.tasks.insert(id.into(), turn.clone());
+        }
+    }
+    pub(super) fn begin_continuation(&mut self, id: &str, parent: Option<String>) {
+        if !self.status_journal() || self.turn.is_some() || self.isolating {
+            return;
+        }
+        let Some(previous) = parent.or_else(|| self.continuation.previous.clone()) else {
+            return;
+        };
+        self.turn = Some(format!("continuation:{id}"));
+        self.continuation.parent = Some(previous);
+        self.inputs.clear();
+        self.publish(json!({"type":"turn.started","turn_id":self.turn,"source":self.cli,"inputs":[],
+            "offset":self.offset,"continues_turn_id":self.continuation.parent,"observed_at_ms":now_unix_ms()}));
+    }
     pub(super) fn continued(&mut self) {
         self.settlement = Settlement::default();
     }
@@ -37,13 +122,36 @@ impl Reader {
         }
     }
     pub(super) fn claude_interrupted(&mut self, row: &Value) {
-        let matches = self.settlement.claude_message.is_some()
-            && row["interruptedMessageId"].as_str() == self.settlement.claude_message.as_deref()
-            && row["rowSource"] == "harness"
+        let content = &row["message"]["content"];
+        let text = match content.as_array().map(Vec::as_slice) {
+            Some([block]) if block["type"] == "text" => block["text"].as_str(),
+            _ => content.as_str(),
+        };
+        let linked = match row.get("interruptedMessageId") {
+            Some(id) => {
+                self.settlement.claude_message.is_some()
+                    && id.as_str() == self.settlement.claude_message.as_deref()
+            }
+            None => {
+                text == Some("[Request interrupted by user for tool use]") && self.settlement.tool
+            }
+        };
+        if self.turn.is_some()
+            && linked
+            && row.get("rowSource").is_none_or(|v| v == "harness")
             && row.get("promptSource").is_none()
-            && row["entrypoint"] == "cli";
-        self.continued();
-        self.settlement.cancelled = matches;
+            && row["entrypoint"] == "cli"
+            && matches!(
+                text,
+                Some(
+                    "[Request interrupted by user]" | "[Request interrupted by user for tool use]"
+                )
+            )
+        {
+            self.continued();
+            self.evidence.before_tool.clear();
+            self.settlement.cancelled = true;
+        }
     }
     pub(super) fn claude_end(&mut self, uuid: &str, event: Option<&Value>) {
         self.settlement.claude_record = Some(uuid.to_owned());
@@ -52,6 +160,9 @@ impl Reader {
 
     pub(super) fn agy_step(&mut self, row: &Value) {
         self.continued();
+        self.settlement.tool = row["tool_calls"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty());
         self.settlement.cancelled = row["status"] == "CANCELED"
             && row["source"] == "MODEL"
             && matches!(row["type"].as_str(), Some("PLANNER_RESPONSE" | "GENERIC"))
@@ -62,16 +173,23 @@ impl Reader {
             return;
         };
         self.settlement.candidate = Some(source_id(&self.cli, &self.session, event));
+        self.settlement.clipped = event["source_truncated"] == true;
         self.settlement.agy_digest = Some(Sha256::digest(text).into());
         self.settlement.agy_created = event["source_at_ms"].as_u64();
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn confirm_agy(&mut self, stop: Option<(u64, [u8; 32])>) -> bool {
-        let Some((seq, digest)) = stop else {
+    pub(crate) fn confirm_agy(&mut self, proof: crate::terminal::state::AgyProof) -> bool {
+        let Some(seq) = proof.stop.map(|p| p.0).or(proof.background) else {
             return false;
         };
-        if self.settlement.agy_digest == Some(digest)
+        let matched = proof.stop.is_some_and(|(_, digest)| {
+            self.settlement.agy_digest == Some(digest)
+                || (self.settlement.clipped
+                    && proof.clipped.is_some()
+                    && self.settlement.agy_digest == proof.clipped)
+        });
+        if (matched || proof.background.is_some() && self.settlement.candidate.is_some())
             && seq > self.last_stop
             && self
                 .settlement
@@ -79,6 +197,7 @@ impl Reader {
                 .is_some_and(|t| seq / 1_000_000 >= t)
         {
             self.last_stop = seq;
+            self.settlement.background = proof.background.is_some();
             self.settlement.confirmed = true;
             return true;
         }
@@ -88,7 +207,7 @@ impl Reader {
     #[cfg(target_os = "linux")]
     pub(crate) fn can_settle(&self) -> bool {
         self.turn.is_some()
-            && !self.inputs.is_empty()
+            && (!self.inputs.is_empty() || self.continuation.parent.is_some())
             && !self.isolating
             && self.paused.is_none()
             && self.evidence.before_tool.is_empty()
@@ -100,16 +219,34 @@ impl Reader {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn settle(&mut self) {
-        let reason = if self.settlement.cancelled {
+        self.close_status("status_idle", false);
+    }
+
+    pub(super) fn close_status(&mut self, evidence: &str, isolated: bool) {
+        if self.turn.is_none() {
+            return;
+        }
+        let reason = if isolated {
+            "unconfirmed"
+        } else if self.settlement.cancelled {
             "cancelled"
-        } else {
+        } else if self.settlement.confirmed {
             "completed"
+        } else {
+            "unconfirmed"
         };
-        self.publish(
-            json!({"type":"turn.ended","observed_at_ms":now_unix_ms(),"source":self.cli,"turn_id":self.turn,
-            "inputs":self.inputs,"reason":reason,"evidence":"status_idle",
-            "offset":self.offset,"final":self.settlement.candidate}),
-        );
+        let background = self.settlement.background
+            || self.continuation.background
+            || !self.continuation.tasks.is_empty();
+        let mut event = json!({"type":"turn.ended","source":self.cli,"turn_id":self.turn,"observed_at_ms":now_unix_ms(),
+            "inputs":self.inputs,"reason":reason,"evidence":evidence,"background_pending":background,
+            "offset":self.offset,"final":if reason=="completed"{self.settlement.candidate.take()}else{None}});
+        if let Some(parent) = self.continuation.parent.take() {
+            event["continues_turn_id"] = json!(parent);
+        }
+        self.publish(event);
+        self.continuation.previous = self.turn.clone();
+        self.continuation.background = false;
         self.turn = None;
         self.inputs.clear();
         self.stuck = false;

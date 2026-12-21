@@ -576,6 +576,10 @@ fn restore_tab(
         let imported_runtime = old_pane_id.and_then(|old_id| imported_panes.remove(&old_id));
         let was_imported = imported_runtime.is_some();
         #[cfg(unix)]
+        let agy_proof = imported_runtime
+            .as_ref()
+            .and_then(|r| r.state.agy_proof.clone());
+        #[cfg(unix)]
         let epoch = imported_runtime
             .as_ref()
             .and_then(|r| r.state.conversation_epoch);
@@ -724,6 +728,7 @@ fn restore_tab(
                 #[cfg(unix)]
                 if let Some(epoch) = epoch {
                     terminal.conversation_epoch = epoch;
+                    terminal.restore_agy_proof(agy_proof);
                 } else if was_imported {
                     // An older exporter omitted the epoch. Allocate a distinct
                     // base for future clears, never interpret the omission as zero.

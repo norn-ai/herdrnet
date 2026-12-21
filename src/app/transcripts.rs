@@ -758,6 +758,9 @@ impl Feeds {
                         map.remove("complete_paused");
                     }
                     caps["complete"] = json!("status");
+                    caps["continuation"] = json!("turn.started.continues_turn_id");
+                    caps["background"] = json!("turn.ended.background_pending");
+                    caps["end_reasons"] = json!(["completed", "cancelled", "unconfirmed"]);
                     caps["final"] = json!("turn.ended.final");
                     caps["cancel"] = json!(if cli == "agy" {
                         "canceled_step_and_idle"

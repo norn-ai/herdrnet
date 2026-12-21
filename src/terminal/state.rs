@@ -138,6 +138,34 @@ struct PendingBackgroundWork {
     observed_idle: bool,
 }
 
+/// Only digests and the official hook sequence cross the handoff.
+#[derive(Clone, Copy, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AgyProof {
+    pub(crate) stop: Option<(u64, [u8; 32])>,
+    pub(crate) clipped: Option<[u8; 32]>,
+    pub(crate) background: Option<u64>,
+    idle_report: Option<u64>,
+}
+impl AgyProof {
+    pub(crate) fn reply(&mut self, seq: u64, text: &str) {
+        use sha2::{Digest, Sha256};
+        self.stop = Some((seq, Sha256::digest(text).into()));
+        // The native log retains both edges and an exact omitted byte count.
+        const EDGE: usize = 2048;
+        if text.len() > EDGE * 2 {
+            let start = text.floor_char_boundary(EDGE);
+            let end = text.ceil_char_boundary(text.len() - EDGE);
+            let clipped = format!(
+                "{}\n<truncated {} bytes>\n{}",
+                &text[..start],
+                end - start,
+                &text[end..]
+            );
+            self.clipped = Some(Sha256::digest(clipped).into());
+        }
+    }
+}
+
 /// Pure state for a server-owned terminal.
 ///
 /// During the migration this is still one-to-one with a pane-backed PTY, but
@@ -154,8 +182,7 @@ pub struct TerminalState {
     /// sees; see [`TerminalState::input_open_since`].
     fallback_input_open_since: Option<Instant>,
     pending_background_work: Option<PendingBackgroundWork>,
-    agy_idle_report: Option<u64>,
-    pub(crate) agy_stop: Option<(u64, [u8; 32])>,
+    pub(crate) agy_proof: AgyProof,
     pub hook_authority: Option<HookAuthority>,
     pub agent_metadata: HashMap<String, AgentMetadata>,
     pub metadata_tokens: crate::metadata_tokens::MetadataTokens,
@@ -209,8 +236,7 @@ impl TerminalState {
             fallback_observed_at: None,
             fallback_input_open_since: None,
             pending_background_work: None,
-            agy_idle_report: None,
-            agy_stop: None,
+            agy_proof: Default::default(),
             hook_authority: None,
             agent_metadata: HashMap::new(),
             metadata_tokens: crate::metadata_tokens::MetadataTokens::default(),
@@ -1738,8 +1764,11 @@ impl TerminalState {
         }
         // The official agy Stop sends session N and only sends reply N+1
         // for NO_TOOL_CALL without pending background work.
-        self.agy_stop = None;
-        self.agy_idle_report = seq.filter(|_| background_work_pending == Some(false));
+        self.agy_proof = AgyProof {
+            idle_report: seq.filter(|_| background_work_pending == Some(false)),
+            background: seq.filter(|_| background_work_pending == Some(true)),
+            ..Default::default()
+        };
         match background_work_pending {
             Some(true) => {
                 let agent_label = self
@@ -2292,12 +2321,16 @@ impl TerminalState {
         if report.agent_label == "agy"
             && report.agent_session_id.is_some()
             && report.seq.is_some()
-            && report.seq == self.agy_idle_report.take().and_then(|s| s.checked_add(1))
+            && report.seq
+                == self
+                    .agy_proof
+                    .idle_report
+                    .take()
+                    .and_then(|s| s.checked_add(1))
         {
-            use sha2::{Digest, Sha256};
-            self.agy_stop = report
-                .seq
-                .map(|seq| (seq, Sha256::digest(report.text.as_bytes()).into()));
+            if let Some(seq) = report.seq {
+                self.agy_proof.reply(seq, &report.text);
+            }
         }
         *next_reply_seq += 1;
         self.agent_replies.push(
@@ -2455,12 +2488,24 @@ impl TerminalState {
         {
             self.agent_replies.recognize(&source, &id);
         } else {
-            self.agy_stop = None;
-            self.agy_idle_report = None;
+            self.agy_proof = Default::default();
             self.agent_replies.clear();
         }
         self.agent_tool_calls.clear();
         self.agent_requests.clear();
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn restore_agy_proof(&mut self, saved: Option<(String, AgyProof)>) {
+        if let Some((id, proof)) = saved {
+            if self
+                .persisted_agent_session
+                .as_ref()
+                .is_some_and(|s| s.agent == "agy" && s.session_ref.value == id)
+            {
+                self.agy_proof = proof;
+            }
+        }
     }
 
     /// Drops the replies, tool calls, and pending requests that belong to the
@@ -2468,8 +2513,7 @@ impl TerminalState {
     pub fn clear_agent_conversation(&mut self) {
         self.imported_without_epoch = false;
         self.conversation_epoch += 1;
-        self.agy_stop = None;
-        self.agy_idle_report = None;
+        self.agy_proof = Default::default();
         self.agent_replies.clear();
         self.agent_tool_calls.clear();
         self.agent_requests.clear();
@@ -2668,11 +2712,11 @@ mod tests {
             report.agent_session_id = Some(session.into());
             t.record_agent_reply(report, &mut 0);
             assert_eq!(
-                t.agy_stop,
+                t.agy_proof.stop,
                 ok.then_some((seq, Sha256::digest(b"sample").into()))
             );
             t.clear_agent_conversation();
-            assert!(t.agy_stop.is_none());
+            assert!(t.agy_proof == AgyProof::default());
         }
     }
 

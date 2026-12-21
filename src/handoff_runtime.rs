@@ -36,10 +36,20 @@ pub(crate) struct HandoffRuntimeState {
     pub remote_answers: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_proof: Option<(String, crate::terminal::state::AgyProof)>,
 }
 
 #[cfg(unix)]
 impl HandoffRuntimeState {
+    pub(crate) fn capture_agy_proof(&mut self, t: &crate::terminal::TerminalState) {
+        self.agy_proof = t
+            .persisted_agent_session
+            .as_ref()
+            .filter(|s| s.agent == "agy")
+            .map(|s| (s.session_ref.value.clone(), t.agy_proof));
+    }
+
     pub fn with_pane_id(mut self, pane_id: crate::layout::PaneId) -> Self {
         self.pane_id = pane_id.raw();
         self

@@ -1140,6 +1140,15 @@ impl App {
             .journal
             .start(crate::session::data_dir().join("agent-events"));
     }
+    #[cfg(test)]
+    pub(super) fn sample_status_for_test(
+        &self,
+        id: &crate::terminal::TerminalId,
+    ) -> (Status, bool) {
+        let samples = self.sample_panes();
+        let pane = &samples[&id.to_string()];
+        (pane.status, pane.held)
+    }
     fn sample_panes(&self) -> Panes {
         self.terminal_runtimes
             .iter()
@@ -1165,11 +1174,15 @@ impl App {
                         cli: t.effective_agent_label().map(str::to_owned),
                         session: Binding::current(t, child).map(|b| b.session),
                         status: Status {
-                            idle: (t.state == crate::detect::AgentState::Idle)
-                                .then_some(t.last_agent_state_change_seq.unwrap_or_default()),
-                            agy_stop: t.agy_stop,
+                            idle: (t.state == crate::detect::AgentState::Idle
+                                || (t.agy_proof.background.is_some()
+                                    && t.state == crate::detect::AgentState::Working
+                                    && t.fallback_state == crate::detect::AgentState::Idle
+                                    && t.pending_background_work_active()))
+                            .then_some(t.last_agent_state_change_seq.unwrap_or_default()),
+                            agy: t.agy_proof,
                         },
-                        held: !t.agent_requests().is_empty() || t.pending_background_work_active(),
+                        held: !t.agent_requests().is_empty(),
                         exited: t.agent_process_exited_within(Instant::now(), Duration::MAX),
                         waiting,
                     },
@@ -1254,7 +1267,11 @@ mod tests {
                 exited: false,
                 status: Status {
                     idle: Some(1),
-                    agy_stop: Some((u64::MAX, Sha256::digest(b"Choose?").into())),
+                    agy: {
+                        let mut proof = crate::terminal::state::AgyProof::default();
+                        proof.reply(u64::MAX, "Choose?");
+                        proof
+                    },
                 },
                 waiting: HashMap::new(),
             },
@@ -1365,7 +1382,11 @@ mod tests {
                 exited: false,
                 status: Status {
                     idle: Some(1),
-                    agy_stop: Some((u64::MAX, Sha256::digest(b"Choose?").into())),
+                    agy: {
+                        let mut proof = crate::terminal::state::AgyProof::default();
+                        proof.reply(u64::MAX, "Choose?");
+                        proof
+                    },
                 },
                 waiting: HashMap::new(),
             },
@@ -1393,7 +1414,7 @@ mod tests {
         assert_eq!(successor.transfer, Some("verified"));
         panes.get_mut("pane").unwrap().status = Status {
             idle: Some(2),
-            agy_stop: None,
+            agy: Default::default(),
         };
         successor.poll(&panes);
         assert_eq!(
@@ -2515,6 +2536,15 @@ mod fault_tests {
             );
         }
         *status.lock().unwrap() = healthy;
+        for cli in ["claude", "agy"] {
+            let caps = &app.transcripts.info()["integrations"][cli];
+            assert_eq!(caps["continuation"], "turn.started.continues_turn_id");
+            assert_eq!(caps["background"], "turn.ended.background_pending");
+            assert_eq!(
+                caps["end_reasons"],
+                json!(["completed", "cancelled", "unconfirmed"])
+            );
+        }
         app.transcripts.journal.close();
         assert_eq!(app.transcripts.info()["ready"], false);
         std::fs::remove_dir_all(root).unwrap();

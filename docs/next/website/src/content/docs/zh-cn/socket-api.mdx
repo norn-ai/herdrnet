@@ -698,9 +698,13 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 3. 在本地一次提交事件和游标，再用 `agent.ack` 确认该页的 `through`。确认丢失可重发。读者不能超过已提供的连续位置。全部登记读者确认后才可回收每 256 条组成的完整日志段。新读者从保留下界开始。
 4. 仅在支持 `ingest.version` 1 且有私有持久发件箱时使用 `agent.ingest`。发送前先保存稳定标识和动作阶段。超时或收到 `retry`、`unavailable` 时保留原始操作等待重试。按 `error.code` 核对原因，按 `error.message` 处置。遇到 `review`（`source_conflict`）、`register`（`unknown_log`）或 `rejected` 时，将该条与原因单独隔离，继续发送其他操作。须核对 `result.stream.status` 为 `saved`、日志与动作匹配且 `seq` 为正数。旧 hook 的成功响应不能充当回执。可用阶段为 `tool_start`、`tool_success`、`tool_failure`、`completed`、`cancelled`、`request_open`、`request_withdraw`。请求两阶段都要原始数字 `request_id`，等待连接消失后重报打开只会得到撤回。完成记录仅作证据，公开正文一律来自已核验的文件。
 
-按序处理已登记日志的公开回复。收到 `turn.ended` 时，用 `event.final` 匹配此前某条回复的完整 `source_id` 数组，翻页和确认后也要保留对应关系。null 表示没有最终回复。`reason` 为 `completed` 或 `cancelled`。Codex 声明 `complete="task_complete"`，`evidence` 为 `task_complete` 或 `turn_aborted`，普通最终回复仍须等同轮完成记录核对。
+按序处理已登记日志的公开回复。收到 `turn.ended` 时，用 `event.final` 匹配此前某条回复的完整 `source_id` 数组，翻页和确认后也要保留对应关系。null 表示没有最终回复。Codex 的 `reason` 为 `completed` 或 `cancelled`。Codex 声明 `complete="task_complete"`，`evidence` 为 `task_complete` 或 `turn_aborted`，普通最终回复仍须等同轮完成记录核对。
 
-第 2 代持久日志可用时，交互式 Claude 和 agy 声明 `complete="status"`、`final="turn.ended.final"`，省略 `complete_paused`。已核验的正文立即作为进展发布。下一次轮询复核同一空闲状态（含显示为 done 的状态）、会话、轮次和已验证的文件末尾。若有待答请求、后台工作、半行、未读字节或读取失败，暂不结算。通过后追加一次轮末，`evidence="status_idle"`。Claude 核对 `end_turn` 文本块和同一记录链上允许结束的 Stop 摘要。agy 核对无工具调用的步骤和官方 Stop 正常终止且无后台工作的报告。后续工作或追加输入会使候选失效。取消须有本轮 Claude 中断记录或 agy 取消步骤，并确认整轮停止。未结算时进程退出会发布 `exited`。
+第 2 代持久日志可用时，交互式 Claude 和 agy 声明 `complete="status"`、`final="turn.ended.final"`、`continuation="turn.started.continues_turn_id"`、`background="turn.ended.background_pending"` 和 `end_reasons=["completed","cancelled","unconfirmed"]`，省略 `complete_paused`。已核验的正文立即作为进展发布。
+
+`evidence="status_idle"` 要求两次采样的空闲状态、会话、轮次和已验证的文件末尾一致。待答请求、半行、未读字节或读取失败会阻止确认。Claude 核对 `end_turn` 和同一记录链上允许结束的 Stop 摘要。agy 使用官方 Stop 核对无工具调用的回答，包括带截断标记的回答。后台工作本身不阻止结算。`background_pending` 为真时，后面可能还有工作。结算后由系统触发的续写有独立的 `turn.started`、回复和 `turn.ended`，输入为 `inputs=[]`，首尾事件用 `continues_turn_id` 引用原轮。
+
+Claude 在确认完成前写入的排队输入并入当前轮，确认完成后写入的另起一轮。新一轮可以用 `evidence="next_input"` 结束上一轮。中断记录或模型取消步骤可证明取消。无法证明完成或取消时，上一轮以 `unconfirmed` 结束。隔离记录时也会用 `evidence="isolated"` 结束未决轮次。`cancelled` 和 `unconfirmed` 的 `final` 均为 null。
 
 ### 实时记录事件
 
@@ -738,7 +742,7 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 Claude 和 Codex 读取新记录后会再次检查写者，通过后才发布。若因写者冲突或校验失败而只能补读先前已验证的范围，`exited` 会用 `writer_issue`、`drain_limit_bytes` 和 `tail_excluded` 分别记录原因、补读上限和是否排除了尾部。补读完成状态只针对该范围，未验证的尾部不会发布。
 
-正文有两个独立的截断标记。`source_truncated` 表示 agy 在 `truncated_fields` 中列出了 `content`，文件只保留了正文前缀。`display_truncated` 表示 Herdr 按 64 KiB 展示上限在 UTF-8 字符边界截断。消费方应分别显示适用的原因。任一标记为真时，`truncated` 为真。
+正文有两个独立的截断标记。`source_truncated` 表示 agy 在 `truncated_fields` 中列出了 `content`，文件只保留了部分正文。`display_truncated` 表示 Herdr 按 64 KiB 展示上限在 UTF-8 字符边界截断。消费方应分别显示适用的原因。任一标记为真时，`truncated` 为真。
 
 同一会话出现另一个存活的 Claude 登记，或可见的另一进程持有 Codex 文件的可写描述符时，读取暂停并报告 `writer_conflict`。冲突消失后，已验证的回复和轮末事件会在暂扣条件解除后发出。读取器跳过从上次验证的文件长度到首次确认无冲突时文件末尾之间的记录，包括跨越边界的记录，等待新轮次（`waiting_for_clean_turn`）。无法识别的 Claude 助手记录仅隔离当前轮次，原因保留在 `last_turn_issue` 中。
 

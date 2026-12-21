@@ -773,7 +773,7 @@ fn claude_history_survives_compact_checkpoints_and_repeated_old_rows() {
             }
         };
         read(&mut lane, &mut db);
-        assert_eq!(db.read(&log, "reader", None).unwrap()["last_seq"], 400);
+        assert_eq!(db.read(&log, "reader", None).unwrap()["last_seq"], 799);
         assert!(db.checkpoint(&log).unwrap().1.to_string().len() < 8192);
         let restored = Lane::load(&db, &log).unwrap();
         assert_eq!(
@@ -822,8 +822,8 @@ fn claude_history_survives_compact_checkpoints_and_repeated_old_rows() {
             .unwrap();
         read(&mut recovered, &mut db);
         let mut page = db.read(&log, "reader", None).unwrap();
-        assert_eq!(page["last_seq"], 401);
-        while page["events"].as_array().unwrap().last().unwrap()["seq"] != 401 {
+        assert_eq!(page["last_seq"], 800);
+        while page["events"].as_array().unwrap().last().unwrap()["seq"] != 800 {
             let cursor = page["events"].as_array().unwrap().last().unwrap()["seq"].as_u64();
             page = db.read(&log, "reader", cursor).unwrap();
         }
@@ -923,7 +923,11 @@ fn idle(n: u64) -> Status {
 }
 fn stopped(text: &str) -> Status {
     Status {
-        agy_stop: Some((1_800_000_000_000_000_000, Sha256::digest(text).into())),
+        agy: {
+            let mut proof = crate::terminal::state::AgyProof::default();
+            proof.reply(1_800_000_000_000_000_000, text);
+            proof
+        },
         ..idle(1)
     }
 }
@@ -980,13 +984,19 @@ fn status_claude_orders_progress_join_and_one_end_across_restart() {
     next["uuid"] = json!("new");
     let mut answer = r[6].clone();
     answer["uuid"] = json!("last");
-    l.add(&[next, answer, summary("last")]);
+    let mut queued = r[0].clone();
+    queued["uuid"] = json!("after-stop");
+    queued["promptSource"] = json!("queued");
+    l.add(&[next, answer, summary("last"), queued]);
     l.twice(idle(8));
-    assert_eq!(l.events().len(), 7);
+    let e = l.events();
+    assert_eq!(e.len(), 7);
+    assert_eq!(e[6]["event"]["inputs"], json!(["new"]));
+    assert_eq!(e[6]["event"]["final"], e[5]["source_id"]);
 }
 
 #[test]
-fn status_agy_requires_normal_stop_no_background_and_verified_tail() {
+fn status_agy_requires_fresh_stop_and_verified_tail() {
     let mut l = Lab::new("agy");
     let r = candidate_rows("agy");
     l.add(&r[..4]);
@@ -1012,17 +1022,22 @@ fn status_agy_requires_normal_stop_no_background_and_verified_tail() {
         .write_all(b"\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\"}\n")
         .unwrap();
     l.twice(s);
-    assert_eq!(l.events().len(), 4);
+    assert_eq!(l.events().len(), 5);
+    assert_eq!(l.events()[4]["event"]["final"], l.events()[3]["source_id"]);
     let mut last = r[4].clone();
     last["step_index"] = json!(6);
     l.add(&[last]);
-    l.poll(s, false).unwrap();
+    l.twice(s);
+    assert_eq!(l.events().len(), 7);
+    let mut fresh = s;
+    fresh.agy.stop.as_mut().unwrap().0 += 1;
+    l.poll(fresh, false).unwrap();
     l.resume();
     l.twice(idle(9));
     let e = l.events();
-    assert_eq!(e.len(), 6);
-    assert_eq!(e[5]["event"]["final"], e[4]["source_id"]);
-    assert_eq!(e[5]["event"]["reason"], "completed");
+    assert_eq!(e.len(), 8);
+    assert_eq!(e[7]["event"]["final"], e[6]["source_id"]);
+    assert_eq!(e[7]["event"]["reason"], "completed");
 }
 
 #[test]
@@ -1041,7 +1056,7 @@ fn status_cancel_needs_stopped_turn_and_exit_is_separate() {
             u["uuid"] = json!("cancel");
             u.as_object_mut().unwrap().remove("promptSource");
             u["message"]["content"] = json!("[Request interrupted by user]");
-            l.add(&[u.clone()]);
+            l.add(std::slice::from_ref(&u));
             l.twice(idle(1));
             assert_eq!(l.events().len(), 1);
             u["rowSource"] = json!("harness");
@@ -1119,7 +1134,7 @@ fn status_io_failure_and_backpressure_require_another_verified_page() {
 }
 
 #[test]
-fn status_join_discards_confirmed_candidate_and_stale_stop() {
+fn status_new_input_preserves_confirmed_candidate_and_rejects_stale_stop() {
     let mut l = Lab::new("agy");
     let r = candidate_rows("agy");
     l.add(&[r[0].clone(), r[3].clone()]);
@@ -1129,20 +1144,21 @@ fn status_join_discards_confirmed_candidate_and_stale_stop() {
     join["step_index"] = json!(4);
     l.add(&[join]);
     l.twice(s);
-    assert_eq!(l.events().len(), 1);
+    assert_eq!(l.events().len(), 2);
     let mut new = r[3].clone();
     new["step_index"] = json!(5);
     l.add(&[new]);
     l.twice(s);
-    assert_eq!(l.events().len(), 2);
+    assert_eq!(l.events().len(), 3);
     let mut fresh = s;
-    fresh.agy_stop.as_mut().unwrap().0 += 1;
+    fresh.agy.stop.as_mut().unwrap().0 += 1;
     l.twice(fresh);
     let e = l.events();
-    assert_eq!(e.len(), 3);
+    assert_eq!(e.len(), 4);
     assert_eq!(e[0]["event"]["inputs"], json!(["0"]));
-    assert_eq!(e[1]["event"]["inputs"], json!(["0", "4"]));
-    assert_eq!(e[2]["event"]["final"], e[1]["source_id"]);
+    assert_eq!(e[1]["event"]["final"], e[0]["source_id"]);
+    assert_eq!(e[2]["event"]["inputs"], json!(["4"]));
+    assert_eq!(e[3]["event"]["final"], e[2]["source_id"]);
 }
 
 #[test]
@@ -1193,4 +1209,400 @@ fn status_agy_tool_or_resumed_cancel_is_not_terminal() {
     assert_eq!(e.len(), 3);
     assert_eq!(e[2]["event"]["reason"], "completed");
     assert_eq!(e[2]["event"]["final"], e[1]["source_id"]);
+}
+
+#[test]
+fn status_continuation_survives_replay_and_closes_in_order() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    for cli in ["claude", "agy"] {
+        let mut l = Lab::new(cli);
+        let r = candidate_rows(cli);
+        let mut first = vec![r[0].clone()];
+        if cli == "claude" {
+            let mut tool = r[2].clone();
+            tool["message"]["content"][0] =
+                json!({"type":"tool_use","name":"Bash","input":{"run_in_background":true}});
+            first.extend([tool, r[5].clone(), summary("r3")]);
+        } else {
+            first.push(r[3].clone())
+        }
+        l.add(&first);
+        l.twice(stopped("waiting"));
+        let e = l.events();
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[1]["event"]["final"], e[0]["source_id"]);
+        if cli == "claude" {
+            assert_eq!(e[1]["event"]["background_pending"], true)
+        }
+        l.resume();
+        let mut system = r[0].clone();
+        system["uuid"] = json!("wake");
+        system["promptSource"] = json!("system");
+        if cli == "claude" {
+            l.add(&[system.clone(), r[6].clone(), summary("r4")])
+        } else {
+            l.add(&[r[4].clone()])
+        }
+        let mut signal = stopped("Choose?");
+        signal.agy.stop.as_mut().unwrap().0 += 1;
+        l.twice(signal);
+        l.resume();
+        if cli == "claude" {
+            l.add(&[system, r[6].clone(), summary("r4")])
+        } else {
+            l.add(&r[4..])
+        }
+        l.twice(signal);
+        let e = l.events();
+        assert_eq!(e.len(), 5, "{e:?}");
+        assert_eq!(e[2]["event"]["type"], "turn.started");
+        assert_eq!(e[2]["event"]["continues_turn_id"], e[1]["event"]["turn_id"]);
+        assert_ne!(e[2]["event"]["turn_id"], e[1]["event"]["turn_id"]);
+        assert_eq!(e[3]["event"]["text"], "Choose?");
+        for event in &e[2..] {
+            assert_eq!(event["event"]["inputs"], json!([]));
+            assert_eq!(event["event"]["turn_id"], e[2]["event"]["turn_id"]);
+        }
+        assert_eq!(e[4]["event"]["final"], e[3]["source_id"]);
+        assert_eq!(e[4]["event"]["reason"], "completed");
+    }
+}
+
+#[test]
+fn status_next_input_preserves_unproven_and_confirmed_turns() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    for cli in ["claude", "agy"] {
+        let mut l = Lab::new(cli);
+        let r = candidate_rows(cli);
+        l.add(&r[..1]);
+        l.twice(idle(1));
+        l.resume();
+        let mut next = r[0].clone();
+        next["uuid"] = json!("second");
+        next["step_index"] = json!(2);
+        l.add(&[next, r.last().unwrap().clone()]);
+        if cli == "claude" {
+            l.add(&[summary("r4")])
+        }
+        l.twice(stopped("Choose?"));
+        let e = l.events();
+        assert_eq!(e.len(), 3);
+        assert_eq!(e[0]["event"]["reason"], "unconfirmed");
+        assert_eq!(e[0]["event"]["final"], Value::Null);
+        assert_eq!(
+            e[0]["event"]["inputs"],
+            if cli == "claude" {
+                json!(["input"])
+            } else {
+                json!(["0"])
+            }
+        );
+        assert_eq!(
+            e[2]["event"]["inputs"],
+            if cli == "claude" {
+                json!(["second"])
+            } else {
+                json!(["2"])
+            }
+        );
+        assert_eq!(e[2]["event"]["final"], e[1]["source_id"]);
+    }
+    let mut l = Lab::new("claude");
+    let r = candidate_rows("claude");
+    let mut q = r[0].clone();
+    q["uuid"] = json!("q");
+    q["promptSource"] = json!("queued");
+    l.add(&[
+        r[0].clone(),
+        r[5].clone(),
+        summary("r3"),
+        q,
+        r[6].clone(),
+        summary("r4"),
+    ]);
+    l.twice(idle(1));
+    l.resume();
+    l.twice(idle(1));
+    let e = l.events();
+    assert_eq!(e.len(), 4);
+    for (index, input) in [(0, "input"), (2, "q")] {
+        assert_eq!(e[index + 1]["event"]["inputs"], json!([input]));
+        assert_eq!(e[index + 1]["event"]["final"], e[index]["source_id"]);
+    }
+}
+
+#[tokio::test]
+async fn status_sampled_idle_requests_system_and_interrupts() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    use crate::detect::{Agent, AgentState};
+    use crate::terminal::agent_requests::AgentRequestReport;
+    let (mut app, id, _) = crate::app::transcripts::tests::bound_app();
+    let t = app.state.terminals.get_mut(&id).unwrap();
+    *t = crate::terminal::TerminalState::new(id.clone(), "/tmp".into());
+    t.set_detected_state(Some(Agent::Claude), AgentState::Working);
+    t.set_agent_session_ref(
+        "herdr:claude".into(),
+        "claude".into(),
+        crate::agent_resume::AgentSessionRef::id("main"),
+        Some(20),
+    )
+    .unwrap();
+    let sample = |app: &App, l: &mut Lab| {
+        for _ in 0..2 {
+            let (signal, held) = app.sample_status_for_test(&id);
+            l.poll(signal, held).unwrap();
+        }
+    };
+    let r = candidate_rows("claude");
+    let mut l = Lab::new("claude");
+    l.add(&[r[0].clone(), r[5].clone(), summary("r3")]);
+    sample(&app, &mut l);
+    assert_eq!(l.events().len(), 1);
+    let t = app.state.terminals.get_mut(&id).unwrap();
+    t.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+    assert!(t.enable_remote_answers());
+    let content = serde_json::from_value(json!({
+        "kind":"permission","tool_name":"Bash","input_preview":"sleep","decisions":["allow"]
+    }))
+    .unwrap();
+    let n = t
+        .record_agent_request(
+            AgentRequestReport {
+                source: "herdr:claude".into(),
+                agent_label: "claude".into(),
+                agent_session_id: Some("main".into()),
+                content,
+            },
+            &mut 0,
+        )
+        .unwrap();
+    sample(&app, &mut l);
+    assert_eq!(l.events().len(), 1);
+    app.state
+        .terminals
+        .get_mut(&id)
+        .unwrap()
+        .remove_agent_request(n);
+    let mut sys = r[0].clone();
+    sys["promptSource"] = json!("system");
+    sys["uuid"] = json!("wake");
+    l.add(&[sys]);
+    sample(&app, &mut l);
+    assert_eq!(l.events().len(), 1);
+    l.add(&[r[6].clone(), summary("r4")]);
+    sample(&app, &mut l);
+    let e = l.events();
+    assert_eq!(e.len(), 3);
+    assert_eq!(e[2]["event"]["final"], e[1]["source_id"]);
+    for shape in ["tool", "stream", "old", "null"] {
+        let mut l = Lab::new("claude");
+        let mut block = if shape == "tool" {
+            r[2].clone()
+        } else {
+            r[5].clone()
+        };
+        let mid = block["message"]["id"].clone();
+        if shape != "tool" {
+            block["message"]["stop_reason"] = Value::Null;
+        }
+        if shape == "stream" {
+            block["isAbortedMidStream"] = json!(true);
+        }
+        let mut u = r[0].clone();
+        u["uuid"] = json!("interrupt");
+        u.as_object_mut().unwrap().remove("promptSource");
+        if shape != "old" {
+            u["rowSource"] = json!("harness");
+        }
+        let text = if shape == "tool" {
+            "[Request interrupted by user for tool use]"
+        } else {
+            "[Request interrupted by user]"
+        };
+        u["message"]["content"] = json!([{"type":"text","text":text}]);
+        let mut bad = u.clone();
+        bad["interruptedMessageId"] = json!("foreign");
+        l.add(&[r[0].clone(), block, bad]);
+        sample(&app, &mut l);
+        assert!(l.events().is_empty(), "{shape}");
+        if shape != "tool" {
+            u["interruptedMessageId"] = mid;
+        }
+        let mut spoof = u.clone();
+        spoof["rowSource"] = json!("other");
+        l.add(&[spoof]);
+        sample(&app, &mut l);
+        assert!(l.events().is_empty());
+        l.add(std::slice::from_ref(&u));
+        sample(&app, &mut l);
+        l.resume();
+        l.add(&[u]);
+        sample(&app, &mut l);
+        let e = l.events();
+        assert_eq!(e.len(), 1, "{shape}");
+        assert_eq!(e[0]["event"]["reason"], "cancelled");
+        assert_eq!(e[0]["event"]["final"], Value::Null);
+    }
+}
+
+#[test]
+fn status_isolation_ends_once_before_clean_input() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    let mut l = Lab::new("claude");
+    let r = candidate_rows("claude");
+    let mut bad = r[5].clone();
+    bad["message"]["stop_reason"] = json!("invalid");
+    l.add(&[r[0].clone(), bad, r[6].clone()]);
+    assert!(l.poll(idle(1), false).is_err());
+    let mut next = r[0].clone();
+    next["uuid"] = json!("later");
+    l.resume();
+    l.add(&[next, r[6].clone(), summary("r4")]);
+    l.twice(idle(1));
+    let e = l.events();
+    assert_eq!(e.len(), 3);
+    assert_eq!(e[0]["event"]["reason"], "unconfirmed");
+    assert_eq!(e[0]["event"]["inputs"], json!(["input"]));
+    assert!(e[0]["event"]["final"].is_null());
+    assert_eq!(e[2]["event"]["final"], e[1]["source_id"]);
+}
+
+#[test]
+fn status_agy_clipping_requires_marker_and_matching_edges() {
+    let r = candidate_rows("agy");
+    let full = format!("{}{}{}", "a".repeat(2048), "x".repeat(56), "z".repeat(2048));
+    for marked in [true, false] {
+        let mut l = Lab::new("agy");
+        let mut answer = r[4].clone();
+        answer["content"] = json!(format!(
+            "{}\n<truncated 56 bytes>\n{}",
+            "a".repeat(2048),
+            "z".repeat(2048)
+        ));
+        if marked {
+            answer["truncated_fields"] = json!(["content"])
+        }
+        l.add(&[
+            r[0].clone(),
+            answer,
+            json!({"type":"SYSTEM_MESSAGE","status":"DONE"}),
+        ]);
+        l.twice(stopped(&(full.clone() + "z")));
+        l.twice(stopped(&full.replace('z', "y")));
+        assert_eq!(l.events().len(), 1);
+        l.twice(stopped(&full));
+        assert_eq!(l.events().len(), if marked { 2 } else { 1 });
+    }
+}
+
+#[tokio::test]
+async fn status_sampled_agy_stop_survives_manifest_for_same_session() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    use crate::{
+        detect::{Agent, AgentState},
+        handoff_runtime::HandoffRuntimeState,
+        terminal::{agent_replies::AgentReplyReport, TerminalState},
+    };
+    let (mut app, id, _) = crate::app::transcripts::tests::bound_app();
+    let source = "herdr:antigravity_cli";
+    let seq = 1_800_000_000_000_000_000;
+    for pending in [false, true] {
+        let t = app.state.terminals.get_mut(&id).unwrap();
+        *t = TerminalState::new(id.clone(), "/tmp".into());
+        t.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+        t.set_agent_session_ref_with_background_work(
+            source.into(),
+            "agy".into(),
+            crate::agent_resume::AgentSessionRef::id("main"),
+            Some(seq),
+            None,
+            Some(pending),
+        )
+        .unwrap();
+        if !pending {
+            t.record_agent_reply(
+                AgentReplyReport {
+                    source: source.into(),
+                    agent_label: "agy".into(),
+                    seq: Some(seq + 1),
+                    agent_session_id: Some("main".into()),
+                    text: "Choose?".into(),
+                    truncated: false,
+                },
+                &mut 0,
+            );
+            let mut state:HandoffRuntimeState=serde_json::from_value(json!({"pane_id":1,"child_pid":2,"rows":24,"cols":80,"cell_width_px":8,"cell_height_px":16})).unwrap();
+            state.capture_agy_proof(t);
+            let state: HandoffRuntimeState = serde_json::from_value(json!(state)).unwrap();
+            t.agy_proof = Default::default();
+            t.restore_agy_proof(Some(("foreign".into(), state.agy_proof.clone().unwrap().1)));
+            assert_eq!(t.agy_proof, Default::default());
+            t.restore_agy_proof(state.agy_proof);
+        }
+        let mut l = Lab::new("agy");
+        let r = candidate_rows("agy");
+        l.add(&[r[0].clone(), r[4].clone()]);
+        for i in 1..=2 {
+            let (s, held) = app.sample_status_for_test(&id);
+            l.poll(s, held).unwrap();
+            assert_eq!(l.events().len(), i, "{pending}");
+        }
+        let e = l.events();
+        assert_eq!(e[1]["event"]["background_pending"], pending);
+        assert_eq!(e[1]["event"]["final"], e[0]["source_id"]);
+    }
+}
+
+#[test]
+fn status_task_notifications_retain_original_turn_across_other_inputs() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    let mut l = Lab::new("claude");
+    let r = candidate_rows("claude");
+    let mut result = r[0].clone();
+    result.as_object_mut().unwrap().remove("promptSource");
+    result["toolUseResult"] = json!({"backgroundTaskId":"bg"});
+    let mut other = r[0].clone();
+    other["uuid"] = json!("other");
+    l.add(&[
+        r[0].clone(),
+        r[2].clone(),
+        result,
+        r[5].clone(),
+        summary("r3"),
+        other,
+        r[6].clone(),
+        summary("r4"),
+    ]);
+    l.twice(idle(1));
+    l.resume();
+    for id in ["one", "two"] {
+        let mut system = r[0].clone();
+        system["promptSource"] = json!("system");
+        system["uuid"] = json!(id);
+        system["message"]["content"] = json!("<task-notification>\n<task-id>bg</task-id>");
+        let mut answer = r[5].clone();
+        answer["uuid"] = json!(format!("answer-{id}"));
+        l.add(&[system, answer, summary(&format!("answer-{id}"))]);
+        l.twice(idle(2));
+    }
+    let e = l.events();
+    assert_eq!(e.len(), 10);
+    assert_eq!(e[1]["event"]["background_pending"], true);
+    assert_eq!(e[4]["event"]["continues_turn_id"], "input");
+    assert_eq!(e[6]["event"]["continues_turn_id"], "input");
+    assert_eq!(e[6]["event"]["background_pending"], false);
+    assert_eq!(e[7]["event"]["continues_turn_id"], e[6]["event"]["turn_id"]);
+    assert_ne!(e[4]["source_id"], e[7]["source_id"]);
 }

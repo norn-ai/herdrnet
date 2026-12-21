@@ -3346,7 +3346,11 @@ assert not list(box.root.glob("*.json"))
         let page = s.db.read(&log, "reader", None).unwrap();
         assert_eq!(page["gap_from_byte"], 47);
         assert_eq!(page["paused"], "binding_changed");
-        assert_eq!(page["events"], json!([]));
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+        let exit = &page["events"][0]["event"];
+        assert_eq!(exit["type"], "exited");
+        assert_eq!(exit["reason"], "binding_changed");
+        assert_eq!(exit["gap_from_byte"], 47);
         assert_eq!(s.db.import_epoch(&id), Ok(None));
     }
     #[test]

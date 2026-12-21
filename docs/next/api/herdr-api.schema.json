@@ -2734,6 +2734,22 @@
           ],
           "type": "string"
         },
+        "JournalClose": {
+          "additionalProperties": false,
+          "properties": {
+            "instance": {
+              "type": "string"
+            },
+            "log_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "log_id",
+            "instance"
+          ],
+          "type": "object"
+        },
         "JournalOpen": {
           "additionalProperties": false,
           "properties": {
@@ -6393,6 +6409,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/JournalAck"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.events.close",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/JournalClose"
             }
           },
           "required": [

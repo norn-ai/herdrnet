@@ -686,6 +686,10 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 3. 在本地一次提交事件和游标，再用 `agent.ack` 确认该页的 `through`。确认丢失可重发。读者不能超过已提供的连续位置。全部登记读者确认后才可回收每 256 条组成的完整日志段。新读者从保留下界开始。
 4. 仅在支持 `ingest.version` 1 且有私有持久发件箱时使用 `agent.ingest`。发送前先保存稳定标识和动作阶段。超时或收到 `retry`、`unavailable` 时保留原始操作等待重试。按 `error.code` 核对原因，按 `error.message` 处置。遇到 `review`（`source_conflict`）、`register`（`unknown_log`）或 `rejected` 时，将该条与原因单独隔离，继续发送其他操作。须核对 `result.stream.status` 为 `saved`、日志与动作匹配且 `seq` 为正数。旧 hook 的成功响应不能充当回执。可用阶段为 `tool_start`、`tool_success`、`tool_failure`、`completed`、`cancelled`、`request_open`、`request_withdraw`。请求两阶段都要原始数字 `request_id`，等待连接消失后重报打开只会得到撤回。完成记录仅作证据，公开正文一律来自已核验的文件。
 
+按序处理已登记日志的公开回复。收到 `turn.ended` 时，用 `event.final` 匹配此前某条回复的完整 `source_id` 数组，翻页和确认后也要保留对应关系。null 表示没有最终回复。`reason` 为 `completed` 或 `cancelled`。Codex 声明 `complete="task_complete"`，`evidence` 为 `task_complete` 或 `turn_aborted`，普通最终回复仍须等同轮完成记录核对。
+
+第 2 代持久日志可用时，交互式 Claude 和 agy 声明 `complete="status"`、`final="turn.ended.final"`，省略 `complete_paused`。已核验的正文立即作为进展发布。下一次轮询复核同一空闲状态（含显示为 done 的状态）、会话、轮次和已验证的文件末尾。若有待答请求、后台工作、半行、未读字节或读取失败，暂不结算。通过后追加一次轮末，`evidence="status_idle"`。Claude 核对 `end_turn` 文本块和同一记录链上允许结束的 Stop 摘要。agy 核对无工具调用的步骤和官方 Stop 正常终止且无后台工作的报告。后续工作或追加输入会使候选失效。取消须有本轮 Claude 中断记录或 agy 取消步骤，并确认整轮停止。未结算时进程退出会发布 `exited`。
+
 ### 实时记录事件
 
 ```json
@@ -728,9 +732,7 @@ Claude 和 Codex 读取新记录后会再次检查写者，通过后才发布。
 
 在 Linux 上，Codex TUI 的前台进程须以可写方式打开用户线程的记录文件。完整的 commentary 和异步通知属于进展，最终回复需要同轮完成记录核对，取消需要同轮中止记录。命令时间可为空，输入标识来自文件。
 
-原生安装的 Claude Code 和 agy 在交互模式下只将完整公开正文发布为进展。请分别检查 `public_messages` 和 `complete`。两者的 `final` 和 `complete` 均为 false，原因见 `complete_paused`。Stop 摘要或无工具调用的正文之后仍可能有后续工作。文本提问不会生成远程请求。首次识别会话时，`agent.replies` 只保留集成来源和原生会话 ID 都相符的回复，丢弃缺少 ID 的回复。之后切换会话会清空对话。
-
-Claude 和 agy 的 `complete_paused=status_evidence_and_transcript_drain_pending` 表示现有状态信号尚未接入轮末文件补读流程。进展发布独立可用。状态信号可以触发结算检查。读取器须先核对会话和轮次，读到对应文件范围的末尾，按顺序补发全部已产生的公开回复，再结算。记录不完整或读取失败时须等待。回复和进展正文一律取自文件。`turn.ended` 的 `evidence` 记录本轮实际采用的信号，`reason` 记录结算结果。Codex 已上报 `task_complete` 或 `turn_aborted` 作为证据。
+实时缓存中，交互式 Claude 和 agy 的回复均为进展。状态结算仅用于已登记的持久日志。文本提问不会生成远程请求。首次识别会话时，`agent.replies` 只保留集成来源和原生会话 ID 都相符的回复，丢弃缺少 ID 的回复。之后切换会话会清空对话。
 
 Linux 要求 pane 的 Agent 种类与 hook 一致。Codex 将 hook 的会话 ID 与线程元数据核对。Claude 核对交互会话登记中的前台 PID、进程启动时钟和会话 ID，并核对记录中的会话 ID。agy 要求前台进程持有会话锁文件的可写描述符和排他锁。其记录行没有会话 ID，需核对记录路径中的 ID。`excluded_launch_modes` 列出无法对应单个本地交互会话的 agy 模式。任一参数或参数值与子命令同名时，即使位于 `--` 之后，也会暂停读取并报告 `agy_launch_excluded`。程序更新后从本机 `agy --help` 刷新子命令列表，获取失败时暂停读取并报告 `agy_help_unavailable`。支持 `--flag value` 和 `--flag=value`。
 

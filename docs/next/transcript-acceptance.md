@@ -436,3 +436,28 @@ Three debug runs with DELETE and EXTRA on synthetic Codex PTYs on one Linux host
 | --- | --- | --- |
 | 1 | 17.74, 17.09, 16.58 | 0.753, 0.747, 0.765 |
 | 15 | 154.89, 158.37, 158.89 | 3.276, 3.474, 3.198 |
+
+## Status settlement in the generation 2 journal
+
+Use a disposable named Linux session with isolated configuration and data paths. Clear inherited socket and pane overrides. Start each interactive CLI with a fresh native session in a temporary directory. Register the process with `agent.events.open` as soon as its native ID is known. For agy the first session report arrived after the first input. The process cutoff admitted that input. Read from sequence zero and compare each reply with its visible marker. The prompt gives the prefix and suffix separately. Compare the entire final reference with the reply envelope's source ID, including null array entries. Repeat after any reader disconnect.
+
+The worker samples the effective idle state (including panes displayed as done). A second observation must match both the state change sequence and the verified byte boundary. It rechecks ownership and writers on the confirmation pass. A busy sample, a wait, a partial line, a new length or a new writer invalidates the observation. An elapsed interval cannot establish completion. A transfer preserves the parsed evidence and discards the first observation. The accepted end and cleared turn share one checkpoint transaction. Reply keys remain unchanged. End keys contain the native turn ID or opening input ID.
+
+Claude requires a main-chain `end_turn` text block followed by a linked `stop_hook_summary` with `preventedContinuation=false`. The observed chain sometimes included a prompt snapshot attachment. Excluded placeholder text yields a null reference. Interruption requires the harness record for the current assistant message. agy uses the official Stop session report with pending work false and its same-session reply at the next hook sequence. The integration emits this pair for `NO_TOOL_CALL` without pending work. Match a digest of the recorded display text, check the step creation time and reject a previously consumed sequence. Only the file supplies reply text. A canceled model step requires confirmed idle and no intervening work.
+
+### Interactive comparison
+
+Claude Code 2.1.352 and agy 1.6.1 each produced four distinct turns. Both streams had the following identical sequence numbers. Each marker occurred once in terminal output and once in the log. Every reply had phase `progress`. Each end had evidence `status_idle`. The final column names the event whose complete source ID matched the reference.
+
+| Round | Visible markers in order | Reply sequences | End sequence | Reason | Final reply sequence |
+| --- | --- | --- | --- | --- | --- |
+| Text only | LABFIRST | 1 | 2 | completed | 1 |
+| Shell sleep for 18 seconds | LABWAIT, LABDONE | 3, 4 | 5 | completed | 4 |
+| Escape during a verified sleep process | LABHALT | 6 | 7 | cancelled | null |
+| Next input | LABNEXT | 8 | 9 | completed | 8 |
+
+Both readers returned 3 while the command was running. agy also recorded a running tool, a thinking step and a system notification before the answer. The canceled tool produced a GENERIC CANCELED step. Closing each CLI produced only `exited` at 10. The disposable servers were closed. No installed configuration, live handoff or deployment was involved.
+
+A separate early Escape probe in agy showed interruption on screen with only USER_INPUT in the file. There is no cancellation proof in that sample. A missing Stop pair, a mismatched body or a missing interruption record can leave an open turn. Check the file and integration before dispatching more input. A later input in an open agy turn joins that turn. Status sampling cannot predict a continuation written after a confirmed idle boundary. The source must remain append-only.
+
+Run `cargo nextest run --locked --bin herdr -E 'test(transcript) | test(agy_status_requires_the_official_stop_pair_for_this_session)'` for focused coverage. The PTY handoff test uses a private presence lock, a real journal transfer marker and a replacement writer without a live service. See the status section of the [mutation audit](transcript-guard-audit.md) for individual checks.

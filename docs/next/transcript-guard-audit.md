@@ -1226,3 +1226,45 @@ Each row changes one production site. The Rust cases use the full binary or live
 | OB10 | Reset the count on every invalid receipt | `test_malformed_receipt_budget_survives_reopen_and_duplicate_publish` |
 
 VB1, VB2 and VB3 first differed from the reference file at offsets 1536, 1024 and 543 respectively. The earlier RV19 covered initialization in the C adapter. VB1 separately exercises direct view reads with a nonzero buffer. VB6 aborted only the isolated test process with SIGABRT. VB4 returned success after a caught fault. LEG1 produced `instance_conflict` on the original instance. M10 checks the actual deferred set before another pass. M11 checks membership directly so the mutation cannot strand the test in a loop.
+
+## Status settlement
+
+The Linux follow-up covered 35 single changes. An isolated test build selected one bypass, omission or field substitution per process. Each listed test passed with the normal path selected and failed with the indicated change. The second distinct turn in ST2 raised a source conflict. ST6 appended another complete record after the snapshot. ST20 used a write-only descriptor for the same inode. ST33 and ST35 used a foreground PTY and reopened the journal across a simulated writer transfer. No live server participated.
+
+| ID | Change | Failing test |
+| --- | --- | --- |
+| ST1 | Drop the Codex final source reference | `completion_evidence_does_not_release_a_turn_before_the_tail_is_read` |
+| ST2 | Omit the turn from a status end key | `status_claude_orders_progress_join_and_one_end_across_restart` |
+| ST3 | Publish on the first idle sample | `status_claude_orders_progress_join_and_one_end_across_restart` |
+| ST4 | Ignore the changed status sequence on confirmation | `status_claude_empty_end_checks_summary_and_rejects_foreign_stop` |
+| ST5 | Ignore the unread cursor suffix | `status_agy_requires_normal_stop_no_background_and_verified_tail` |
+| ST6 | Skip the post-read length comparison | `status_agy_requires_normal_stop_no_background_and_verified_tail` |
+| ST7 | Allow settlement while held | `status_claude_orders_progress_join_and_one_end_across_restart` |
+| ST8 | Ignore the Stop parent UUID | `status_claude_orders_progress_join_and_one_end_across_restart` |
+| ST9 | Accept a summary preventing continuation | `status_claude_empty_end_checks_summary_and_rejects_foreign_stop` |
+| ST10 | Accept a foreign Stop session | `status_claude_empty_end_checks_summary_and_rejects_foreign_stop` |
+| ST11 | Accept a sidechain Stop summary | `status_claude_empty_end_checks_summary_and_rejects_foreign_stop` |
+| ST12 | Ignore the agy reply digest | `status_agy_requires_normal_stop_no_background_and_verified_tail` |
+| ST13 | Reuse a consumed Stop sequence | `status_join_discards_confirmed_candidate_and_stale_stop` |
+| ST14 | Keep the candidate on joined input | `status_join_discards_confirmed_candidate_and_stale_stop` |
+| ST15 | Keep the previous Claude candidate on later model work | `status_claude_orders_progress_join_and_one_end_across_restart` |
+| ST16 | Drop Claude interrupt confirmation | `status_cancel_needs_stopped_turn_and_exit_is_separate` |
+| ST17 | Ignore agy step cancellation | `status_cancel_needs_stopped_turn_and_exit_is_separate` |
+| ST18 | Accept an agy report without explicit pending=false | `agy_status_requires_the_official_stop_pair_for_this_session` |
+| ST19 | Ignore the session and reply sequence pairing | `agy_status_requires_the_official_stop_pair_for_this_session` |
+| ST20 | Keep the first observation through an anchor read error | `status_io_failure_and_backpressure_require_another_verified_page` |
+| ST21 | Bypass the journal writer lock | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| ST22 | Allow acknowledgment beyond the offered prefix | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| ST23 | Reclaim a partial segment | `only_whole_segments_can_be_reclaimed` |
+| ST24 | Omit checkpoint writes from the transaction | `transaction_abort_never_advances_checkpoint_or_receipt` |
+| ST25 | Accept a conflicting source digest | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| ST26 | Omit the pinned reader exit | `status_cancel_needs_stopped_turn_and_exit_is_separate` |
+| ST27 | Remove the agy candidate reference | `status_agy_requires_normal_stop_no_background_and_verified_tail` |
+| ST28 | Omit the original sequence from duplicate receipts | `replay_after_disconnect_is_exact_even_after_ack_loss` |
+| ST29 | Bypass the Claude sidechain exclusion | `claude_exclusions_are_independent_of_stop_and_shape` |
+| ST30 | Skip checkpoint anchor verification | `checkpoint_detects_rewrite_truncation_and_foreign_owners` |
+| ST31 | Read through a contested live interval | `claude_rewind_after_conflict_never_replays_the_disputed_range` |
+| ST32 | Replace a fixed recovery label with session data | `transcript_tracing_exposes_only_fixed_diagnostics` |
+| ST33 | Omit the worker's agy proof update | `status_handoff_requires_a_new_idle_observation_without_a_client` |
+| ST34 | Allow a tool-bearing step as the final candidate | `status_agy_tool_or_resumed_cancel_is_not_terminal` |
+| ST35 | Remove the worker's idle observation | `status_handoff_requires_a_new_idle_observation_without_a_client` |

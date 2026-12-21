@@ -15,15 +15,7 @@ fn facts(b: &Binding, reader: &mut Reader) -> Vec<Fact> {
         .events
         .drain(..)
         .map(|mut event| {
-            let key = json!([
-                "file",
-                b.cli,
-                b.session,
-                event["type"],
-                (b.cli == "codex").then_some(&event["turn_id"]),
-                event["id"],
-                event["apiBlockIndex"]
-            ]);
+            let key = crate::transcript::source_id(&b.cli, &b.session, &event);
             if let Some(map) = event.as_object_mut() {
                 for k in ["seq", "committed_at_ms", "observed_at_ms"] {
                     map.remove(k);
@@ -44,8 +36,18 @@ fn anchor(file: &std::fs::File, end: u64) -> Result<Value> {
     Ok(json!(format!("{:x}", Sha256::digest(&buf))))
 }
 
+#[derive(Clone, Copy, Default)]
+struct Status {
+    idle: Option<u64>,
+    agy_stop: Option<(u64, [u8; 32])>,
+}
+
 #[derive(Default)]
 struct Lane {
+    status: Status,
+    // This observation is intentionally local to the current writer. An
+    // imported status sequence can never confirm a pre-handoff observation.
+    observed: Option<(u64, u64)>,
     scan: Scan,
     rev: u64,
     saved: Value,
@@ -74,6 +76,8 @@ impl Lane {
             retiring: saved["retiring"].as_u64(),
             closed: saved["closed"] == true,
             saved,
+            status: Status::default(),
+            observed: None,
         })
     }
     fn persist(&mut self, db: &mut Store, log: &str, b: &Binding) -> Result<()> {
@@ -126,6 +130,7 @@ impl Lane {
         held: bool,
         sweep: &Sweep,
     ) -> Result<()> {
+        let previous = self.observed.take();
         let meta = file.metadata().map_err(|_| Failure("read_failed"))?;
         if (meta.dev(), meta.ino()) != (owner.device, owner.inode)
             || self.scan.owner.is_some_and(|o| o != owner)
@@ -150,6 +155,11 @@ impl Lane {
             }
             return Ok(());
         }
+        // A pending settlement needs a fresh writer check on the next
+        // sample, even within the ordinary two-second conflict interval.
+        if previous.is_some() {
+            self.scan.checked_round = None;
+        }
         let reader = self
             .scan
             .reader
@@ -163,8 +173,35 @@ impl Lane {
             return Ok(());
         }
         let reason = self.scan.error;
-        if let Some(reader) = self.scan.reader.as_ref() {
+        if let Some(reader) = self.scan.reader.as_mut() {
+            let mut proof = false;
+            if reason.is_none()
+                && !self.scan.contested
+                && reader.offset == end
+                && self.scan.verified_end == Some(end)
+                && !held
+                && b.cli != "codex"
+                && self
+                    .scan
+                    .file
+                    .as_ref()
+                    .ok_or(Failure("read_failed"))?
+                    .metadata()
+                    .map_err(|_| Failure("read_failed"))?
+                    .len()
+                    == end
+            {
+                proof = reader.confirm_agy(self.status.agy_stop);
+                if let Some(seq) = self.status.idle.filter(|_| reader.can_settle()) {
+                    if previous == Some((seq, end)) {
+                        reader.settle();
+                    } else {
+                        self.observed = Some((seq, end));
+                    }
+                }
+            }
             if changed
+                || proof
                 || reader.offset != before
                 || !reader.events.is_empty()
                 || self.scan.contested

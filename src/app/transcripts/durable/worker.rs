@@ -19,6 +19,7 @@ struct Pane {
     cli: Option<String>,
     session: Option<String>,
     held: bool,
+    status: Status,
     exited: bool,
     waiting: HashMap<u64, Arc<AtomicBool>>,
 }
@@ -143,6 +144,7 @@ impl Active {
                     .rotation
                     .get_or_insert(file.metadata().map_err(|_| Failure("read_failed"))?.len());
                 let before = self.lane.scan.reader.as_ref().map_or(0, |r| r.offset);
+                self.lane.status = Status::default();
                 self.lane.page(
                     db,
                     log,
@@ -165,6 +167,7 @@ impl Active {
             }
             return Err(Failure("source_changed"));
         }
+        self.lane.status = p.status;
         self.lane
             .page(db, log, &b, snapshot, p.session.is_some(), p.held, sweep)
     }
@@ -966,6 +969,11 @@ impl App {
                         imported_without_epoch: t.imported_without_epoch,
                         cli: t.effective_agent_label().map(str::to_owned),
                         session: Binding::current(t, child).map(|b| b.session),
+                        status: Status {
+                            idle: (t.state == crate::detect::AgentState::Idle)
+                                .then_some(t.last_agent_state_change_seq.unwrap_or_default()),
+                            agy_stop: t.agy_stop,
+                        },
                         held: !t.agent_requests().is_empty() || t.pending_background_work_active(),
                         exited: t.agent_process_exited_within(Instant::now(), Duration::MAX),
                         waiting,
@@ -1017,6 +1025,78 @@ mod tests {
     fn managed_pty_recovers_offline_and_reopens_exclusively() {
         platform::AgyHelp::with_foreground_agy("app::transcripts::durable::worker::tests::managed_pty_recovers_offline_and_reopens_exclusively", exercise_offline);
     }
+    #[test]
+    fn status_handoff_requires_a_new_idle_observation_without_a_client() {
+        platform::AgyHelp::with_foreground_agy("app::transcripts::durable::worker::tests::status_handoff_requires_a_new_idle_observation_without_a_client", exercise_status_handoff);
+    }
+
+    fn exercise_status_handoff() {
+        let home = std::env::home_dir().unwrap();
+        let root = home.join("journal");
+        let path =
+            home.join(".gemini/antigravity-cli/brain/main/.system_generated/logs/transcript.jsonl");
+        let mut rows = candidate_rows("agy");
+        for row in &mut rows {
+            row["created_at"] = json!("2099-01-01T00:00:00Z");
+        }
+        fs::write(&path, lines(&rows)).unwrap();
+        let mut panes = Panes::from([(
+            "pane".into(),
+            Pane {
+                child: std::process::id(),
+                epoch: 7,
+                imported_without_epoch: false,
+                cli: Some("agy".into()),
+                session: Some("main".into()),
+                held: false,
+                exited: false,
+                status: Status {
+                    idle: Some(1),
+                    agy_stop: Some((u64::MAX, Sha256::digest(b"Choose?").into())),
+                },
+                waiting: HashMap::new(),
+            },
+        )]);
+        let mut original = Session::open(&root).unwrap();
+        let stream = original
+            .api(
+                Method::AgentJournalOpen(crate::api::schema::JournalOpen {
+                    target: "pane".into(),
+                    instance: "lab".into(),
+                    reader: "offline".into(),
+                    session_id: "main".into(),
+                    start: JournalStart::Process,
+                }),
+                &panes,
+            )
+            .unwrap();
+        let log = stream["log_id"].as_str().unwrap();
+        original.poll(&panes);
+        assert_eq!(original.active[log].lane.observed.unwrap().0, 1);
+        original.db.mark_transfer().unwrap();
+        assert!(matches!(Store::open(&root), Err(Failure("writer_busy"))));
+        drop(original);
+        let mut successor = Session::resume(Store::open(&root).unwrap(), true).unwrap();
+        assert_eq!(successor.transfer, Some("verified"));
+        panes.get_mut("pane").unwrap().status = Status {
+            idle: Some(2),
+            agy_stop: None,
+        };
+        successor.poll(&panes);
+        assert_eq!(
+            successor.db.read(log, "offline", None).unwrap()["last_seq"],
+            4
+        );
+        successor.poll(&panes);
+        successor.poll(&panes);
+        let page = successor.db.read(log, "offline", None).unwrap();
+        assert_eq!(page["last_seq"], 5);
+        assert_eq!(
+            page["events"][4]["event"]["final"],
+            page["events"][3]["source_id"]
+        );
+    }
+
     fn exercise_offline() {
         let home = std::env::home_dir().unwrap();
         let root = home.join("journal");
@@ -1031,6 +1111,7 @@ mod tests {
             cli: Some("agy".into()),
             session: None,
             held: false,
+            status: Status::default(),
             exited: false,
             waiting: HashMap::from([(99, wait.clone())]),
         };
@@ -1421,6 +1502,7 @@ mod measurement {
                         cli: Some("codex".into()),
                         session: Some(name.clone()),
                         held: false,
+                        status: Status::default(),
                         exited: false,
                         waiting: HashMap::new(),
                     },
@@ -1967,6 +2049,12 @@ mod fault_tests {
         assert!(state["journal"]["action_required"].is_null());
         assert_eq!(state["journal"]["journal_id"], id);
         assert_eq!(state["durable_accept"], true);
+        for cli in ["claude", "agy"] {
+            let caps = &state["integrations"][cli];
+            assert_eq!(caps["complete"], "status");
+            assert!(caps.get("complete_paused").is_none());
+            assert_eq!(caps["final"], "turn.ended.final");
+        }
         app.transcripts.journal.close();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2376,6 +2464,7 @@ mod recovery_tests {
             cli: Some("codex".into()),
             session: None,
             held: false,
+            status: Status::default(),
             exited: false,
             waiting: HashMap::new(),
         };

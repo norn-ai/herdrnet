@@ -845,3 +845,351 @@ fn claude_history_survives_compact_checkpoints_and_repeated_old_rows() {
 
 #[path = "growth.rs"]
 mod growth;
+
+fn summary(parent: &str) -> Value {
+    json!({"type":"system","subtype":"stop_hook_summary","isSidechain":false,"sessionId":"main","parentUuid":parent,"preventedContinuation":false})
+}
+
+struct Lab {
+    root: std::path::PathBuf,
+    db: Store,
+    log: String,
+    lane: Lane,
+    b: Binding,
+    file: fs::File,
+}
+impl Lab {
+    fn new(cli: &str) -> Self {
+        let (root, db, log) = fixture();
+        let file = fs::File::create_new(root.join("transcript")).unwrap();
+        Self {
+            root,
+            db,
+            log,
+            lane: Lane::default(),
+            b: binding(cli),
+            file,
+        }
+    }
+    fn add(&mut self, rows: &[Value]) {
+        self.file.write_all(lines(rows).as_bytes()).unwrap();
+    }
+    fn poll(&mut self, signal: Status, held: bool) -> Result<()> {
+        let len = self.file.metadata().unwrap().len();
+        self.page(signal, held, len)
+    }
+    fn page(&mut self, signal: Status, held: bool, len: u64) -> Result<()> {
+        self.lane.status = signal;
+        self.lane.page(
+            &mut self.db,
+            &self.log,
+            &self.b,
+            (
+                synthetic_owner(&self.file),
+                fs::File::open(self.root.join("transcript")).unwrap(),
+                len,
+            ),
+            true,
+            held,
+            &Sweep::new(Instant::now()),
+        )
+    }
+    fn events(&mut self) -> Vec<Value> {
+        self.db.read(&self.log, "reader", None).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+    fn twice(&mut self, s: Status) {
+        for _ in 0..2 {
+            self.poll(s, false).unwrap()
+        }
+    }
+    fn resume(&mut self) {
+        self.lane = Lane::load(&self.db, &self.log).unwrap();
+    }
+}
+impl Drop for Lab {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+fn idle(n: u64) -> Status {
+    Status {
+        idle: Some(n),
+        ..Default::default()
+    }
+}
+fn stopped(text: &str) -> Status {
+    Status {
+        agy_stop: Some((1_800_000_000_000_000_000, Sha256::digest(text).into())),
+        ..idle(1)
+    }
+}
+
+#[test]
+fn status_claude_orders_progress_join_and_one_end_across_restart() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    let mut l = Lab::new("claude");
+    let r = candidate_rows("claude");
+    l.add(&r[..6]);
+    l.twice(idle(1));
+    assert_eq!(l.events().len(), 3);
+    l.add(&[summary("wrong")]);
+    l.twice(idle(2));
+    assert_eq!(l.events().len(), 3);
+    l.add(&[summary("r3")]);
+    l.poll(idle(3), false).unwrap();
+    l.poll(Status::default(), false).unwrap();
+    l.poll(idle(3), false).unwrap();
+    assert_eq!(l.events().len(), 3);
+    l.resume();
+    l.poll(idle(4), false).unwrap();
+    assert_eq!(l.events().len(), 3);
+    let mut tool = r[2].clone();
+    tool["uuid"] = json!("later");
+    l.add(&[tool]);
+    l.twice(idle(5));
+    assert_eq!(l.events().len(), 3);
+    let mut join = r[0].clone();
+    join["uuid"] = json!("join");
+    join["promptSource"] = json!("queued");
+    let snapshot = json!({"type":"attachment","isSidechain":false,"sessionId":"main",
+        "uuid":"snap","parentUuid":"r4","attachment":{"type":"prompt_snapshot"}});
+    l.add(&[join, r[6].clone(), snapshot, summary("snap")]);
+    l.poll(idle(6), true).unwrap();
+    l.poll(idle(6), true).unwrap();
+    assert_eq!(l.events().len(), 4);
+    l.twice(idle(6));
+    l.resume();
+    l.add(&[summary("r4"), r[0].clone(), r[6].clone(), summary("r4")]);
+    l.twice(idle(7));
+    let e = l.events();
+    assert_eq!(e.len(), 5);
+    assert!(e[..4].iter().all(|v| v["event"]["phase"] == "progress"));
+    assert_eq!(e[2]["event"]["inputs"], json!(["input"]));
+    assert_eq!(e[3]["event"]["inputs"], json!(["input", "join"]));
+    assert_eq!(e[4]["event"]["type"], "turn.ended");
+    assert_eq!(e[4]["event"]["final"], e[3]["source_id"]);
+    assert_eq!(e[4]["event"]["inputs"], json!(["input", "join"]));
+    assert_eq!(e[4]["event"]["evidence"], "status_idle");
+    let mut next = r[0].clone();
+    next["uuid"] = json!("new");
+    let mut answer = r[6].clone();
+    answer["uuid"] = json!("last");
+    l.add(&[next, answer, summary("last")]);
+    l.twice(idle(8));
+    assert_eq!(l.events().len(), 7);
+}
+
+#[test]
+fn status_agy_requires_normal_stop_no_background_and_verified_tail() {
+    let mut l = Lab::new("agy");
+    let r = candidate_rows("agy");
+    l.add(&r[..4]);
+    l.twice(idle(1));
+    assert_eq!(l.events().len(), 3);
+    let stop = stopped("waiting");
+    for _ in 0..2 {
+        l.poll(stop, true).unwrap();
+    }
+    l.twice(stopped("wrong"));
+    assert_eq!(l.events().len(), 3);
+    let old = l.file.metadata().unwrap().len();
+    l.add(&r[4..]);
+    for _ in 0..2 {
+        l.page(stop, false, old).unwrap();
+    }
+    assert_eq!(l.events().len(), 3);
+    l.file.write_all(b"{").unwrap();
+    let s = stopped("Choose?");
+    l.twice(s);
+    assert_eq!(l.events().len(), 4);
+    l.file
+        .write_all(b"\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\"}\n")
+        .unwrap();
+    l.twice(s);
+    assert_eq!(l.events().len(), 4);
+    let mut last = r[4].clone();
+    last["step_index"] = json!(6);
+    l.add(&[last]);
+    l.poll(s, false).unwrap();
+    l.resume();
+    l.twice(idle(9));
+    let e = l.events();
+    assert_eq!(e.len(), 6);
+    assert_eq!(e[5]["event"]["final"], e[4]["source_id"]);
+    assert_eq!(e[5]["event"]["reason"], "completed");
+}
+
+#[test]
+fn status_cancel_needs_stopped_turn_and_exit_is_separate() {
+    for cli in ["agy", "claude"] {
+        if cli == "claude" && crate::app::transcripts::tests::isolated_home().is_none() {
+            return;
+        }
+        let r = candidate_rows(cli);
+        let mut l = Lab::new(cli);
+        l.add(&r[..3]);
+        if cli == "agy" {
+            l.add(&[json!({"type":"PLANNER_RESPONSE","status":"CANCELED","source":"MODEL","step_index":3})]);
+        } else {
+            let mut u = r[0].clone();
+            u["uuid"] = json!("cancel");
+            u.as_object_mut().unwrap().remove("promptSource");
+            u["message"]["content"] = json!("[Request interrupted by user]");
+            l.add(&[u.clone()]);
+            l.twice(idle(1));
+            assert_eq!(l.events().len(), 1);
+            u["rowSource"] = json!("harness");
+            u["interruptedMessageId"] = json!("m1");
+            l.add(&[u]);
+        }
+        l.twice(Status::default());
+        let n = l.events().len();
+        assert_eq!(n, if cli == "agy" { 2 } else { 1 });
+        l.twice(idle(2));
+        let e = l.events();
+        assert_eq!(e.len(), n + 1);
+        assert_eq!(e[n]["event"]["reason"], "cancelled");
+        assert_eq!(e[n]["event"].get("final"), Some(&Value::Null));
+        let mut exit = Lab::new(cli);
+        exit.add(&r[..3]);
+        exit.poll(idle(1), false).unwrap();
+        exit.lane
+            .retire(
+                &mut exit.db,
+                &exit.log,
+                &exit.b,
+                &Sweep::new(Instant::now()),
+            )
+            .unwrap();
+        let e = exit.events();
+        assert_eq!(e.last().unwrap()["event"]["type"], "exited");
+        assert!(e.iter().all(|v| v["event"]["type"] != "turn.ended"));
+    }
+}
+
+#[test]
+fn status_io_failure_and_backpressure_require_another_verified_page() {
+    let mut l = Lab::new("agy");
+    let r = candidate_rows("agy");
+    l.add(&r[..1]);
+    let mut answer = r[4].clone();
+    for step in 1..=MAX_EVENTS + 1 {
+        answer["step_index"] = json!(step);
+        l.add(&[answer.clone()]);
+    }
+    let signal = stopped("Choose?");
+    l.poll(signal, false).unwrap();
+    assert_eq!(l.events().len(), MAX_EVENTS);
+    assert!(l.lane.observed.is_none());
+    l.poll(signal, false).unwrap();
+    assert_eq!(l.events().len(), MAX_EVENTS + 1);
+    // A write-only descriptor has the right identity but cannot verify the anchor.
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(l.root.join("transcript"))
+        .unwrap();
+    let n = f.metadata().unwrap().len();
+    assert_eq!(
+        l.lane.page(
+            &mut l.db,
+            &l.log,
+            &l.b,
+            (synthetic_owner(&f), f, n),
+            true,
+            false,
+            &Sweep::new(Instant::now())
+        ),
+        Err(Failure("read_failed"))
+    );
+    l.poll(signal, false).unwrap();
+    assert_eq!(l.events().len(), MAX_EVENTS + 1);
+    l.poll(signal, false).unwrap();
+    let events = l.events();
+    assert_eq!(events.len(), MAX_EVENTS + 2);
+    assert_eq!(
+        events[MAX_EVENTS + 1]["event"]["final"],
+        events[MAX_EVENTS]["source_id"]
+    );
+}
+
+#[test]
+fn status_join_discards_confirmed_candidate_and_stale_stop() {
+    let mut l = Lab::new("agy");
+    let r = candidate_rows("agy");
+    l.add(&[r[0].clone(), r[3].clone()]);
+    let s = stopped("waiting");
+    l.poll(s, false).unwrap();
+    let mut join = r[0].clone();
+    join["step_index"] = json!(4);
+    l.add(&[join]);
+    l.twice(s);
+    assert_eq!(l.events().len(), 1);
+    let mut new = r[3].clone();
+    new["step_index"] = json!(5);
+    l.add(&[new]);
+    l.twice(s);
+    assert_eq!(l.events().len(), 2);
+    let mut fresh = s;
+    fresh.agy_stop.as_mut().unwrap().0 += 1;
+    l.twice(fresh);
+    let e = l.events();
+    assert_eq!(e.len(), 3);
+    assert_eq!(e[0]["event"]["inputs"], json!(["0"]));
+    assert_eq!(e[1]["event"]["inputs"], json!(["0", "4"]));
+    assert_eq!(e[2]["event"]["final"], e[1]["source_id"]);
+}
+
+#[test]
+fn status_claude_empty_end_checks_summary_and_rejects_foreign_stop() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    let mut l = Lab::new("claude");
+    let mut r = candidate_rows("claude");
+    r[5]["message"]["content"][0]["text"] = json!("(no content)");
+    l.add(&r[..6]);
+    for (key, value) in [
+        ("preventedContinuation", json!(true)),
+        ("sessionId", json!("foreign")),
+        ("isSidechain", json!(true)),
+    ] {
+        let mut stop = summary("r3");
+        stop[key] = value;
+        l.add(&[stop]);
+        l.twice(idle(1));
+        assert_eq!(l.events().len(), 2);
+    }
+    l.add(&[summary("r3")]);
+    l.poll(idle(1), false).unwrap();
+    l.poll(idle(2), false).unwrap();
+    assert_eq!(l.events().len(), 2);
+    l.poll(idle(2), false).unwrap();
+    let e = l.events();
+    assert_eq!(e.len(), 3);
+    assert_eq!(e[2]["event"]["reason"], "completed");
+    assert_eq!(e[2]["event"].get("final"), Some(&Value::Null));
+}
+
+#[test]
+fn status_agy_tool_or_resumed_cancel_is_not_terminal() {
+    let r = candidate_rows("agy");
+    let mut l = Lab::new("agy");
+    l.add(&r[..2]);
+    l.twice(stopped("waiting"));
+    assert_eq!(l.events().len(), 1);
+    l.add(&[json!({"type":"GENERIC","step_index":2,"source":"MODEL","status":"CANCELED"})]);
+    l.poll(idle(2), false).unwrap();
+    l.add(&r[3..4]);
+    l.twice(idle(2));
+    assert_eq!(l.events().len(), 2);
+    l.twice(stopped("waiting"));
+    let e = l.events();
+    assert_eq!(e.len(), 3);
+    assert_eq!(e[2]["event"]["reason"], "completed");
+    assert_eq!(e[2]["event"]["final"], e[1]["source_id"]);
+}

@@ -153,6 +153,7 @@ fn cancellation_at_screen_tool_or_question_and_exit_are_distinct() {
         r.exit(None);
         assert_eq!(of(&r, "turn.ended")[0]["reason"], "cancelled");
         assert_eq!(of(&r, "turn.ended")[0]["evidence"], "turn_aborted");
+        assert_eq!(of(&r, "turn.ended")[0].get("final"), Some(&Value::Null));
         assert_eq!(of(&r, "reply").len(), usize::from(point != "screen"));
         assert_eq!(of(&r, "exited").len(), 1);
     }
@@ -872,6 +873,10 @@ fn completion_evidence_does_not_release_a_turn_before_the_tail_is_read() {
     assert_eq!(reader.events[1]["text"], "done");
     assert_eq!(reader.events[2]["type"], "turn.ended");
     assert_eq!(reader.events[2]["evidence"], "task_complete");
+    assert_eq!(
+        reader.events[2]["final"],
+        json!(["file", "codex", "main", "reply", "one", "answer", null])
+    );
     assert_eq!(reader.events[2]["reason"], "completed");
 }
 

@@ -154,6 +154,8 @@ pub struct TerminalState {
     /// sees; see [`TerminalState::input_open_since`].
     fallback_input_open_since: Option<Instant>,
     pending_background_work: Option<PendingBackgroundWork>,
+    agy_idle_report: Option<u64>,
+    pub(crate) agy_stop: Option<(u64, [u8; 32])>,
     pub hook_authority: Option<HookAuthority>,
     pub agent_metadata: HashMap<String, AgentMetadata>,
     pub metadata_tokens: crate::metadata_tokens::MetadataTokens,
@@ -207,6 +209,8 @@ impl TerminalState {
             fallback_observed_at: None,
             fallback_input_open_since: None,
             pending_background_work: None,
+            agy_idle_report: None,
+            agy_stop: None,
             hook_authority: None,
             agent_metadata: HashMap::new(),
             metadata_tokens: crate::metadata_tokens::MetadataTokens::default(),
@@ -1732,6 +1736,10 @@ impl TerminalState {
             self.agent_process_acquisition_pending = true;
             self.pending_background_work = None;
         }
+        // The official agy Stop sends session N and only sends reply N+1
+        // for NO_TOOL_CALL without pending background work.
+        self.agy_stop = None;
+        self.agy_idle_report = seq.filter(|_| background_work_pending == Some(false));
         match background_work_pending {
             Some(true) => {
                 let agent_label = self
@@ -2281,6 +2289,16 @@ impl TerminalState {
         {
             return None;
         }
+        if report.agent_label == "agy"
+            && report.agent_session_id.is_some()
+            && report.seq.is_some()
+            && report.seq == self.agy_idle_report.take().and_then(|s| s.checked_add(1))
+        {
+            use sha2::{Digest, Sha256};
+            self.agy_stop = report
+                .seq
+                .map(|seq| (seq, Sha256::digest(report.text.as_bytes()).into()));
+        }
         *next_reply_seq += 1;
         self.agent_replies.push(
             *next_reply_seq,
@@ -2437,6 +2455,8 @@ impl TerminalState {
         {
             self.agent_replies.recognize(&source, &id);
         } else {
+            self.agy_stop = None;
+            self.agy_idle_report = None;
             self.agent_replies.clear();
         }
         self.agent_tool_calls.clear();
@@ -2448,6 +2468,8 @@ impl TerminalState {
     pub fn clear_agent_conversation(&mut self) {
         self.imported_without_epoch = false;
         self.conversation_epoch += 1;
+        self.agy_stop = None;
+        self.agy_idle_report = None;
         self.agent_replies.clear();
         self.agent_tool_calls.clear();
         self.agent_requests.clear();
@@ -2617,6 +2639,40 @@ mod tests {
             agent_session_id: None,
             text: text.into(),
             truncated: false,
+        }
+    }
+
+    #[test]
+    fn agy_status_requires_the_official_stop_pair_for_this_session() {
+        use sha2::{Digest, Sha256};
+        for (pending, seq, session, ok) in [
+            (Some(false), 11, "main", true),
+            (Some(true), 11, "main", false),
+            (None, 11, "main", false),
+            (Some(false), 12, "main", false),
+            (Some(false), 11, "foreign", false),
+        ] {
+            let mut t = test_terminal();
+            t.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+            let source = "herdr:antigravity_cli";
+            t.set_agent_session_ref_with_background_work(
+                source.into(),
+                "agy".into(),
+                Some(crate::agent_resume::AgentSessionRef::id("main").unwrap()),
+                Some(10),
+                None,
+                pending,
+            )
+            .unwrap();
+            let mut report = agent_reply(source, "agy", seq, "sample");
+            report.agent_session_id = Some(session.into());
+            t.record_agent_reply(report, &mut 0);
+            assert_eq!(
+                t.agy_stop,
+                ok.then_some((seq, Sha256::digest(b"sample").into()))
+            );
+            t.clear_agent_conversation();
+            assert!(t.agy_stop.is_none());
         }
     }
 

@@ -108,6 +108,9 @@ impl Reader {
             }
             event["type"] = json!("turn.ended");
             event["evidence"] = json!(kind);
+            event["final"] = self.pending.as_ref().map_or(Value::Null, |reply| {
+                source_id(&self.cli, &self.session, reply)
+            });
             event["source_at_ms"] =
                 json!(p["completed_at"].as_u64().and_then(|s| s.checked_mul(1000)));
             self.end = Some(event);

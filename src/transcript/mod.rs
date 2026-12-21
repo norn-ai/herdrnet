@@ -7,6 +7,19 @@ use std::io::{BufRead, Read, Seek, SeekFrom};
 
 mod candidates;
 mod codex;
+mod settlement;
+
+pub(crate) fn source_id(cli: &str, session: &str, event: &Value) -> Value {
+    json!([
+        "file",
+        cli,
+        session,
+        event["type"],
+        (cli == "codex" || event["type"] == "turn.ended").then_some(&event["turn_id"]),
+        event["id"],
+        event["apiBlockIndex"]
+    ])
+}
 #[cfg(test)]
 mod privacy_tests;
 #[cfg(test)]
@@ -89,6 +102,10 @@ pub(crate) struct Reader {
     pub(crate) issues: TurnIssues,
     isolating: bool,
     evidence: candidates::Evidence,
+    #[serde(default)]
+    settlement: settlement::Settlement,
+    #[serde(default)]
+    last_stop: u64,
     turn: Option<String>,
     inputs: Vec<String>,
     seen: HashSet<String>,
@@ -215,6 +232,7 @@ impl Reader {
             self.issues.last_reason = Some(reason);
             self.issues.offset = self.offset;
         }
+        self.continued();
         self.isolating = true;
         self.pending = None;
         self.end = None;

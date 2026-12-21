@@ -752,6 +752,19 @@ impl Feeds {
             v["journal"] = self.journal.info();
             if self.journal.supported(&v["journal"]) {
                 v["generation"] = json!(2);
+                for cli in ["claude", "agy"] {
+                    let caps = &mut v["integrations"][cli];
+                    if let Some(map) = caps.as_object_mut() {
+                        map.remove("complete_paused");
+                    }
+                    caps["complete"] = json!("status");
+                    caps["final"] = json!("turn.ended.final");
+                    caps["cancel"] = json!(if cli == "agy" {
+                        "canceled_step_and_idle"
+                    } else {
+                        "interrupted_message_and_idle"
+                    });
+                }
                 for flag in ["durable_accept", "continuous_replay", "ack", "handoff"] {
                     v[flag] = json!(true);
                 }

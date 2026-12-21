@@ -47,6 +47,7 @@ impl Reader {
         if self.cli == "claude" && self.decisions.is_some() {
             self.evidence.new_ids.push((id.clone(), None));
         }
+        self.continued();
         if !queued || self.turn.is_none() {
             self.turn = Some(id.clone());
             self.inputs.clear();
@@ -69,6 +70,9 @@ impl Reader {
     }
 
     pub(super) fn claude(&mut self, row: &Value) -> Check {
+        if matches!(row["type"].as_str(), Some("system" | "attachment")) {
+            self.claude_stop(row);
+        }
         if !matches!(row["type"].as_str(), Some("user" | "assistant")) || row["isSidechain"] == true
         {
             return Ok(());
@@ -84,11 +88,15 @@ impl Reader {
             return Err("invalid_input_format");
         }
         if row["type"] == "user" && row["interruptedMessageId"].is_string() {
+            self.claude_interrupted(row);
             self.evidence.before_tool.clear();
             return Ok(());
         }
         let at = timestamp(&row["timestamp"]);
         let historical = at.is_some_and(|t| t / 1000 < self.since);
+        if !historical && row["type"] == "user" && row["promptSource"] == "system" {
+            self.continued();
+        }
         // Historical user-role rows include tool results and local commands.
         // Without promptSource they can establish idleness only.
         if !historical {
@@ -109,6 +117,7 @@ impl Reader {
         .iter()
         .any(|key| row.get(key).is_some_and(|v| v != false))
         {
+            self.claude_output(row);
             self.evidence.before_tool.clear();
             return Ok(());
         }
@@ -144,7 +153,10 @@ impl Reader {
             return Err("missing_block");
         };
         match block["type"].as_str() {
-            Some("thinking" | "redacted_thinking") => return Ok(()),
+            Some("thinking" | "redacted_thinking") => {
+                self.claude_output(row);
+                return Ok(());
+            }
             Some("text" | "tool_use") => {}
             _ => return Err("unknown_content"),
         }
@@ -165,6 +177,7 @@ impl Reader {
         if self.decisions.is_some() {
             self.evidence.new_ids.push((uuid.into(), Some(index)));
         }
+        self.claude_output(row);
         if block["type"] == "tool_use" {
             if msg["stop_reason"] == "tool_use" {
                 for event in std::mem::take(&mut self.evidence.before_tool) {
@@ -179,6 +192,9 @@ impl Reader {
         }
         let text = block["text"].as_str().ok_or("invalid_text")?;
         if text.trim().is_empty() || text == "(no content)" {
+            if msg["stop_reason"] == "end_turn" {
+                self.claude_end(uuid, None);
+            }
             return Ok(());
         }
         let mut event = self.progress(uuid, text, at, false);
@@ -192,7 +208,10 @@ impl Reader {
                 }
                 self.evidence.before_tool.push(event);
             }
-            Some("end_turn") => self.publish(event),
+            Some("end_turn") => {
+                self.claude_end(uuid, Some(&event));
+                self.publish(event)
+            }
             _ => return Err("unknown_phase"),
         }
         Ok(())
@@ -212,18 +231,20 @@ impl Reader {
         if input {
             let id = row["step_index"].as_u64().ok_or("missing_step")?;
             self.format_verified = true;
-            return self.input(id.to_string(), at, false);
+            // Only the journal records per-line decisions and closes turns
+            // from status. While its turn is open, another input joins it.
+            return self.input(id.to_string(), at, self.decisions.is_some());
         }
         if row["type"] == "PLANNER_RESPONSE"
             && (!row["status"].is_string() || !row["source"].is_string())
         {
             return Err("invalid_planner_format");
         }
-        if self.turn.is_none()
-            || at.is_some_and(|t| t / 1000 < self.since)
-            || row["type"] != "PLANNER_RESPONSE"
-            || row["status"] != "DONE"
-            || row["source"] != "MODEL"
+        if self.turn.is_none() || at.is_some_and(|t| t / 1000 < self.since) {
+            return Ok(());
+        }
+        self.agy_step(row);
+        if row["type"] != "PLANNER_RESPONSE" || row["status"] != "DONE" || row["source"] != "MODEL"
         {
             return Ok(());
         }
@@ -244,6 +265,12 @@ impl Reader {
         if self.evidence.blocks.insert((self.session.clone(), step)) {
             let mut event = self.progress(&step.to_string(), text, at, source_truncated);
             event["step_index"] = json!(step);
+            if row
+                .get("tool_calls")
+                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+            {
+                self.agy_answer(&event);
+            }
             self.publish(event);
         }
         Ok(())

@@ -485,10 +485,10 @@ fn forked_descriptor_cannot_hold_a_closed_writer_hostage() {
     let tmp = Temp::new();
     let db = tmp.open();
     // SAFETY: F_GETFL reads the open flags of this live descriptor.
-    let mode = unsafe { libc::fcntl(db.lock.0.as_raw_fd(), libc::F_GETFL) };
+    let mode = unsafe { libc::fcntl(db.lock.target().as_raw_fd(), libc::F_GETFL) };
     assert_eq!(mode & libc::O_ACCMODE, libc::O_RDONLY);
     // SAFETY: F_GETFD only inspects a valid descriptor.
-    let flags = unsafe { libc::fcntl(db.lock.0.as_raw_fd(), libc::F_GETFD) };
+    let flags = unsafe { libc::fcntl(db.lock.target().as_raw_fd(), libc::F_GETFD) };
     assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
     let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut byte = 0u8;
@@ -781,7 +781,10 @@ fn connection_close_still_owns_the_writer_lock() {
     let mut probe;
     let db = tmp.open();
     probe = Probe {
+        #[cfg(target_os = "linux")]
         contender: File::open(&db.path).unwrap(),
+        #[cfg(target_os = "macos")]
+        contender: File::open(&tmp.0).unwrap(),
         held: false,
     };
     // SAFETY: only SQLITE_TRACE_CLOSE is enabled and db drops before probe.
@@ -1404,4 +1407,54 @@ impl Watch {
         drop(self.1);
         assert_eq!(count, 0, "unexpected database directory activity");
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sqlite_commit_and_read_are_compatible_with_the_writer_lease() {
+    let tmp = Temp::new();
+    let db = tmp.open();
+    db.conn
+        .execute_batch(
+            "BEGIN IMMEDIATE; CREATE TABLE probe(value); INSERT INTO probe VALUES(1); COMMIT;",
+        )
+        .unwrap();
+    assert_eq!(Store::inspect(&tmp.0).unwrap(), db.id().unwrap());
+    assert!(matches!(Store::open(&tmp.0), Err(Failure("writer_busy"))));
+    drop(db);
+    assert_eq!(
+        tmp.open()
+            .conn
+            .query_row("SELECT value FROM probe", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn independent_process_cannot_acquire_the_live_journal() {
+    const CHILD: &str = "HERDR_TEST_JOURNAL_CONTENDER";
+    if let Some(root) = std::env::var_os(CHILD) {
+        assert!(matches!(
+            Store::open(Path::new(&root)),
+            Err(Failure("writer_busy"))
+        ));
+        return;
+    }
+    let tmp = Temp::new();
+    let db = tmp.open();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(CHILD, &tmp.0)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = db.id().unwrap();
+    drop(db);
+    assert_eq!(tmp.open().id().unwrap(), id);
 }

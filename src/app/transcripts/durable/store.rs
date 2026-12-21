@@ -26,10 +26,37 @@ fn parse(s: String) -> Result<Value> {
 }
 // A fork inherits the open file description until exec. Closing our copy
 // alone would keep the lock live. Drop after the SQLite connection.
-struct WriterLock(File);
+// Darwin flock and SQLite byte-range locks conflict on the same vnode.
+// Lease the private journal directory there, without creating a sidecar on
+// failed preflight. Keep Linux on the database inode for existing writers.
+struct WriterLock {
+    database: File,
+    #[cfg(target_os = "macos")]
+    directory: File,
+}
+impl WriterLock {
+    fn target(&self) -> &File {
+        #[cfg(target_os = "linux")]
+        {
+            &self.database
+        }
+        #[cfg(target_os = "macos")]
+        {
+            &self.directory
+        }
+    }
+    fn check(&self, path: &Path) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        same_file(
+            &self.directory,
+            path.parent().ok_or(Failure("unsafe_journal"))?,
+        )?;
+        same_file(&self.database, path)
+    }
+}
 impl Drop for WriterLock {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = self.target().unlock();
     }
 }
 pub(super) struct Store {
@@ -284,7 +311,7 @@ impl Store {
         let path = fs::canonicalize(root)
             .map_err(|_| Failure("retry_storage"))?
             .join("events.db");
-        let lock = File::options()
+        let database = File::options()
             .read(true)
             .write(create)
             .create_new(create)
@@ -299,14 +326,30 @@ impl Store {
                 }
             })?;
         valid(&path, false)?;
-        lock.try_lock().map_err(|error| match error {
+        #[cfg(target_os = "macos")]
+        let directory = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root)
+            .map_err(|_| Failure("retry_storage"))?;
+        #[cfg(target_os = "macos")]
+        let target = &directory;
+        #[cfg(target_os = "linux")]
+        let target = &database;
+        target.try_lock().map_err(|error| match error {
             std::fs::TryLockError::WouldBlock => Failure("writer_busy"),
             std::fs::TryLockError::Error(_) => Failure("retry_storage"),
         })?;
-        let lock = WriterLock(lock);
+        let lock = WriterLock {
+            database,
+            #[cfg(target_os = "macos")]
+            directory,
+        };
+        #[cfg(target_os = "macos")]
+        lock.check(&path)?;
         if !create {
-            preflight(&lock.0, &path)?;
-            check_rollback(&lock.0, &path, expected)?;
+            preflight(&lock.database, &path)?;
+            check_rollback(&lock.database, &path, expected)?;
         }
         let conn = Connection::open_with_flags(
             &path,
@@ -362,7 +405,7 @@ impl Store {
         Ok(db)
     }
     pub fn check_file(&self) -> Result<()> {
-        same_file(&self.lock.0, &self.path)?;
+        self.lock.check(&self.path)?;
         valid(&self.path, false)
     }
     fn identity(conn: &Connection) -> Result<String> {

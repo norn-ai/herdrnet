@@ -666,6 +666,7 @@ pub(crate) fn api_method_name(method: &Method) -> &'static str {
         Method::AgentJournalOpen(_) => "agent.events.open",
         Method::AgentJournalRead(_) => "agent.events",
         Method::AgentJournalAck(_) => "agent.ack",
+        Method::AgentJournalClose(_) => "agent.events.close",
         Method::AgentJournalRetireReader(_) => "agent.events.retire_reader",
         Method::AgentIngest(_) => "agent.ingest",
         Method::AgentEventsInfo(_) => "agent.events.info",

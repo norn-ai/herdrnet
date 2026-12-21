@@ -1209,11 +1209,16 @@ mod tests {
 
     #[test]
     fn process_environ_var_reads_the_initial_environment_of_another_process() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "echo ready; read -r done"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
             .env("HERDR_PANE_ID", "w1:p4")
             .spawn()
-            .expect("spawn sleep");
+            .unwrap();
+        let mut ready = [0; 6];
+        std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut ready).unwrap();
+        assert_eq!(&ready, b"ready\n");
 
         let pane_id = process_environ_var(child.id(), "HERDR_PANE_ID");
         let missing = process_environ_var(child.id(), "HERDR_TEST_UNSET_VARIABLE");

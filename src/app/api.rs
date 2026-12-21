@@ -121,6 +121,11 @@ impl App {
     ) -> Vec<crate::app::actions::PaneStateUpdate> {
         let mut worktree_restore_failed = false;
         let ev = match ev {
+            #[cfg(target_os = "linux")]
+            AppEvent::ReservedPrompt(p, marker) => {
+                self.submit_reserved_prompt(*p, marker);
+                return Vec::new();
+            }
             AppEvent::WorktreeRuntimeRestoreFailed {
                 pane_id,
                 operation_id,
@@ -1179,6 +1184,7 @@ impl App {
             | Method::AgentJournalOpen(_)
             | Method::AgentJournalRead(_)
             | Method::AgentJournalAck(_)
+            | Method::AgentJournalClose(_)
             | Method::AgentJournalRetireReader(_)
             | Method::AgentIngest(_) => {
                 return responses::encode_error(

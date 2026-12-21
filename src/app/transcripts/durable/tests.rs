@@ -3,6 +3,27 @@ use crate::transcript::tests::{candidate_rows, lines};
 use std::{fs, io::Write, os::unix::fs::MetadataExt};
 
 #[test]
+fn gap_waits_for_two_free_codex_slots() {
+    use crate::transcript::tests::{codex, message};
+    let mut rows = codex();
+    for n in 0..31 {
+        rows.push(message("one", &format!("msg{n}"), "commentary", "ready"));
+    }
+    rows.push(message("one", "candidate", "final_answer", "tentative"));
+    let mut r = Reader::new("codex", "main", 0);
+    r.decisions = Some(Vec::new());
+    r.poll(std::io::Cursor::new(lines(&rows)), false, false);
+    assert_eq!(r.events.len(), 31);
+    r.resume_after_conflict(r.offset, r.offset);
+    r.poll(std::io::Cursor::new(lines(&rows)), false, false);
+    assert!(r.backpressured);
+    assert_eq!(r.events.len(), 31);
+    r.events.clear();
+    r.poll(std::io::Cursor::new(lines(&rows)), false, false);
+    assert_eq!(r.events.len(), 2);
+    assert_eq!(r.events[1]["type"], "turn.ended");
+}
+#[test]
 fn codex_isolation_terminates_the_open_turn_only_once() {
     use crate::transcript::tests::{codex, message, start};
     for trigger in ["bad_phase", "next", "gap"] {
@@ -1874,9 +1895,10 @@ fn prompt_ids_follow_native_inputs_across_replay() {
         return;
     }
     let prompt = "ab".repeat(32);
-    let tagged = format!("[herdr-prompt:{prompt}] sample");
+    let tagged = "[h:0000000001] sample";
     for cli in ["claude", "agy", "codex"] {
         let mut l = Lab::new(cli);
+        assert_eq!(l.db.reserve_prompt(&prompt).unwrap(), "0000000001");
         let mut rows = if cli == "codex" {
             crate::transcript::tests::codex()
         } else {
@@ -1900,6 +1922,8 @@ fn prompt_ids_follow_native_inputs_across_replay() {
         assert_eq!(exit["inputs"].as_array().unwrap().len(), 1);
     }
     let mut l = Lab::new("claude");
+    assert_eq!(l.db.reserve_prompt(&prompt).unwrap(), "0000000001");
+    assert_eq!(l.db.reserve_prompt(&"cd".repeat(32)).unwrap(), "0000000002");
     let mut first = candidate_rows("claude")[0].clone();
     let mut second = first.clone();
     first["message"]["content"] = json!([{"type":"text","text":tagged}]);

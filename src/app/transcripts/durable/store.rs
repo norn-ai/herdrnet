@@ -33,6 +33,7 @@ impl Drop for WriterLock {
     }
 }
 pub(super) struct Store {
+    predecessors: std::collections::HashMap<String, Vec<String>>,
     // Field order closes SQLite before releasing the exclusive lock.
     conn: Connection,
     lock: WriterLock,
@@ -347,6 +348,7 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let directory = File::open(root).map_err(|_| Failure("retry_storage"))?;
         let db = Self {
+            predecessors: Default::default(),
             conn,
             lock,
             path,
@@ -569,11 +571,56 @@ impl Store {
     }
     // The session worker serializes ownership checks and registration. Include
     // unbound registrations so an explicit open cannot outrun first binding.
+    // Allocate under the single writer before permitting PTY input. Never
+    // recycle identifiers, even if submitting the prompt subsequently fails.
+    pub fn reserve_prompt(&mut self, digest: &str) -> Result<String> {
+        self.check_file()?;
+        let tx = self.conn.transaction()?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS prompt_tokens(token INTEGER PRIMARY KEY AUTOINCREMENT,digest TEXT NOT NULL)")?;
+        tx.execute("INSERT INTO prompt_tokens(digest) VALUES(?)", [digest])?;
+        let token = tx.last_insert_rowid();
+        if token > 0xff_ffff_ffff {
+            return Err(Failure("sequence_exhausted"));
+        }
+        tx.commit()?;
+        self.directory
+            .sync_all()
+            .map_err(|_| Failure("retry_storage"))?;
+        Ok(format!("{token:010x}"))
+    }
+    pub fn verify_instance(&self, log: &str, instance: &str) -> Result<()> {
+        let matches: bool = self
+            .conn
+            .query_row(
+                "SELECT instance=? FROM streams WHERE log=?",
+                params![instance, log],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Failure("unknown_log"))?;
+        if !matches {
+            return Err(Failure("instance_mismatch"));
+        }
+        Ok(())
+    }
+    // Earlier stopped logs are immutable for transcript publication. Keep only their
+    // names in memory and consult indexed receipts even after event reclamation.
+    fn predecessors(&self, log: &str) -> Result<Vec<String>> {
+        let mut q=self.conn.prepare("SELECT a.log FROM streams a JOIN streams b ON b.log=?
+ WHERE a.rowid<b.rowid AND (json_extract(a.checkpoint,'$.closed')=1 OR a.paused IS NOT NULL OR a.fault IS NOT NULL)
+ AND json_extract(a.binding,'$.pid','$.start_ticks','$.boot','$.child','$.born','$.cli','$.session')
+ = json_extract(b.binding,'$.pid','$.start_ticks','$.boot','$.child','$.born','$.cli','$.session')
+ AND json_extract(b.binding,'$.pid') IS NOT NULL")?;
+        let logs = q
+            .query_map([log], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(logs)
+    }
     pub fn check_instance(&self, instance: &str, i: &super::worker::Identity) -> Result<()> {
         self.check_file()?;
         let duplicate: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM streams INDEXED BY open_logs
-            WHERE json_extract(checkpoint,'$.closed') IS NOT 1 AND instance<>?
+            WHERE json_extract(checkpoint,'$.closed') IS NOT 1 AND paused IS NULL AND fault IS NULL AND instance<>?
             AND json_extract(binding,'$.child')=? AND json_extract(binding,'$.born')=?
             AND json_extract(binding,'$.boot')=? AND json_extract(binding,'$.pid')=?
             AND json_extract(binding,'$.start_ticks')=? AND json_extract(binding,'$.cli')=?
@@ -673,6 +720,10 @@ impl Store {
         ids: &[(String, Option<u64>)],
     ) -> Result<Vec<u64>> {
         self.check_file()?;
+        if checkpoint.is_some() && !facts.is_empty() && !self.predecessors.contains_key(log) {
+            self.predecessors
+                .insert(log.to_owned(), self.predecessors(log)?);
+        }
         let tx = self.conn.transaction()?;
         let (mut high, paused): (u64, Option<String>) = tx
             .query_row("SELECT high,paused FROM streams WHERE log=?", [log], |r| {
@@ -680,18 +731,89 @@ impl Store {
             })
             .optional()?
             .ok_or(Failure("unknown_log"))?;
-        if paused.is_some() {
+        if paused.is_some() && !checkpoint.is_some_and(|(_, state)| state["closed"] == true) {
             return Err(Failure("source_conflict"));
         }
         let previous_high = high;
         let mut positions = Vec::new();
         for f in facts {
             let key = f.key.to_string();
-            // Keep informational clocks out of receipts, including after reclamation.
+            if f.key[0] == "file" && f.event["type"] != "exited" {
+                let mut duplicate = false;
+                for old in self.predecessors.get(log).into_iter().flatten() {
+                    if tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM receipts WHERE log=? AND source=?)",
+                        params![old, key],
+                        |r| r.get::<_, bool>(0),
+                    )? {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if duplicate {
+                    positions.push(0);
+                    continue;
+                }
+            }
             let mut event = f.event.clone();
+            // Keep informational clocks out of receipts, including after reclamation.
             if let Some(map) = event.as_object_mut() {
                 for key in ["observed_at_ms", "source_at_ms", "committed_at_ms"] {
                     map.remove(key);
+                }
+            }
+            let mut settled = Vec::new();
+            if matches!(event["type"].as_str(), Some("turn.ended" | "exited")) {
+                if let Some(inputs) = f.event["inputs"].as_array() {
+                    let mut keep = Vec::new();
+                    for (n, input) in inputs.iter().enumerate() {
+                        let source = json!(["settled", input]).to_string();
+                        let mut prior = false;
+                        for old in self.predecessors.get(log).into_iter().flatten() {
+                            if tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM receipts WHERE log=? AND source=?)",
+                                params![old, source],
+                                |r| r.get::<_, bool>(0),
+                            )? {
+                                prior = true;
+                                break;
+                            }
+                        }
+                        if !prior {
+                            keep.push(n);
+                            settled.push(source);
+                        }
+                    }
+                    if keep.len() != inputs.len() {
+                        for name in ["inputs", "prompt_ids"] {
+                            if let Some(items) = f.event[name].as_array() {
+                                event[name] = Value::Array(
+                                    keep.iter()
+                                        .map(|n| items.get(*n).cloned().unwrap_or_default())
+                                        .collect(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(tokens) = event.get_mut("prompt_ids").and_then(Value::as_array_mut) {
+                for token in tokens.iter_mut().filter(|v| v.is_string()) {
+                    let n = i64::from_str_radix(token.as_str().unwrap_or_default(), 16)
+                        .map_err(|_| Failure("journal_invalid"))?;
+                    let exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='prompt_tokens')",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    *token = if exists {
+                        json!(tx
+                            .query_row("SELECT digest FROM prompt_tokens WHERE token=?", [n], |r| r
+                                .get::<_, String>(0))
+                            .optional()?)
+                    } else {
+                        Value::Null
+                    };
                 }
             }
             let body = event.to_string();
@@ -735,6 +857,14 @@ impl Store {
                 "INSERT INTO receipts VALUES(?,?,?,?)",
                 params![log, key, digest, high],
             )?;
+            // These internal receipt keys outlive reclaimed events. A later
+            // process scan may see the same native input in a different turn.
+            for source in settled {
+                tx.execute(
+                    "INSERT OR IGNORE INTO receipts VALUES(?,?,?,?)",
+                    params![log, source, digest, high],
+                )?;
+            }
             if f.event["type"] == "integration" {
                 let id = json!([f.event["turn_id"], f.event["id"]]).to_string();
                 match f.event["action"].as_str() {

@@ -3186,6 +3186,7 @@ impl HeadlessServer {
             api::schema::Method::AgentJournalOpen(_)
                 | api::schema::Method::AgentJournalRead(_)
                 | api::schema::Method::AgentJournalAck(_)
+                | api::schema::Method::AgentJournalClose(_)
                 | api::schema::Method::AgentJournalRetireReader(_)
                 | api::schema::Method::AgentIngest(_)
         ) {

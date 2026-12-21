@@ -595,6 +595,12 @@ pub struct JournalAck {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct JournalClose {
+    pub log_id: String,
+    pub instance: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct JournalRetireReader {
     pub log_id: String,
     pub reader: String,

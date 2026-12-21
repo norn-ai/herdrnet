@@ -489,6 +489,41 @@ class Sender(unittest.TestCase):
                 self.assertEqual(subprocess.run(args + ["--resume"], capture_output=True).returncode, 73)
             self.assertEqual(subprocess.run(args + ["--resume"], capture_output=True).returncode, 0)
 
+    def test_incomplete_or_unavailable_reply_never_spends_receipt_budget(self):
+        for chunks in [
+            [b""],
+            [b'{"id":', b""],
+            [b'not-json\n'],
+            [b'{"id":"","error":{"code":"invalid_request","message":"unknown method"}}\n'],
+            [b'{"id":"","error":{"code":"server_unavailable","message":"shutdown"}}\n'],
+        ]:
+            with self.subTest(chunks=chunks), tempfile.TemporaryDirectory() as d:
+                box = sender.Outbox(d, "/synthetic")
+                box.put(dict(log_id="a", turn_id="b", id="c", session_id="s", action="completed"))
+                path, = box.root.glob("*.json")
+                with patch.object(sender.socket, "socket") as connection:
+                    client = connection.return_value.__enter__.return_value
+                    client.recv.side_effect = chunks * sender.RECEIPT_LIMIT
+                    for _ in range(sender.RECEIPT_LIMIT):
+                        self.assertEqual(box.deliver(), 75)
+                self.assertEqual(list(box.root.glob("*.json")), [path])
+                self.assertFalse(list(box.root.glob("*.quarantine")))
+
+    def test_deferred_then_unavailable_bounds_request_count(self):
+        for message in ["retry", "unavailable"]:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as d:
+                box = sender.Outbox(d, "/synthetic")
+                for name in ["one", "two"]:
+                    box.put(dict(log_id="a", turn_id="b", id=name, session_id="s", action="completed"))
+                failure = {"error": {"message": message, "code": "writer_busy"}}
+                # Exhausting this list fails immediately on an unbudgeted fifth RPC.
+                replies = [ValueError(), failure, failure, failure]
+                with patch.object(sender, "request", side_effect=replies) as rpc, \
+                        patch.object(sender.time, "sleep") as sleep:
+                    self.assertEqual(box.deliver(resume=True), 75)
+                    self.assertEqual(rpc.call_count, 4)
+                    self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2])
+
     def test_deferred_receipt_and_transport_failure_consume_resume_budget(self):
         with tempfile.TemporaryDirectory() as d:
             box = sender.Outbox(d, "/synthetic")

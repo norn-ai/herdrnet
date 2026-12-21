@@ -1605,3 +1605,35 @@ fn status_task_notifications_retain_original_turn_across_other_inputs() {
     assert_eq!(e[7]["event"]["continues_turn_id"], e[6]["event"]["turn_id"]);
     assert_ne!(e[4]["source_id"], e[7]["source_id"]);
 }
+
+#[test]
+fn exit_only_terminates_inputs_not_already_settled() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    for reopen in [false, true] {
+        let mut l = Lab::new("claude");
+        let r = candidate_rows("claude");
+        let mut queued = r[0].clone();
+        queued["promptSource"] = json!("queued");
+        queued["uuid"] = json!("next");
+        let mut joined = queued.clone();
+        joined["uuid"] = json!("joined");
+        l.add(&[r[0].clone(), r[5].clone(), summary("r3"), queued, joined]);
+        l.poll(idle(1), false).unwrap();
+        if reopen {
+            l.resume();
+        }
+        l.lane
+            .retire(&mut l.db, &l.log, &l.b, &Sweep::new(Instant::now()))
+            .unwrap();
+        let e = l.events();
+        assert_eq!(e.len(), 3);
+        assert_eq!(e[1]["event"]["inputs"], json!(["input"]));
+        assert_eq!(e[1]["event"]["final"], e[0]["source_id"]);
+        assert_eq!(e[2]["event"]["type"], "exited");
+        assert_eq!(e[2]["event"]["turn_id"], "next");
+        assert_eq!(e[2]["event"]["inputs"], json!(["next", "joined"]));
+        assert_eq!(e[2]["event"]["drain_complete"], !reopen);
+    }
+}

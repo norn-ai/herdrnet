@@ -502,9 +502,24 @@ impl Reader {
     }
 
     pub(crate) fn exit(&mut self, error: Option<&str>) {
+        self.publish_exit(exit_event(self.turn.as_deref(), error));
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn exit_journal(&mut self, error: Option<&str>) {
+        let mut event = exit_event(self.turn.as_deref(), error);
+        // An open turn may contain queued input IDs absent from every reply.
+        // Process exit terminates them without inventing completion evidence.
+        if self.turn.is_some() && matches!(self.cli.as_str(), "claude" | "agy") {
+            event["inputs"] = json!(self.inputs);
+        }
+        self.publish_exit(event);
+    }
+
+    fn publish_exit(&mut self, event: Value) {
         if !self.exited {
             self.exited = true;
-            self.publish(exit_event(self.turn.as_deref(), error));
+            self.publish(event);
         }
     }
 }

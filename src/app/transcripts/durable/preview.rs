@@ -18,6 +18,8 @@ struct View {
     length: u64,
     original: u64,
     journal_len: u64,
+    replaying: bool,
+    super_journal: bool,
     last_read: Option<(u64, usize)>,
     page_size: u64,
     // Each journal page can retain only a prefix after a partial truncate.
@@ -33,6 +35,8 @@ impl View {
             length,
             original: length,
             journal_len: journal.metadata()?.len(),
+            replaying: false,
+            super_journal: false,
             last_read: None,
             page_size: 512,
             pages: HashMap::new(),
@@ -142,8 +146,8 @@ impl Drop for Active {
         VIEW.with(|v| v.take());
     }
 }
+static REGISTERED: OnceLock<bool> = OnceLock::new();
 pub(super) fn validate(main: &File, journal: &File, expected: Option<&str>) -> Result<()> {
-    static REGISTERED: OnceLock<bool> = OnceLock::new();
     if !REGISTERED.get_or_init(register) {
         return Err(Failure("retry_storage"));
     }
@@ -174,6 +178,8 @@ pub(super) fn validate(main: &File, journal: &File, expected: Option<&str>) -> R
     // Some VFS callbacks have no error channel, or an error SQLite may ignore.
     if PANICKED.get() {
         Err(Failure("retry_storage"))
+    } else if VIEW.with(|v| v.borrow().as_ref().is_some_and(|v| v.super_journal)) {
+        Err(Failure("super_journal_requires_review"))
     } else {
         result
     }
@@ -219,6 +225,14 @@ fn register() -> bool {
 }
 thread_local! { static PANICKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
+#[cfg(test)]
+thread_local! { static INJECT_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+#[cfg(test)]
+fn inject_fault() {
+    assert!(!INJECT_PANIC.replace(false), "injected VFS failure");
+}
+
 fn callback(fallback: i32, f: impl FnOnce() -> i32) -> i32 {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(code) => code,
@@ -261,7 +275,8 @@ unsafe extern "C" fn open(
         if !(journal || name == DB && flags & SQLITE_OPEN_MAIN_DB != 0) {
             return SQLITE_CANTOPEN;
         }
-        with_view(|_| {
+        with_view(|v| {
+            v.replaying = journal && flags & SQLITE_OPEN_READWRITE != 0;
             unsafe {
                 if !out.is_null() {
                     *out = flags;
@@ -279,6 +294,13 @@ unsafe extern "C" fn access(_: Vfs, name: *const c_char, _: i32, out: *mut i32) 
     callback(SQLITE_IOERR_ACCESS, || {
         let name = unsafe { CStr::from_ptr(name) };
         with_view(|v| {
+            // During hot playback SQLite checks a super-journal by name.
+            // Its presence changes the commit decision. Never follow a path
+            // from the journal, even if it aliases one of our virtual names.
+            if v.replaying {
+                v.super_journal = true;
+                return SQLITE_IOERR_ACCESS;
+            }
             let exists = if name == JOURNAL {
                 v.journal_len > 0
             } else if name == DB {
@@ -299,6 +321,7 @@ unsafe extern "C" fn delete(_: Vfs, name: *const c_char, _: i32) -> i32 {
             return SQLITE_IOERR_DELETE;
         }
         with_view(|v| {
+            v.replaying = false;
             v.journal_len = 0;
             SQLITE_OK
         })
@@ -319,6 +342,8 @@ unsafe extern "C" fn read(h: Handle, p: *mut c_void, n: i32, offset: i64) -> i32
 }
 unsafe extern "C" fn write(h: Handle, p: *const c_void, n: i32, offset: i64) -> i32 {
     callback(SQLITE_IOERR_WRITE, || {
+        #[cfg(test)]
+        inject_fault();
         if n <= 0 || offset < 0 || unsafe { (*h.cast::<Slot>()).journal } {
             return SQLITE_IOERR_WRITE;
         }
@@ -331,6 +356,8 @@ unsafe extern "C" fn write(h: Handle, p: *const c_void, n: i32, offset: i64) -> 
 }
 unsafe extern "C" fn truncate(h: Handle, n: i64) -> i32 {
     callback(SQLITE_IOERR_TRUNCATE, || {
+        #[cfg(test)]
+        inject_fault();
         if n < 0 || unsafe { (*h.cast::<Slot>()).journal } {
             return SQLITE_IOERR_TRUNCATE;
         }
@@ -365,7 +392,11 @@ unsafe extern "C" fn close(_: Handle) -> i32 {
     callback(SQLITE_IOERR, || SQLITE_OK)
 }
 unsafe extern "C" fn noop(_: Handle, _: i32) -> i32 {
-    callback(SQLITE_IOERR, || SQLITE_OK)
+    callback(SQLITE_IOERR, || {
+        #[cfg(test)]
+        inject_fault();
+        SQLITE_OK
+    })
 }
 unsafe extern "C" fn reserved(_: Handle, out: *mut i32) -> i32 {
     callback(SQLITE_IOERR, || {
@@ -380,7 +411,10 @@ unsafe extern "C" fn sector(_: Handle) -> i32 {
     callback(4096, || 4096)
 }
 unsafe extern "C" fn device(_: Handle) -> i32 {
-    callback(0, || 0)
+    // Match the live unix VFS. POWERSAFE_OVERWRITE makes SQLite use a
+    // 512-byte initial sector. Otherwise readJournalHdr skips hot journals
+    // shorter than xSectorSize (4096) and can authorize a dirty identity.
+    callback(0, || SQLITE_IOCAP_POWERSAFE_OVERWRITE)
 }
 static METHODS: sqlite3_io_methods = sqlite3_io_methods {
     iVersion: 1,
@@ -407,6 +441,224 @@ static METHODS: sqlite3_io_methods = sqlite3_io_methods {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+
+    // One synced DELETE-mode header, a zero checksum seed and full page records.
+    fn hot(size: usize, pages: u32, records: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut bytes = MAGIC.to_vec();
+        for word in [records.len() as u32, 0, pages, 512, size as u32] {
+            bytes.extend(word.to_be_bytes());
+        }
+        bytes.resize(512, 0);
+        for &(page, data) in records {
+            assert_eq!(data.len(), size);
+            bytes.extend(page.to_be_bytes());
+            bytes.extend(data);
+            let sum: u32 = (1..=size / 200).map(|i| data[size - i * 200] as u32).sum();
+            bytes.extend(sum.to_be_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn rollback_matches_unix_sqlite_byte_for_byte() {
+        use std::fs;
+        // Use the real Unix VFS on tmpfs when available. Thousands of syncs
+        // on a shared disk would dominate this pager comparison.
+        let dir = tempfile::tempdir_in("/dev/shm")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let db = dir.path().join("case.db");
+        let log = dir.path().join("case.db-journal");
+        let mut mismatches = 0;
+        let mut samples = 0;
+        assert!(*REGISTERED.get_or_init(register));
+        for size in [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536] {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(&format!("PRAGMA page_size={size}; CREATE TABLE t(x);"))
+                .unwrap();
+            drop(conn);
+            let mut image = fs::read(&db).unwrap();
+            assert_eq!(image.len(), 2 * size);
+            let old = image[size..].to_vec();
+            let mut torn = old.clone();
+            torn[size / 2..].fill(0x31);
+            image[size..].fill(0x42);
+            image.resize(3 * size, 0x57);
+            for length in [size, size + 17, 2 * size, 3 * size] {
+                for records in [
+                    vec![(2, &old[..])],
+                    vec![(2, &torn[..]), (2, &old[..])],
+                    vec![(2, &old[..]), (2, &torn[..]), (2, &old[..])],
+                ] {
+                    let journal = hot(size, 2, &records);
+                    for cut in 0..=100 {
+                        let end = journal.len() - (size + 8) * (100 - cut) / 100;
+                        fs::write(&db, &image[..length]).unwrap();
+                        fs::write(&log, &journal[..end]).unwrap();
+                        let view = View::new(&File::open(&db).unwrap(), &File::open(&log).unwrap())
+                            .unwrap();
+                        VIEW.with(|s| *s.borrow_mut() = Some(view));
+                        let _active = Active;
+                        let preview = Connection::open_with_flags_and_vfs(
+                            "/herdr-preview.db",
+                            OpenFlags::SQLITE_OPEN_READ_WRITE
+                                | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
+                                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                            "herdr-preview",
+                        )
+                        .unwrap();
+                        // Trigger playback without asking the b-tree to parse a torn leaf.
+                        let probe = |c: Connection| {
+                            c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+                                .map_err(|e| e.sqlite_error_code())
+                        };
+                        let version = probe(preview);
+                        let (bytes, pending) = VIEW.with(|slot| {
+                            let mut slot = slot.borrow_mut();
+                            let view = slot.as_mut().unwrap();
+                            let mut bytes = vec![0xaa; view.length as usize];
+                            assert_eq!(view.read(false, 0, &mut bytes), SQLITE_OK);
+                            (bytes, view.journal_len > 0)
+                        });
+                        let actual = probe(Connection::open(&db).unwrap());
+                        assert!(matches!(
+                            actual,
+                            Ok(_) | Err(Some(rusqlite::ErrorCode::DatabaseCorrupt))
+                        ));
+                        let expected = fs::read(&db).unwrap();
+                        if bytes != expected || version != actual || pending != log.exists() {
+                            if mismatches == 0 {
+                                eprintln!("first mismatch size={size} length={length} records={} end={end}", records.len());
+                            }
+                            mismatches += 1;
+                        }
+
+                        samples += 1;
+                    }
+                }
+            }
+            fs::remove_file(&db).unwrap();
+        }
+        assert_eq!(samples, 9696);
+        assert_eq!(mismatches, 0, "{samples} samples");
+    }
+
+    #[test]
+    fn short_hot_identity_rejection_preserves_every_file() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("agent-events");
+        let db = root.join("events.db");
+        let log = root.join("events.db-journal");
+        let store = super::super::Store::open(&root).unwrap();
+        let owner = store.id().unwrap();
+        store
+            .conn
+            .execute_batch("PRAGMA page_size=1024; VACUUM;")
+            .unwrap();
+        let page: u32 = store
+            .conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name='identity'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let before = fs::read(&db).unwrap();
+        store
+            .conn
+            .execute_batch("UPDATE identity SET id='dirty'")
+            .unwrap();
+        drop(store);
+        let end = page as usize * 1024;
+        let journal = hot(
+            1024,
+            (before.len() / 1024) as u32,
+            &[(page, &before[end - 1024..end])],
+        );
+        use std::os::unix::fs::OpenOptionsExt;
+        File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&log)
+            .unwrap()
+            .write_all_at(&journal, 0)
+            .unwrap();
+        let snapshot = || {
+            (
+                [&root, &db, &log].map(|p| fs::metadata(p).unwrap().modified().unwrap()),
+                fs::read(&db).unwrap(),
+                fs::read(&log).unwrap(),
+                fs::read_dir(&root).unwrap().count(),
+            )
+        };
+        let dirty = snapshot();
+        assert!(matches!(
+            super::super::Store::open_expected(&root, Some("dirty")),
+            Err(Failure("journal_changed"))
+        ));
+        assert!(dirty == snapshot());
+        assert_eq!(
+            super::super::Store::open_expected(&root, Some(&owner))
+                .unwrap()
+                .id()
+                .unwrap(),
+            owner
+        );
+    }
+
+    #[test]
+    fn super_journal_needs_review_before_real_recovery() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("case.db");
+        let log = dir.path().join("case.db-journal");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch("PRAGMA page_size=1024; PRAGMA user_version=1;")
+            .unwrap();
+        let old = fs::read(&db).unwrap();
+        c.execute_batch("PRAGMA user_version=2;").unwrap();
+        drop(c);
+        let dirty = fs::read(&db).unwrap();
+        let parent = dir.path().join("super");
+        for exists in [false, true] {
+            if exists {
+                let mut child = log.as_os_str().as_encoded_bytes().to_vec();
+                child.push(0);
+                fs::write(&parent, child).unwrap();
+            }
+            let name = parent.as_os_str().as_encoded_bytes();
+            let mut journal = hot(1024, 1, &[(1, &old)]);
+            journal.extend((0x40000000u32 / 1024 + 1).to_be_bytes());
+            journal.extend(name);
+            journal.extend((name.len() as u32).to_be_bytes());
+            journal.extend(
+                name.iter()
+                    .map(|&b| b as i8 as i32)
+                    .sum::<i32>()
+                    .to_be_bytes(),
+            );
+            journal.extend(MAGIC);
+            fs::write(&log, &journal).unwrap();
+            assert_eq!(
+                validate(&File::open(&db).unwrap(), &File::open(&log).unwrap(), None),
+                Err(Failure("super_journal_requires_review"))
+            );
+            assert!(fs::read(&log).unwrap() == journal && fs::read(&db).unwrap() == dirty);
+            Connection::open(&db)
+                .unwrap()
+                .execute_batch("SELECT * FROM sqlite_schema;")
+                .unwrap();
+            assert!(!log.exists());
+            assert_eq!(
+                fs::read(&db).unwrap(),
+                if exists { old.clone() } else { dirty.clone() }
+            );
+        }
+    }
 
     #[test]
     fn playback_requires_exact_journal_bytes_and_complete_pages() {
@@ -491,7 +743,7 @@ mod tests {
                                 null,
                                 JOURNAL.as_ptr(),
                                 h,
-                                SQLITE_OPEN_MAIN_JOURNAL,
+                                SQLITE_OPEN_MAIN_JOURNAL | SQLITE_OPEN_READWRITE,
                                 ptr::null_mut()
                             ),
                             SQLITE_OK
@@ -584,6 +836,41 @@ mod tests {
         };
         assert_eq!(rc, SQLITE_IOERR_READ);
         assert!(PANICKED.get());
+    }
+
+    #[test]
+    fn write_truncate_sync_and_lock_contain_panics() {
+        let mut slot = Slot {
+            base: sqlite3_file { pMethods: &METHODS },
+            journal: false,
+        };
+        let h = (&raw mut slot).cast();
+        let data = [0u8; 512];
+        let check = |call: &dyn Fn() -> i32, code| {
+            PANICKED.set(false);
+            INJECT_PANIC.set(true);
+            assert_eq!(call(), code);
+            assert!(PANICKED.get());
+        };
+        // SAFETY: live main handle and valid callback arguments throughout.
+        unsafe {
+            check(
+                &|| METHODS.xWrite.unwrap()(h, data.as_ptr().cast(), 512, 0),
+                SQLITE_IOERR_WRITE,
+            );
+            check(
+                &|| METHODS.xTruncate.unwrap()(h, 512),
+                SQLITE_IOERR_TRUNCATE,
+            );
+            check(
+                &|| METHODS.xSync.unwrap()(h, SQLITE_SYNC_NORMAL),
+                SQLITE_IOERR,
+            );
+            check(
+                &|| METHODS.xLock.unwrap()(h, SQLITE_LOCK_SHARED),
+                SQLITE_IOERR,
+            );
+        }
     }
 
     #[test]

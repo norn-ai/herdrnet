@@ -110,11 +110,8 @@ impl Active {
         {
             return self.lane.retire(db, log, &b, sweep);
         }
-        if let Some(p) = pane {
-            if p.epoch != i.epoch || p.session.as_ref().is_some_and(|s| s != &i.session) {
-                return Err(Failure("binding_changed"));
-            }
-        }
+        // /exit can clear the binding and advance the epoch in the same
+        // sample. Drain the original stream before checking a live binding.
         if self.lane.retiring.is_some()
             || pane.is_some_and(|p| p.exited)
             || boot()? != i.boot
@@ -122,6 +119,11 @@ impl Active {
             || platform::journal_birth(i.pid) != Some(i.start_ticks)
         {
             return self.lane.retire(db, log, &b, sweep);
+        }
+        if let Some(p) = pane {
+            if p.epoch != i.epoch || p.session.as_ref().is_some_and(|s| s != &i.session) {
+                return Err(Failure("binding_changed"));
+            }
         }
         if i.start == JournalStart::Takeover && self.lane.rev == 0 {
             return Err(Failure("takeover_pending"));
@@ -605,6 +607,7 @@ fn respond(tx: Reply, id: String, result: Result<Value>) {
                 | "journal_changed"
                 | "journal_gap"
                 | "unsafe_journal"
+                | "super_journal_requires_review"
                 | "sequence_exhausted" => "unavailable",
                 _ => "rejected",
             },
@@ -760,20 +763,12 @@ impl Journal {
                 if matches!(job, Work::Tick) {
                     scheduled.store(false, Ordering::Release)
                 }
-                if session.is_none() {
-                    if let Some(error) = retry.blocked(now()) {
-                        job.unavailable(error);
-                        continue;
-                    }
-                }
-                let Ok(mut snapshot) = panes.lock().map(|v| v.clone()) else {
-                    break;
-                };
-                if session.is_none() {
-                    let creating = matches!(&job,Work::Call(req,_) if matches!(req.method,Method::AgentJournalOpen(_)));
-                    let absent = root
+                let absent = session.is_none()
+                    && root
                         .symlink_metadata()
                         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                if session.is_none() {
+                    let creating = matches!(&job,Work::Call(req,_) if matches!(req.method,Method::AgentJournalOpen(_)));
                     if absent && !recovering && !creating {
                         if let Ok(mut state) = status.lock() {
                             *state = json!({"error":"journal_not_open"});
@@ -789,6 +784,16 @@ impl Journal {
                         }
                         continue;
                     }
+                    // A failed first creation has no identity to transfer.
+                    if let Some(error) = retry.blocked(now()) {
+                        job.unavailable(error);
+                        continue;
+                    }
+                }
+                let Ok(mut snapshot) = panes.lock().map(|v| v.clone()) else {
+                    break;
+                };
+                if session.is_none() {
                     let opened = if absent && recovering {
                         Err(Failure("journal_missing"))
                     } else {
@@ -804,6 +809,15 @@ impl Journal {
                             }
                             session = Some(s);
                             active.store(true, Ordering::Release);
+                        }
+                        Err(e @ Failure("super_journal_requires_review")) => {
+                            // Resume on demand after repair, without polling an external file.
+                            active.store(false, Ordering::Release);
+                            if let Ok(mut state) = status.lock() {
+                                *state = json!({"error":e.0,"action_required":true});
+                            }
+                            job.unavailable(e);
+                            continue;
                         }
                         Err(e) => {
                             let (e, info) = retry.failure(e, recovering, now());
@@ -1033,6 +1047,141 @@ mod tests {
     use super::*;
     use crate::transcript::tests::{candidate_rows, lines};
     use std::fs;
+
+    #[test]
+    fn slash_exit_and_pane_close_drain_before_binding_changes() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let Some(home) = crate::app::transcripts::tests::isolated_home() else {
+            return;
+        };
+        let presence = home.join(".gemini/antigravity-cli/presence");
+        fs::create_dir_all(&presence).unwrap();
+        fs::File::create(presence.join("main.lock")).unwrap();
+        for cli in ["claude", "agy"] {
+            for close in ["pane close", "/exit", "exit observed"] {
+                let mut s = Session::open(&home.join(generation())).unwrap();
+                let mut agent = Command::new("/bin/sh")
+                    .args(["-c", r#"read -r line && test "$line" = /exit"#])
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let pid = agent.id();
+                let child = if close == "pane close" {
+                    pid
+                } else {
+                    std::process::id()
+                };
+                let identity = Identity {
+                    child,
+                    born: platform::journal_birth(child).unwrap(),
+                    pid,
+                    start_ticks: platform::journal_birth(pid).unwrap(),
+                    boot: boot().unwrap(),
+                    epoch: 1,
+                    cli: cli.into(),
+                    session: "main".into(),
+                    start: JournalStart::Process,
+                };
+                let value = serde_json::to_value(&identity).unwrap();
+                let log = s.db.register("instance", "reader", &value).unwrap()["log_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                s.load(&log, value).unwrap();
+                let rows = candidate_rows(cli);
+                let path = home.join("transcript");
+                fs::write(&path, lines(&rows[..1])).unwrap();
+                let file = fs::File::open(&path).unwrap();
+                let meta = file.metadata().unwrap();
+                let owner = TranscriptOwner {
+                    pid,
+                    born: identity.start_ticks,
+                    device: meta.dev(),
+                    inode: meta.ino(),
+                    since: 0,
+                };
+                s.active
+                    .get_mut(&log)
+                    .unwrap()
+                    .lane
+                    .page(
+                        &mut s.db,
+                        &log,
+                        &identity.binding(),
+                        (owner, file, meta.len()),
+                        true,
+                        false,
+                        &Sweep::new(Instant::now()),
+                    )
+                    .unwrap();
+                let reported = close == "exit observed";
+                // Leave one input unsettled. In the other cases only the exit
+                // drain can see the final reply.
+                if !reported {
+                    fs::OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .unwrap()
+                        .write_all(lines(&rows[1..]).as_bytes())
+                        .unwrap();
+                }
+                let mut panes = Panes::new();
+                if close == "pane close" {
+                    agent.kill().unwrap();
+                } else {
+                    agent.stdin.take().unwrap().write_all(b"/exit\n").unwrap();
+                    panes.insert(
+                        "shell".into(),
+                        Pane {
+                            child,
+                            epoch: 2,
+                            session: None,
+                            cli: None,
+                            exited: reported,
+                            status: Status::default(),
+                            held: false,
+                            waiting: HashMap::new(),
+                            imported_without_epoch: false,
+                        },
+                    );
+                }
+                // The terminal can report exit before the PID disappears from /proc.
+                if reported {
+                    s.poll(&panes);
+                }
+                let status = agent.wait().unwrap();
+                if reported {
+                    assert!(!s.active.contains_key(&log));
+                }
+                assert_eq!(status.success(), close != "pane close");
+                s.poll(&panes);
+                s.poll(&panes);
+                let page = s.db.read(&log, "reader", None).unwrap();
+                let events = page["events"].as_array().unwrap();
+                assert!(page["paused"].is_null(), "{cli} {close}: {page}");
+                let (exit, prefix) = events.split_last().unwrap();
+                if reported {
+                    assert!(prefix.is_empty());
+                } else {
+                    assert!(
+                        prefix.iter().any(|e| e["event"]["text"] == "Choose?"),
+                        "{cli} {close}: {page}"
+                    );
+                }
+                let input = if cli == "claude" { "input" } else { "0" };
+                assert_eq!(exit["event"]["turn_id"], input);
+                assert_eq!(exit["event"]["inputs"], json!([input]));
+                assert!(prefix.iter().all(|e| e["event"]["type"] == "reply"));
+                assert_eq!(exit["event"]["type"], "exited");
+                assert_eq!(exit["event"]["drain_complete"], true);
+                assert!(exit["event"]["drain_error"].is_null());
+                assert!(!s.active.contains_key(&log));
+            }
+        }
+    }
 
     #[test]
     fn managed_pty_recovers_offline_and_reopens_exclusively() {
@@ -1677,6 +1826,44 @@ mod transfer {
 mod fault_tests {
     use super::*;
     #[test]
+    fn super_journal_suspends_polling_until_manual_repair() {
+        use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("agent-events");
+        let id = Store::open(&root).unwrap().id().unwrap();
+        let path = root.join("events.db-journal");
+        let mut file = fs::File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        // Even an alias of the virtual WAL path must not be treated as absent.
+        let name = b"/herdr-preview.db-wal";
+        let mut log = vec![1; 512];
+        log.extend(name);
+        log.extend((name.len() as u32).to_be_bytes());
+        log.extend(name.iter().map(|&b| b as u32).sum::<u32>().to_be_bytes());
+        log.extend([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+        file.write_all(&log).unwrap();
+        drop(file);
+        let mut j = Journal::default();
+        j.start(root);
+        assert_eq!(
+            j.fence(Duration::from_secs(5)),
+            Err(Failure("super_journal_requires_review"))
+        );
+        assert!(!j.active.load(Ordering::Acquire));
+        assert_eq!(j.info()["action_required"], true);
+        assert!(j.info()["retry_delay_ms"].is_null());
+        assert_eq!(fs::read(&path).unwrap(), log);
+        fs::remove_file(path).unwrap();
+        assert_eq!(j.fence(Duration::from_secs(5)), Ok(Some(id)));
+        assert!(j.active.load(Ordering::Acquire));
+        j.close();
+    }
+
+    #[test]
     fn preview_failure_throttles_ticks_calls_and_fences() {
         use std::{fs, process::Command};
         const CHILD: &str = "HERDR_TEST_RETRY_SPILL";
@@ -2093,6 +2280,7 @@ mod fault_tests {
             ("journal_changed", "unavailable"),
             ("journal_gap", "unavailable"),
             ("unsafe_journal", "unavailable"),
+            ("super_journal_requires_review", "unavailable"),
             ("invalid_source", "rejected"),
         ] {
             let (tx, rx) = mpsc::channel();
@@ -2160,6 +2348,55 @@ mod fault_tests {
             app.transcripts.journal.close();
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn failed_first_create_does_not_pin_an_absent_journal_at_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("missing");
+        let root = parent.join("agent-events");
+        let open = |target| {
+            Method::AgentJournalOpen(crate::api::schema::JournalOpen {
+                target,
+                instance: "fixture".into(),
+                reader: "reader".into(),
+                session_id: "main".into(),
+                start: JournalStart::Process,
+            })
+        };
+        let (mut app, _, target) = crate::app::transcripts::tests::bound_app();
+        let now = Instant::now();
+        app.transcripts
+            .journal
+            .start_with_clock(root.clone(), move || now);
+        assert_eq!(send(&app, open(target))["error"]["code"], "retry_storage");
+        std::fs::create_dir(&parent).unwrap();
+        let (id, issue) = app.journal_fence();
+        assert_eq!(app.release_journal(), RELEASED);
+        let (next, terminal, target) = crate::app::transcripts::tests::bound_app();
+        let mut next = next.expect_journal(id, issue);
+        next.transcripts.journal.start(root.clone());
+        // Give ownership verification a real foreground process in a private PTY.
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .unwrap();
+        let mut child = pair
+            .slave
+            .spawn_command(portable_pty::CommandBuilder::new("cat"))
+            .unwrap();
+        next.terminal_runtimes
+            .get(&terminal)
+            .unwrap()
+            .test_set_child_pid(child.process_id().unwrap());
+        let reply = send(&next, open(target));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(reply["result"]["stream"]["log_id"].is_string(), "{reply}");
+        assert_eq!(
+            next.journal_fence(),
+            (Some(Store::inspect(&root).unwrap()), None)
+        );
+        next.transcripts.journal.close();
     }
 
     #[tokio::test]
@@ -2448,7 +2685,15 @@ mod recovery_tests {
     fn imported_epoch_requires_one_exact_live_binding() {
         let root = tempfile::tempdir().unwrap();
         let mut s = Session::open(&root.path().join("db")).unwrap();
-        let v = identity();
+        // An ordinary epoch mismatch requires a still-live process.
+        let pid = std::process::id();
+        let born = platform::journal_birth(pid).unwrap();
+        let mut v = identity();
+        v["child"] = json!(pid);
+        v["born"] = json!(born);
+        v["pid"] = json!(pid);
+        v["start_ticks"] = json!(born);
+        v["boot"] = json!(boot().unwrap());
         let id: Identity = serde_json::from_value(v.clone()).unwrap();
         let log = s.db.register("first", "reader", &v).unwrap()["log_id"]
             .as_str()
@@ -2456,10 +2701,10 @@ mod recovery_tests {
             .to_string();
         assert_eq!(s.db.import_epoch(&id), Ok(Some(1)));
         for (key, value) in [
-            ("child", json!(2)),
-            ("born", json!(2)),
-            ("pid", json!(2)),
-            ("start_ticks", json!(2)),
+            ("child", json!(pid + 1)),
+            ("born", json!(born + 1)),
+            ("pid", json!(pid + 1)),
+            ("start_ticks", json!(born + 1)),
             ("boot", json!("other")),
             ("cli", json!("agy")),
             ("session", json!("other")),
@@ -2485,7 +2730,7 @@ mod recovery_tests {
         s.load(&log, v).unwrap();
         let mut pane = Pane {
             imported_without_epoch: true,
-            child: 1,
+            child: pid,
             epoch: 7,
             cli: Some("codex".into()),
             session: None,

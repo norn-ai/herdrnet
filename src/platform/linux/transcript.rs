@@ -353,6 +353,52 @@ pub(crate) struct WriterChecks {
 }
 
 impl WriterChecks {
+    fn competing_claude(
+        &self,
+        id: &str,
+        pid_owner: u32,
+        birth: u64,
+        home: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<bool> {
+        self.claude
+            .get_or_init(|| claude_index(&home()?))
+            .as_ref()
+            .and_then(|sessions| {
+                let Some(claims) = sessions.get(id) else {
+                    return Some(false);
+                };
+                for (pid, start, path) in claims {
+                    if (*pid, *start) == (pid_owner, birth) {
+                        continue;
+                    }
+                    // A TUI can switch sessions between indexing and lookup.
+                    let Some(current) = claude_registration(path, *pid) else {
+                        continue;
+                    };
+                    if current.session == id {
+                        // Print sessions can write the same file. Never use
+                        // the interactive reader admission rule here.
+                        // Malformed claims fail closed only for this session.
+                        current.kind.as_deref().filter(|k| !k.trim().is_empty())?;
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            })
+    }
+    pub(crate) fn verify_claude_session(
+        &self,
+        id: &str,
+        pid: u32,
+        born: u64,
+    ) -> Result<(), &'static str> {
+        match self.competing_claude(id, pid, born, std::env::home_dir) {
+            Some(false) => Ok(()),
+            Some(true) => Err("writer_conflict"),
+            None => Err("writer_check_failed"),
+        }
+    }
+
     // Only the missing-file diagnostic can use names from an earlier tick.
     // Neither writer index may outlive the poll that collected it.
     pub(crate) fn fresh_poll(&self) -> Self {
@@ -399,32 +445,7 @@ impl WriterChecks {
                     true,
                 )
             }),
-            "claude" => self
-                .claude
-                .get_or_init(|| claude_index(&home()?))
-                .as_ref()
-                .and_then(|sessions| {
-                    let Some(claims) = sessions.get(id) else {
-                        return Some(false);
-                    };
-                    for (pid, start, path) in claims {
-                        if (*pid, *start) == (owner.pid, owner.born) {
-                            continue;
-                        }
-                        // A TUI can switch sessions between indexing and lookup.
-                        let Some(current) = claude_registration(path, *pid) else {
-                            continue;
-                        };
-                        if current.session == id {
-                            // Print sessions can write the same file. Never use
-                            // the interactive reader admission rule here.
-                            // Malformed claims fail closed only for this session.
-                            current.kind.as_deref().filter(|k| !k.trim().is_empty())?;
-                            return Some(true);
-                        }
-                    }
-                    Some(false)
-                }),
+            "claude" => self.competing_claude(id, owner.pid, owner.born, home),
             "codex" => self.other_writer(owner, false),
             _ => None,
         };

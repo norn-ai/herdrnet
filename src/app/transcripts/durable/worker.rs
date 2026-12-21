@@ -10,6 +10,11 @@ use std::{
         Mutex,
     },
 };
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct PendingHook {
+    owner: Option<Identity>,
+    deadline_ms: i64,
+}
 type Reply = mpsc::Sender<String>;
 #[derive(Clone)]
 struct Pane {
@@ -102,6 +107,52 @@ struct Active {
     reported: Option<&'static str>,
 }
 impl Active {
+    // A Claude hook can itself be blocking creation of the first record.
+    // Prove the live interactive registration independently of the scan.
+    // This never establishes a file checkpoint or authorizes transcript reads.
+    fn verified_startup_hook(&self) -> bool {
+        let i = &self.identity;
+        let scan = &self.lane.scan;
+        let Some(reason @ ("awaiting_records" | "awaiting_metadata")) = self.error else {
+            return false;
+        };
+        if !matches!(i.cli.as_str(), "claude" | "codex")
+            || i.session.is_empty()
+            || self.page_recovery(reason) != "next_turn"
+            || self.lane.retiring.is_some()
+            || boot().ok().as_ref() != Some(&i.boot)
+            || platform::journal_birth(i.child) != Some(i.born)
+            || platform::journal_process(i.pid, i.start_ticks)
+                != Ok(platform::JournalProcess::Running)
+            || platform::foreground_process_group_id(i.child) != Some(i.pid)
+        {
+            return false;
+        }
+        let checks = platform::WriterChecks::default();
+        if i.cli == "claude"
+            && checks
+                .verify_claude_session(&i.session, i.pid, i.start_ticks)
+                .is_err()
+        {
+            return false;
+        }
+        match platform::owned_transcript(i.child, &i.cli, &i.session, &checks) {
+            Err("awaiting_records") if i.cli == "claude" => {
+                self.lane.rev == 0
+                    && scan.owner.is_none()
+                    && scan.verified_end.is_none()
+                    && platform::foreground_process_group_id(i.child) == Some(i.pid)
+                    && platform::journal_birth(i.pid) == Some(i.start_ticks)
+            }
+            Ok((owner, _, end)) => {
+                (owner.pid, owner.born) == (i.pid, i.start_ticks)
+                    && scan.owner == Some(owner)
+                    && scan.verified_end == Some(end)
+                    && checks.verify(&i.cli, &i.session, owner).is_ok()
+            }
+            _ => false,
+        }
+    }
     fn page_recovery(&self, reason: &str) -> &'static str {
         let scan = &self.lane.scan;
         // A first prompt can create the transcript or complete startup metadata.
@@ -533,12 +584,17 @@ impl Session {
                 && i.session == owner.session
                 && i.epoch == owner.epoch
         }) else {
-            return if self.next.is_some() {
-                Err(Failure("checking"))
-            } else {
-                Ok(())
-            };
+            return Err(Failure("pending_ownership"));
         };
+        if a.identity.session.is_empty()
+            || (a.identity.cli == "claude"
+                && (a.error.is_some()
+                    || a.lane.scan.owner.is_none()
+                    || a.reported == Some("not_sampled"))
+                && !a.verified_startup_hook())
+        {
+            return Err(Failure("pending_ownership"));
+        }
         let key = format!("request-{id}");
         let p = Ingest {
             version: 1,
@@ -903,7 +959,7 @@ pub(in crate::app::transcripts) struct Journal {
     transfer_error: Option<String>,
     notice: Arc<std::sync::OnceLock<&'static str>>,
     panes: Arc<Mutex<Panes>>,
-    reports: Arc<Mutex<std::collections::BTreeMap<u64, Identity>>>,
+    reports: Arc<Mutex<std::collections::BTreeMap<u64, PendingHook>>>,
     tracked: Arc<Mutex<PromptTargets>>,
     status: Arc<Mutex<Value>>,
     scheduled: Arc<AtomicBool>,
@@ -1168,8 +1224,11 @@ impl Journal {
                         continue;
                     }
                 }
-                for (id, owner) in batch {
-                    if s.record_hook(id, &owner).is_ok() {
+                for (id, report) in batch {
+                    let Some(owner) = report.owner else { continue };
+                    if report.deadline_ms > crate::wall_clock::now_unix_ms()
+                        && s.record_hook(id, &owner).is_ok()
+                    {
                         reports.lock().unwrap().remove(&id);
                     }
                 }
@@ -1376,15 +1435,35 @@ impl App {
         if self.journal_tracks(pane.child) == Some(false) {
             return;
         }
-        let Some(session) = reported.or(pane.session.as_deref()) else {
-            return;
-        };
-        let Ok(owner) = Identity::capture(pane, session, JournalStart::Process) else {
-            return;
-        };
+        let owner = reported
+            .or(pane.session.as_deref())
+            .and_then(|session| Identity::capture(pane, session, JournalStart::Process).ok());
         *j.panes.lock().unwrap() = panes;
-        j.reports.lock().unwrap().insert(id, owner);
+        // Bound admission only. Once journaled, the hook keeps its original
+        // answer deadline. Carry the admission deadline across live handoff.
+        let deadline_ms = crate::wall_clock::now_unix_ms().saturating_add(5000);
+        j.reports
+            .lock()
+            .unwrap()
+            .insert(id, PendingHook { owner, deadline_ms });
         self.poll_journal();
+    }
+    pub(crate) fn expired_journal_hooks(&self) -> std::collections::HashSet<u64> {
+        let now = crate::wall_clock::now_unix_ms();
+        let mut expired = std::collections::HashSet::new();
+        self.transcripts
+            .journal
+            .reports
+            .lock()
+            .unwrap()
+            .retain(|id, r| {
+                if now < r.deadline_ms {
+                    return true;
+                }
+                expired.insert(*id);
+                false
+            });
+        expired
     }
     pub(crate) fn export_hook_reports(&self) -> Option<Value> {
         let batch = self.transcripts.journal.reports.lock().unwrap();
@@ -2065,7 +2144,7 @@ exit 0"#,
                         ..id.clone()
                     },
                 ] {
-                    s.record_hook(4, &other).unwrap();
+                    assert!(s.record_hook(4, &other).is_err());
                 }
                 assert!(s.db.pending().unwrap().is_empty());
                 s.record_hook(5, &id).unwrap();
@@ -4649,10 +4728,16 @@ assert not list(box.root.glob("*.json"))
                 request_id: None,
             })
         };
-        assert_eq!(session.api(replay(), &Panes::new()).unwrap()["seq"], 2);
+        assert_eq!(
+            session.api(replay(), &Panes::new()),
+            Err(Failure("stream_closed"))
+        );
         session.poll(&Panes::new());
         assert!(session.active.is_empty());
-        assert_eq!(session.api(replay(), &Panes::new()).unwrap()["seq"], 2);
+        assert_eq!(
+            session.api(replay(), &Panes::new()),
+            Err(Failure("stream_closed"))
+        );
         fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]

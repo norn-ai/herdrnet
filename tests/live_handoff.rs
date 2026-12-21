@@ -3700,10 +3700,49 @@ fn cold_claude_restore(interrupted: bool) {
 #[cfg(target_os = "linux")]
 #[test]
 fn official_requests_follow_the_journal_and_waiting_socket() {
+    official_requests("handoff");
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn official_requests_end_before_detached_exit() {
+    official_requests("detach");
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn official_requests_end_before_process_exit() {
+    official_requests("exit");
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn official_requests_end_before_binding_change() {
+    official_requests("binding");
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn official_requests_before_empty_claude_records() {
+    official_requests("empty");
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn official_requests_before_missing_claude_records() {
+    official_requests("missing");
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn official_requests_without_claude_registry_end_safely() {
+    official_requests("unverified");
+}
+
+#[cfg(target_os = "linux")]
+fn official_requests(mode: &str) {
     use serde_json::json;
     use std::process::{Command, Stdio};
     let _lock = test_lock();
     for cli in ["codex", "claude"] {
+        let startup = matches!(mode, "empty" | "missing" | "unverified");
+        if cli == "codex" && (startup || mode == "binding") {
+            continue;
+        }
         let base = unique_test_dir();
         let _cleanup = Cleanup(&base);
         let runtime = base.join("runtime");
@@ -3716,6 +3755,10 @@ fn official_requests_follow_the_journal_and_waiting_socket() {
         fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         fs::create_dir_all(base.join(".claude/sessions")).unwrap();
         fs::write(&transcript,if cli=="codex" {concat!(r#"{"type":"session_meta","payload":{"id":"main","session_id":"main","source":"cli","thread_source":"user","originator":"codex-tui","cli_version":"0.177.4"}}"#,"\n")}else{""}).unwrap();
+        let missing = matches!(mode, "missing" | "unverified");
+        if missing {
+            fs::remove_file(&transcript).unwrap();
+        }
         let server = spawn_server_with_env(
             &base.join("config"),
             &runtime,
@@ -3737,7 +3780,7 @@ fn official_requests_follow_the_journal_and_waiting_socket() {
             .clone();
         let target = pane.as_str().unwrap();
         let fixture = base.join(cli);
-        fs::write(&fixture,format!(r#"exec 3>>{}
+        fs::write(&fixture,format!(r#"{}
 python3 - "$$" <<'PY'
 import sys,json
 pid=int(sys.argv[1])
@@ -3745,8 +3788,8 @@ birth=open(f'/proc/{{pid}}/stat').read().split()[21]
 json.dump(dict(pid=pid,procStart=birth,sessionId="main",entrypoint="cli",kind="interactive",cwd="/fixture"),open(f".claude/sessions/{{pid}}.json","w"))
 PY
 echo online
-while read -r input; do :; done
-"#,transcript.display())).unwrap();
+while read -r input; do [ "$input" = exit ] && break; echo "$input" >> received; done
+"#,if missing {String::new()} else {format!("exec 3>>{}",transcript.display())})).unwrap();
         call(
             "pane.send_input",
             json!({"pane_id":pane,"text":format!("HERDR_AGENT={cli} /bin/sh {}",fixture.display()),"keys":["Enter"]}),
@@ -3760,8 +3803,53 @@ while read -r input; do :; done
             "pane.set_remote_answers",
             json!({"pane_id":pane,"enabled":true}),
         );
-        let log=call("agent.events.open",json!({"target":pane,"instance":"fixture","session_id":"main","reader":"a","start":"process"}))["stream"]["log_id"].clone();
+        let open = json!({"target":pane,"instance":"fixture","reader":"a","session_id":"main","start":"process"});
+        let registered = call("agent.events.open", open)["stream"].clone();
+        let log = registered["log_id"].clone();
         let page = || call("agent.events", json!({"log_id":log,"reader":"a"}))["stream"].clone();
+        if mode == "empty" {
+            call(
+                "pane.send_input",
+                json!({"pane_id":pane,"text":"❯ unsent draft"}),
+            );
+            wait_for_output(&api, target, "unsent draft");
+            let blocked = request(
+                &api,
+                json!({"id":"blocked","method":"agent.prompt","params":{"target":pane,"text":"first"}}),
+            );
+            assert_eq!(blocked["error"]["code"], "agent_busy", "{blocked}");
+            assert!(!base.join("received").exists());
+            call("pane.send_input", json!({"pane_id":pane,"text":"\u{15}"}));
+        }
+        if startup {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let p = page();
+                if p["paused"] == "awaiting_records" && p["recovery"] == "next_turn" {
+                    break;
+                }
+                assert!(Instant::now() < until, "{p}");
+                thread::sleep(Duration::from_millis(30));
+            }
+            assert_eq!(
+                call("agent.prompt", json!({"target":pane,"text":"first"}))["marked"],
+                true
+            );
+            while !fs::read_to_string(base.join("received"))
+                .unwrap_or_default()
+                .contains("first")
+            {
+                assert!(Instant::now() < until, "fixture did not receive prompt");
+                thread::sleep(Duration::from_millis(30));
+            }
+            if mode == "unverified" {
+                fs::remove_file(base.join(format!(
+                    ".claude/sessions/{}.json",
+                    registered["binding"]["pid"]
+                )))
+                .unwrap();
+            }
+        }
         let wait = |n: usize| {
             let end = Instant::now() + Duration::from_secs(8);
             loop {
@@ -3808,6 +3896,23 @@ while read -r input; do :; done
                 .spawn()
                 .unwrap();
             writeln!(hook.stdin.take().unwrap(), "{body}").unwrap();
+            if mode == "unverified" {
+                let deadline = Instant::now() + Duration::from_secs(12);
+                while hook.try_wait().unwrap().is_none() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "hook hung without proof: {}",
+                        page()
+                    );
+                    thread::sleep(Duration::from_millis(50));
+                }
+                assert_eq!(page()["last_seq"], 0);
+                assert_eq!(
+                    call("agent.requests", json!({"target":pane}))["requests"],
+                    json!([])
+                );
+                break;
+            }
             let r = wait_for_agent(&api, target, "pending hook", |r| {
                 r["result"]["agent"]["request_ids"][0].is_u64()
             });
@@ -3815,7 +3920,70 @@ while read -r input; do :; done
             let facts = wait(n * 2 + 1);
             assert_eq!(facts[n * 2]["action"], "request_open");
             assert_eq!(facts[n * 2]["request_id"], id);
-            if n == 0 {
+            assert_eq!(facts[n * 2]["session_id"], "main");
+            if matches!(mode, "detach" | "exit" | "binding") {
+                let close = || {
+                    call(
+                        "agent.events.close",
+                        json!({"instance":"fixture","log_id":log}),
+                    )
+                };
+                match mode {
+                    "detach" => {
+                        close();
+                    }
+                    "exit" => {
+                        call(
+                            "pane.send_input",
+                            json!({"pane_id":pane,"text":"exit","keys":["Enter"]}),
+                        );
+                    }
+                    _ => {
+                        call(
+                            "pane.report_agent_session",
+                            json!({"pane_id":pane,"agent":cli,"source":format!("herdr:{cli}"),"seq":2,"agent_session_id":"other","session_start_source":"clear"}),
+                        );
+                    }
+                }
+                let until = Instant::now() + Duration::from_secs(10);
+                let terminal = loop {
+                    let row = page();
+                    if row["events"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|v| v["event"]["type"] == "exited")
+                    {
+                        break row;
+                    }
+                    assert!(Instant::now() < until, "{cli}: {row}");
+                    thread::sleep(Duration::from_millis(30));
+                };
+                let events = terminal["events"].as_array().unwrap();
+                assert_eq!(
+                    events.last().unwrap()["event"]["type"],
+                    "exited",
+                    "{terminal}"
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|v| v["event"]["action"] == "request_withdraw"
+                            && v["event"]["request_id"] == id)
+                        .count(),
+                    1,
+                    "{terminal}"
+                );
+                close();
+                call(
+                    "pane.set_remote_answers",
+                    json!({"pane_id":pane,"enabled":false}),
+                );
+                assert_eq!(page()["events"], terminal["events"]);
+                assert_eq!(page()["last_seq"], terminal["last_seq"]);
+                break;
+            }
+            if n == 0 && mode == "handoff" {
                 call("server.live_handoff", json!({}));
                 wait_for_replacement_server_pid(
                     &runtime,
@@ -3842,6 +4010,12 @@ while read -r input; do :; done
             let facts = wait(n * 2 + 2);
             assert_eq!(facts[n * 2 + 1]["action"], "request_withdraw");
             assert_eq!(facts[n * 2 + 1]["request_id"], id);
+            if startup {
+                assert_eq!(
+                    fs::metadata(&transcript).ok().map(|m| m.len()),
+                    (!missing).then_some(0)
+                );
+            }
         }
         call("server.stop", json!({}));
     }

@@ -1961,3 +1961,68 @@ fn prompt_ids_follow_native_inputs_across_replay() {
         .unwrap();
     assert_eq!(l.events()[0]["event"]["prompt_ids"], json!([prompt, null]));
 }
+
+#[test]
+fn terminal_commit_withdraws_pending_requests_atomically_across_restart() {
+    let (root, mut db, log) = fixture();
+    let ask = |id: u64| Ingest {
+        version: 1,
+        log_id: log.clone(),
+        session_id: "main".into(),
+        turn_id: "turn".into(),
+        id: format!("ask-{id}"),
+        request_id: Some(id),
+        action: JournalAction::RequestOpen,
+    };
+    for id in [1, 2, 3] {
+        ingest(&mut db, ask(id), "main", true).unwrap();
+    }
+    ingest(&mut db, ask(2), "main", false).unwrap();
+    let end = Fact::new(
+        json!(["exit", "main"]),
+        json!({"type":"exited","drain_complete":true}),
+    );
+    let save = |db: &mut Store, rev| {
+        db.save(
+            &log,
+            rev,
+            &json!({"closed":true}),
+            std::slice::from_ref(&end),
+        )
+    };
+    assert_eq!(save(&mut db, 9), Err(Failure("checkpoint_changed")));
+    assert_eq!(db.pending().unwrap().len(), 2);
+    assert_eq!(save(&mut db, 0).unwrap(), vec![7]);
+    drop(db);
+    let mut db = Store::open(&root).unwrap();
+    assert!(db.pending().unwrap().is_empty());
+    for id in [1, 2, 3] {
+        assert_eq!(
+            ingest(&mut db, ask(id), "main", true).unwrap()["action"],
+            "request_withdraw"
+        );
+    }
+    assert_eq!(
+        ingest(&mut db, ask(4), "main", true),
+        Err(Failure("stream_closed"))
+    );
+    let page = db.read(&log, "reader", None).unwrap();
+    assert_eq!(page["last_seq"], 7);
+    assert_eq!(page["events"][6]["event"]["type"], "exited");
+    for (n, id) in [2, 1, 3].iter().enumerate() {
+        let r = &page["events"][n + 3];
+        assert_eq!(
+            r["source_id"],
+            json!([
+                "hook",
+                "main",
+                "turn",
+                format!("ask-{id}"),
+                "request_withdraw"
+            ])
+        );
+        assert_eq!(r["event"]["request_id"], *id);
+    }
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}

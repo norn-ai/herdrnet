@@ -495,6 +495,49 @@ pub(crate) struct WriterChecks {
     writers: OnceLock<Option<Writers>>,
 }
 impl WriterChecks {
+    pub(crate) fn verify_claude_session(
+        &self,
+        id: &str,
+        pid_owner: u32,
+        birth: u64,
+    ) -> Result<(), &'static str> {
+        const FAILED: &str = "writer_check_failed";
+        let home = std::env::home_dir()
+            .and_then(|p| p.canonicalize().ok())
+            .ok_or(FAILED)?;
+        for entry in fs::read_dir(home.join(".claude/sessions")).map_err(|_| FAILED)? {
+            let path = entry.map_err(|_| FAILED)?.path();
+            if path.extension() != Some(OsStr::new("json")) {
+                continue;
+            }
+            let Some(pid) = path
+                .file_stem()
+                .and_then(|n| n.to_str()?.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            // A malformed or stale marker can never authorize a read.
+            // A live competing claim still blocks the exit drain until
+            // it can be ruled out, including print-mode writers.
+            let Some(row) = open_regular(&path).and_then(|(file, _)| read_registration(file))
+            else {
+                continue;
+            };
+            if row["sessionId"] != id {
+                continue;
+            }
+            match journal_birth(pid) {
+                Some(born) if (pid, born) == (pid_owner, birth) => continue,
+                Some(born) if registration(&home, pid, born).is_some() => {
+                    return Err("writer_conflict")
+                }
+                None if journal_process(pid, 0) == Ok(JournalProcess::Gone) => continue,
+                _ => return Err(FAILED),
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn fresh_poll(&self) -> Self {
         Self {
             names: self.names.clone(),
@@ -530,42 +573,7 @@ impl WriterChecks {
                     }
                 }
             }
-            "claude" => {
-                let home = std::env::home_dir()
-                    .and_then(|p| p.canonicalize().ok())
-                    .ok_or(FAILED)?;
-                for entry in fs::read_dir(home.join(".claude/sessions")).map_err(|_| FAILED)? {
-                    let path = entry.map_err(|_| FAILED)?.path();
-                    if path.extension() != Some(OsStr::new("json")) {
-                        continue;
-                    }
-                    let Some(pid) = path
-                        .file_stem()
-                        .and_then(|n| n.to_str()?.parse::<u32>().ok())
-                    else {
-                        continue;
-                    };
-                    // A malformed or stale marker can never authorize a read.
-                    // A live competing claim still blocks the exit drain until
-                    // it can be ruled out, including print-mode writers.
-                    let Some(row) =
-                        open_regular(&path).and_then(|(file, _)| read_registration(file))
-                    else {
-                        continue;
-                    };
-                    if row["sessionId"] != id {
-                        continue;
-                    }
-                    match journal_birth(pid) {
-                        Some(born) if (pid, born) == (owner.pid, owner.born) => continue,
-                        Some(born) if registration(&home, pid, born).is_some() => {
-                            return Err("writer_conflict")
-                        }
-                        None if journal_process(pid, 0) == Ok(JournalProcess::Gone) => continue,
-                        _ => return Err(FAILED),
-                    }
-                }
-            }
+            "claude" => self.verify_claude_session(id, owner.pid, owner.born)?,
             _ => return Err(UNVERIFIED),
         }
         Ok(())

@@ -162,6 +162,8 @@ impl App {
     /// Ends waits whose request is over: the hook left, the deadline passed,
     /// or the request was dropped with its turn, agent, or pane.
     pub(crate) fn settle_agent_requests(&mut self, now: Instant) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let expired = self.expired_journal_hooks();
         if self.agent_request_waiters.is_empty() {
             return;
         }
@@ -171,6 +173,8 @@ impl App {
                 .terminals
                 .get(&waiter.terminal_id)
                 .is_some_and(|terminal| terminal.agent_requests().get(request_id).is_some());
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let pending = pending && !expired.contains(&request_id);
             let reason = if waiter.hook.has_left() {
                 None
             } else if !pending {

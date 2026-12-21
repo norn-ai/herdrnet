@@ -451,6 +451,9 @@ fn forked_descriptor_cannot_hold_a_closed_writer_hostage() {
     use std::os::fd::AsRawFd;
     let tmp = Temp::new();
     let db = tmp.open();
+    // SAFETY: F_GETFL reads the open flags of this live descriptor.
+    let mode = unsafe { libc::fcntl(db.lock.0.as_raw_fd(), libc::F_GETFL) };
+    assert_eq!(mode & libc::O_ACCMODE, libc::O_RDONLY);
     // SAFETY: F_GETFD only inspects a valid descriptor.
     let flags = unsafe { libc::fcntl(db.lock.0.as_raw_fd(), libc::F_GETFD) };
     assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);

@@ -240,7 +240,7 @@ impl Store {
             .join("events.db");
         let lock = File::options()
             .read(true)
-            .write(true)
+            .write(create)
             .create_new(create)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

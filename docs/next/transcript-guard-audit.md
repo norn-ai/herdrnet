@@ -1174,7 +1174,7 @@ A child spills a transaction with a dirty identity page. A second child receives
 | RV16 | Truncate through the journal handle | `preview_is_thread_private_and_rejects_other_files` |
 | RV17 | Keep a virtually deleted journal visible | `preview_is_thread_private_and_rejects_other_files` |
 | RV18 | Ignore a virtual database truncation | `preview_is_thread_private_and_rejects_other_files` |
-| RV19 | Leave the unread suffix of a short read untouched | `preview_is_thread_private_and_rejects_other_files` |
+| RV19 | Initialize the C buffer to 0xaa and omit the view zero fill together | `preview_is_thread_private_and_rejects_other_files` |
 | RV20 | Remove the lower and upper bounds on page size | `playback_requires_exact_journal_bytes_and_complete_pages` |
 | RV21 | Install the preview VFS as SQLite's default | `successor_recovers_hot_rollback_before_identity_check` |
 
@@ -1225,7 +1225,58 @@ Each row changes one production site. The Rust cases use the full binary or live
 | OB9 | Remove digest verification from the new filename parser | `test_private_spool_and_metadata_are_checked_on_reopen` |
 | OB10 | Reset the count on every invalid receipt | `test_malformed_receipt_budget_survives_reopen_and_duplicate_publish` |
 
-VB1, VB2 and VB3 first differed from the reference file at offsets 1536, 1024 and 543 respectively. The earlier RV19 covered initialization in the C adapter. VB1 separately exercises direct view reads with a nonzero buffer. VB6 aborted only the isolated test process with SIGABRT. VB4 returned success after a caught fault. LEG1 produced `instance_conflict` on the original instance. M10 checks the actual deferred set before another pass. M11 checks membership directly so the mutation cannot strand the test in a loop.
+VB1, VB2 and VB3 first differed from the reference file at offsets 1536, 1024 and 543 respectively. RV19 now needs both substitutions because either zero fill masks the other. The nonzero initializer keeps the Rust slice initialized. The short read left five bytes of 0xaa. VB1 separately exercises direct view reads with a nonzero buffer. VB6 aborted only the isolated test process with SIGABRT. VB4 returned success after a caught fault. LEG1 produced `instance_conflict` on the original instance. M10 checks the actual deferred set before another pass. M11 checks membership directly so the mutation cannot strand the test in a loop.
+
+## Rollback, handoff and outbox closing checks
+
+The following 21 Linux mutations exclude the corrected RV19 experiment. Each row was exercised separately on the binary, CLI or sender tests. The original failing fixtures also serve as witnesses for restoring the old behavior. The callback tests injected a panic inside the function called through the SQLite method table and bypassed the unwind guard on one call per process. Each of the four processes terminated with SIGABRT.
+
+| ID | Mutation | Witness |
+| --- | --- | --- |
+| CF1 | Remove POWERSAFE_OVERWRITE from the preview | `rollback_matches_unix_sqlite_byte_for_byte` |
+| CF2 | Apply backoff before the absent first-creation fence | `failed_first_create_does_not_pin_an_absent_journal_at_handoff` |
+| CF3 | Return an empty object on EOF | `test_incomplete_or_unavailable_reply_never_spends_receipt_budget` |
+| CF4 | Charge an undecodable frame to the receipt budget | `test_incomplete_or_unavailable_reply_never_spends_receipt_budget` |
+| CF5 | Drop the transient classification of `invalid_request` | `test_incomplete_or_unavailable_reply_never_spends_receipt_budget` |
+| CF6 | Drop the transient classification of `server_unavailable` | `test_incomplete_or_unavailable_reply_never_spends_receipt_budget` |
+| CF7 | Keep deferred paths after a retry or unavailable response | `test_deferred_then_unavailable_bounds_request_count` |
+| CF8 | Resolve a super-journal alias through the virtual WAL lookup | `super_journal_suspends_polling_until_manual_repair` |
+| CF9 | Omit the super-journal marker on refused access | `super_journal_needs_review_before_real_recovery` |
+| CF10 | Leave playback active after virtual journal deletion | `preview_is_thread_private_and_rejects_other_files` |
+| CF11 | Route manual review through ordinary open retry | `super_journal_suspends_polling_until_manual_repair` |
+| CF12 | Leave worker polling enabled during review | `super_journal_suspends_polling_until_manual_repair` |
+| CF13 | Clear the required-action flag during review | `super_journal_suspends_polling_until_manual_repair` |
+| CF14 | Drop the unavailable disposition for super-journal review | `ingestion_errors_distinguish_repair_registration_review_and_retry` |
+| CF15 | Bypass panic containment on xWrite | `write_truncate_sync_and_lock_contain_panics` |
+| CF16 | Bypass panic containment on xTruncate | `write_truncate_sync_and_lock_contain_panics` |
+| CF17 | Bypass panic containment on xSync | `write_truncate_sync_and_lock_contain_panics` |
+| CF18 | Bypass panic containment on xLock | `write_truncate_sync_and_lock_contain_panics` |
+| CF19 | Inherit HOME in the Antigravity launcher | `antigravity_session_hook_reports_the_main_conversation` |
+| CF20 | Inherit HOME in the permission launcher | `claude_permission_hook_reports_the_request_and_prints_the_allow_decision` |
+| CF21 | Request write access on the existing lock descriptor | `forked_descriptor_cannot_hold_a_closed_writer_hostage` |
+
+CF1 produced 2,870 differences in 9,696 comparisons. The fixed preview matched the Unix pager on every case. The matrix crosses eight page sizes, four initial lengths, three record sequences and 101 cuts of the last record. It includes a main file ending 17 bytes into a page, torn pages and repeated page numbers. SQLite issues page-aligned truncations during this playback. The arbitrary byte boundary inside a replayed page is exercised directly through xTruncate and View reads by `holes_and_truncated_replay_pages_match_a_real_file`. The production-path test `short_hot_identity_rejection_preserves_every_file` also lost the journal under CF1. Two additional super-journal cases verify the different Unix decisions and the preview's refusal to follow either external path.
+
+CF2 returned `journal_missing` to the successor. With the guard present a real foreground PTY binding receives a log ID. CF3 through CF6 reached quarantine on attempt eight. CF7 exhausted a four-response fixture on the fifth RPC, before any real sleep. The intact sender spends one request on an invalid receipt and three on transient failures with one- and two-second delays.
+
+## Exit and binding changes in the same poll
+
+A foreground agent can exit while its shell remains open. The same pane sample can report process exit, a new conversation epoch and a cleared session. The worker drains the original pinned descriptor before applying the live binding check. An already retiring stream continues its frozen drain. A changed binding on a live process still records a gap. Existing persisted gaps keep their original semantics.
+
+The isolated worker test exercises Claude and agy records with a foreground fixture that reads `/exit`, a terminal exit observation before the child is reaped, and pane removal with a terminated child. Repeated polls must produce exactly one `exited` event after the final reply. For an unanswered input the event must carry its turn ID. The live epoch test now uses the test process's actual boot and start identities so process loss cannot mask the binding check.
+
+| ID | Mutation | Witness |
+| --- | --- | --- |
+| CF22 | Check the changed epoch before process exit | `slash_exit_and_pane_close_drain_before_binding_changes` |
+| CF23 | Ignore the terminal exit observation while the PID is still visible | `slash_exit_and_pane_close_drain_before_binding_changes` |
+| CF24 | Ignore disappearance of the foreground process while the shell remains alive | `slash_exit_and_pane_close_drain_before_binding_changes` |
+| CF25 | Discard the pinned file before draining the tail | `slash_exit_and_pane_close_drain_before_binding_changes` |
+| CF26 | Skip retirement when the pane has disappeared | `slash_exit_and_pane_close_drain_before_binding_changes` |
+| CF27 | Omit the live binding check | `imported_epoch_requires_one_exact_live_binding` |
+| CF28 | Drop the unsettled turn ID from the exit | `slash_exit_and_pane_close_drain_before_binding_changes` |
+| CF29 | Report an incomplete drain for a clean exit | `slash_exit_and_pane_close_drain_before_binding_changes` |
+
+All eight individual mutations failed. CF22 and CF24 left the log paused at `binding_changed` with no events. CF25 lost the tail and CF26 produced an empty page. CF27 reported `ownership_unverified` in place of `binding_changed`. A separate socket check used disposable servers with synthetic foreground processes, Claude registrations and agy presence locks. Sending `/exit` through `pane.send_input` and closing via `pane.close` each yielded a single exit with the original unanswered turn ID, `drain_complete=true` and a null drain error for both formats.
 
 ## Status settlement
 

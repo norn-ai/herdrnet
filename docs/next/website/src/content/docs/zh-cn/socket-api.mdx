@@ -653,7 +653,7 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 队列满时返回 `journal_busy`。线程退出时报告 `journal_failed`，由接手服务重新启动日志线程。数据库损坏、版本不受支持、使用 WAL 模式或存在 WAL 配套文件时报告 `journal_invalid`。回退后请保留完整目录，恢复兼容的写入器后再重读未确认事件。日志不可用时仍可交接 pane。接手方验证日志并取得写锁后，重新核对能力和日志身份再续读。
 
-示例 hook 退出码 0 只表示事实已可靠入队。只有核验通过的 `saved` 回执能证明送达。即使拿到发送锁，hook 每次请求的时限仍为 **250 毫秒**。只有 `--resume` 每次请求允许 **5 秒**，累计三次暂时失败后退出。启动时执行一次 `--resume`。收到退出码 75，或 `python3 scripts/agent_event_sender.py --outbox DIRECTORY --status` 显示仍有积压时，使用相同的发件箱和 socket 另行安排一次 `--resume`。退出码 73 表示发送锁已被占用，稍后复查队列。清空命令返回 0 表示持锁检查时没有待确认文件，此后仍可能有新事实入队。
+示例 hook 退出码 0 只表示事实已可靠入队。退出码 75 也可能表示存储失败，事实尚未入队。请核对原始事实，确认未入队时用相同标识重新提交。仅重试队列无法恢复未入队的事实。只有核验通过的 `saved` 回执能证明送达。即使拿到发送锁，hook 每次请求的时限仍为 **250 毫秒**。只有 `--resume` 每次请求允许 **5 秒**，累计三次暂时失败后退出。启动时执行一次 `--resume`。收到退出码 75，或 `python3 scripts/agent_event_sender.py --outbox DIRECTORY --status` 显示仍有积压时，使用相同的发件箱和 socket 另行安排一次 `--resume`。退出码 73 表示发送锁已被占用，稍后复查队列。清空命令返回 0 表示持锁检查时没有待确认文件，此后仍可能有新事实入队。
 
 退出码 65 表示 hook 输入无效，74 表示发件箱需要核查。损坏文件原地保留，正常文件继续发送。收到无效回执的事实让新事实先发，累计八次无效回执后原文件转入隔离。即使清空成功也要核查隔离数量。隔离文件不自动重试或清理，数量没有上限。对账后将已处理文件移至私有归档目录。
 
@@ -704,7 +704,7 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 `evidence="status_idle"` 要求两次采样的空闲状态、会话、轮次和已验证的文件末尾一致。待答请求、半行、未读字节或读取失败会阻止确认。Claude 核对 `end_turn` 和同一记录链上允许结束的 Stop 摘要。agy 使用官方 Stop 核对无工具调用的回答，包括带截断标记的回答。后台工作本身不阻止结算。`background_pending` 为真时，后面可能还有工作。结算后由系统触发的续写有独立的 `turn.started`、回复和 `turn.ended`，输入为 `inputs=[]`，首尾事件用 `continues_turn_id` 引用原轮。
 
-Claude 在确认完成前写入的排队输入并入当前轮，确认完成后写入的另起一轮。新一轮可以用 `evidence="next_input"` 结束上一轮。中断记录或模型取消步骤可证明取消。无法证明完成或取消时，上一轮以 `unconfirmed` 结束。隔离记录时也会用 `evidence="isolated"` 结束未决轮次。`cancelled` 和 `unconfirmed` 的 `final` 均为 null。
+Claude 在确认完成前写入的排队输入并入当前轮，确认完成后写入的另起一轮。新一轮可以用 `evidence="next_input"` 结束上一轮。中断记录或模型取消步骤可证明取消。无法证明完成或取消时，上一轮以 `unconfirmed` 结束。隔离记录时也会用 `evidence="isolated"` 结束未决轮次。`cancelled` 和 `unconfirmed` 的 `final` 均为 null。Claude 或 agy 进程退出时，若仍有未结算的轮次，日志会在已验证的回复之后发布一次 `exited`，终止其 `turn_id` 对应的全部未决 `inputs`。
 
 ### 实时记录事件
 

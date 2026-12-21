@@ -346,7 +346,7 @@ impl Lane {
                 }
             });
             reader.release_verified_prefix();
-            reader.exit(reason);
+            reader.exit_journal(reason);
             if conflict {
                 if let Some(e) = reader.events.back_mut() {
                     e["writer_issue"] = json!("writer_conflict");
@@ -359,7 +359,7 @@ impl Lane {
         if let Some(reader) = self.scan.reader.as_mut() {
             let mut batch = Vec::new();
             reader.flush_verified(|r| batch.extend(facts(b, r)));
-            reader.exit(Some("ownership_unverified"));
+            reader.exit_journal(Some("ownership_unverified"));
             batch.extend(facts(b, reader));
             exit = Some(batch);
         }

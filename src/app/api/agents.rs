@@ -583,6 +583,16 @@ impl App {
             .and_then(|wait| wait.submission_deadline);
         #[cfg(not(windows))]
         let submit_deadline = None;
+        if self
+            .lookup_runtime_sender(resolved.ws_idx, resolved.pane_id)
+            .is_some_and(has_visible_draft)
+        {
+            return Err(encode_error(
+                id,
+                "agent_busy",
+                "agent input line has a draft",
+            ));
+        }
         let text = params.text;
         match self.submit_agent_prompt(resolved.ws_idx, resolved.pane_id, &text, submit_deadline) {
             Ok(submission) => Ok((id, submission.agent, submission.completion)),
@@ -823,6 +833,36 @@ impl App {
 pub(super) struct AgentSubmission {
     pub(super) agent: AgentInfo,
     pub(super) completion: std::sync::mpsc::Receiver<std::io::Result<()>>,
+}
+
+// Only treat text between a live editor prompt and its cursor as a
+// draft. Text to the right can be a placeholder or a completion hint.
+fn has_visible_draft(runtime: &crate::terminal::TerminalRuntime) -> bool {
+    let Some((_, screen, seq)) = runtime.screen_text_snapshot_with_seq() else {
+        return false;
+    };
+    let Some(cursor) = runtime.cursor_state(
+        ratatui::layout::Rect::new(0, 0, screen.cols, screen.rows.len() as u16),
+        true,
+    ) else {
+        return false;
+    };
+    if runtime.content_seq() != seq {
+        return false;
+    }
+    let Some(row) = screen.rows.get(cursor.y as usize) else {
+        return false;
+    };
+    let prefix: String = row
+        .cells
+        .iter()
+        .take(cursor.x as usize)
+        .flat_map(|cell| cell.graphemes.iter().filter_map(|c| char::from_u32(*c)))
+        .collect();
+    prefix
+        .trim_start()
+        .strip_prefix(['❯', '›', '>'])
+        .is_some_and(|s| !s.trim().is_empty())
 }
 
 /// Why [`App::submit_agent_prompt`] typed nothing.

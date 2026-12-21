@@ -27,6 +27,7 @@ impl HeadlessServer {
         params: crate::api::schema::ServerLiveHandoffParams,
     ) -> io::Result<()> {
         info!("starting live handoff");
+        let (requests, hook_fds) = self.app.handoff_requests()?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (journal_id, journal_error) = self.app.journal_fence();
         let import_exe = params.import_exe.as_deref().map(std::path::PathBuf::from);
@@ -94,6 +95,8 @@ impl HeadlessServer {
                 .filter(|t| !t.imported_without_epoch)
                 .map(|t| t.conversation_epoch);
             if let Some(t) = terminal {
+                handoff_runtime.wait_for_redraw = t.effective_agent_label().is_some()
+                    && t.state != crate::detect::AgentState::Idle;
                 handoff_runtime.capture_agy_proof(t);
             }
             handoff_runtime.remote_answers =
@@ -124,6 +127,15 @@ impl HeadlessServer {
             journal_error,
             ..manifest
         };
+        let mut manifest = manifest;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            manifest.hook_reports = self.app.export_hook_reports();
+        }
+        if !requests.is_empty() || manifest.hook_reports.is_some() {
+            manifest.version = 2;
+            manifest.requests = requests;
+        }
         let mut import_child = match crate::server::handoff::spawn_handoff_import(
             import_exe.as_deref(),
             &socket_path,
@@ -146,6 +158,11 @@ impl HeadlessServer {
                 };
                 fds.push(runtime.duplicate_handoff_fd()?);
             }
+            fds.extend(
+                hook_fds
+                    .into_iter()
+                    .map(std::os::fd::IntoRawFd::into_raw_fd),
+            );
             Ok::<(), io::Error>(())
         })();
         if let Err(err) = duplicate_result {
@@ -234,6 +251,7 @@ impl HeadlessServer {
                 }
             }
         }
+        self.app.detach_handed_off_hooks();
         for (terminal_id, runtime) in self.app.terminal_runtimes.drain_for_handoff() {
             if !pane_by_terminal.contains_key(&terminal_id) {
                 continue;

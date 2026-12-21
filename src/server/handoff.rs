@@ -36,6 +36,10 @@ pub(crate) const COMMIT_TIMEOUT: Duration = READY_TIMEOUT;
 #[derive(Serialize, Deserialize)]
 pub(crate) struct HandoffManifest {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_reports: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<crate::handoff_runtime::HandoffRequest>,
     pub source_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_id: Option<String>,
@@ -248,7 +252,13 @@ pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHan
     let manifest_line = read_line_unbuffered(&mut stream)?;
     let manifest: HandoffManifest =
         serde_json::from_str(&manifest_line).map_err(io::Error::other)?;
-    if manifest.version != HANDOFF_VERSION {
+    if manifest.version
+        != (if manifest.requests.is_empty() && manifest.hook_reports.is_none() {
+            HANDOFF_VERSION
+        } else {
+            2
+        })
+    {
         return Err(io::Error::other(format!(
             "unsupported handoff version {}",
             manifest.version
@@ -277,7 +287,7 @@ pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHan
     }
     stream.write_all(b"validated\n")?;
     stream.flush()?;
-    let fds = recv_fds(&stream, manifest.panes.len())?;
+    let fds = recv_fds(&stream, manifest.panes.len() + manifest.requests.len())?;
     Ok(ReceivedHandoff {
         manifest,
         fds,
@@ -324,6 +334,8 @@ pub(crate) fn manifest_for(
 ) -> HandoffManifest {
     HandoffManifest {
         version: HANDOFF_VERSION,
+        requests: Vec::new(),
+        hook_reports: None,
         journal_id: None,
         journal_error: None,
         journal_release_notice: false,

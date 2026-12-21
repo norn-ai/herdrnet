@@ -194,7 +194,7 @@ Every generation starts with a fresh feed. The reader starts at zero. Only `Read
 | Codex final and `turn.ended` | `finish` on a new start, verified EOF or release of a verified prefix. Cancellation publishes its end after any progress. |
 | Claude text | Eligible end-turn text immediately, tool-confirmed blocks one per scan iteration from the FIFO |
 | agy text | Accepted planner response |
-| `stuck` | Main loop confirms blocked state and queue space |
+| `stuck` (live feed only) | Main loop confirms blocked state and queue space |
 | `exited` | Reader exit after drain, including an incomplete drain. If no exit was retained, `Feed::ensure_exit` assigns the next sequence after the feed's accepted prefix. |
 
 Only the first conflict interval crossing a split record can release a held pair. It consumes the pending reply and end, then isolates the turn. Further intervals on that record cannot release them again. The record itself is skipped. Test with both 30 and 31 occupied slots and three intervals in one line.

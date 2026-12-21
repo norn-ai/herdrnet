@@ -1,13 +1,24 @@
 #[cfg(unix)]
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
+#[derive(Serialize, Deserialize)]
+pub(crate) struct HandoffRequest {
+    pub api_id: String,
+    pub terminal_id: crate::terminal::TerminalId,
+    pub id: u64,
+    pub content: crate::api::schema::AgentRequestContent,
+    pub expires: i64,
+}
+
 /// Long-lived pane runtime transferred during server replacement.
 ///
 /// Handoff preserves server-owned session state such as PTYs, processes, agent
 /// identity, and durable plugin/session metadata. It intentionally does not
 /// preserve transient coordination such as in-flight requests, waits,
 /// subscriptions, client sockets, or pane-to-pane messages; clients reconnect
-/// and retry those operations after replacement. Agent calls are the
+/// and retry those operations after replacement. Waiting permission hooks
+/// transfer separately with their connected sockets. Agent calls are another
 /// exception: no client waits on them, so the handoff manifest carries them
 /// (see `HandoffManifest::agent_calls`).
 #[cfg(unix)]
@@ -36,6 +47,8 @@ pub(crate) struct HandoffRuntimeState {
     /// told that the server changed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remote_answers: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wait_for_redraw: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

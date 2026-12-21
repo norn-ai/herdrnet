@@ -1132,6 +1132,7 @@ fn dispatch_to_app(
     timeout_response: Option<(&str, &str)>,
 ) -> String {
     let request_id = request.id.clone();
+    let prompt = matches!(&request.method, Method::AgentPrompt(_));
     let request_active = stream_active.clone();
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     if let Err(err) = api_tx.send(ApiRequestMessage {
@@ -1182,10 +1183,44 @@ fn dispatch_to_app(
             }
             error_response_json(
                 request_id,
-                "server_unavailable",
+                if prompt {
+                    "agent_prompt_failed"
+                } else {
+                    "server_unavailable"
+                },
                 format!("request handling failed: {err}"),
             )
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn unavailable_prompt_was_never_dispatched() {
+    for accepted in [false, true] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ApiRequestMessage>();
+        let worker = if accepted {
+            Some(std::thread::spawn(move || {
+                drop(rx.blocking_recv().unwrap())
+            }))
+        } else {
+            drop(rx);
+            None
+        };
+        let req=serde_json::from_value(serde_json::json!({"id":"ask","method":"agent.prompt","params":{"target":"reviewer","text":"hello"}})).unwrap();
+        let response = dispatch_to_app_with_timeout(req, &tx, None);
+        if let Some(worker) = worker {
+            worker.join().unwrap();
+        }
+        let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(
+            error.error.code,
+            if accepted {
+                "agent_prompt_failed"
+            } else {
+                "server_unavailable"
+            }
+        );
     }
 }
 

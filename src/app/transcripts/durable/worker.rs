@@ -518,6 +518,39 @@ impl Session {
             _ => Err(Failure("invalid_request")),
         }
     }
+    // The hook was waiting when the app accepted it, even if it was
+    // answered before this worker ran. Reconciliation writes the end.
+    fn record_hook(&mut self, id: u64, owner: &Identity) -> Result<()> {
+        let Some((log, a)) = self.active.iter().find(|(_, a)| {
+            let i = &a.identity;
+            !a.lane.closed
+                && i.child == owner.child
+                && i.born == owner.born
+                && i.boot == owner.boot
+                && i.pid == owner.pid
+                && i.start_ticks == owner.start_ticks
+                && i.cli == owner.cli
+                && i.session == owner.session
+                && i.epoch == owner.epoch
+        }) else {
+            return if self.next.is_some() {
+                Err(Failure("checking"))
+            } else {
+                Ok(())
+            };
+        };
+        let key = format!("request-{id}");
+        let p = Ingest {
+            version: 1,
+            log_id: log.clone(),
+            session_id: a.identity.session.clone(),
+            id: key.clone(),
+            turn_id: key,
+            action: JournalAction::RequestOpen,
+            request_id: Some(id),
+        };
+        ingest(&mut self.db, p, &a.identity.session, true).map(|_| ())
+    }
     fn reconcile_requests(&mut self, panes: &Panes) -> Result<()> {
         for (log, event) in self.db.pending()? {
             let request = Ingest {
@@ -862,6 +895,7 @@ pub(in crate::app::transcripts) struct Journal {
     transfer_error: Option<String>,
     notice: Arc<std::sync::OnceLock<&'static str>>,
     panes: Arc<Mutex<Panes>>,
+    reports: Arc<Mutex<std::collections::BTreeMap<u64, Identity>>>,
     tracked: Arc<Mutex<PromptTargets>>,
     status: Arc<Mutex<Value>>,
     scheduled: Arc<AtomicBool>,
@@ -995,6 +1029,7 @@ impl Journal {
         let recovering = expected.is_some() || self.transfer_error.is_some();
         let (tx, rx) = mpsc::sync_channel(64);
         let panes = self.panes.clone();
+        let reports = self.reports.clone();
         let status = self.status.clone();
         let tracked = self.tracked.clone();
         // Set this on the app thread, before a prompt can race worker startup.
@@ -1083,6 +1118,7 @@ impl Journal {
                         continue;
                     }
                 }
+                let batch = reports.lock().unwrap().clone();
                 let Ok(mut snapshot) = panes.lock().map(|v| v.clone()) else {
                     break;
                 };
@@ -1122,6 +1158,11 @@ impl Journal {
                         }
                         job.unavailable(e);
                         continue;
+                    }
+                }
+                for (id, owner) in batch {
+                    if s.record_hook(id, &owner).is_ok() {
+                        reports.lock().unwrap().remove(&id);
                     }
                 }
                 let publish_targets = |s: &Session| {
@@ -1313,6 +1354,39 @@ impl App {
         let pane = &samples[&id.to_string()];
         (pane.status, pane.held)
     }
+    pub(crate) fn journal_hook(
+        &self,
+        terminal: &crate::terminal::TerminalId,
+        id: u64,
+        reported: Option<&str>,
+    ) {
+        let j = &self.transcripts.journal;
+        let panes = self.sample_panes();
+        let Some(pane) = panes.get(&terminal.to_string()) else {
+            return;
+        };
+        if self.journal_tracks(pane.child) == Some(false) {
+            return;
+        }
+        let Some(session) = reported.or(pane.session.as_deref()) else {
+            return;
+        };
+        let Ok(owner) = Identity::capture(pane, session, JournalStart::Process) else {
+            return;
+        };
+        *j.panes.lock().unwrap() = panes;
+        j.reports.lock().unwrap().insert(id, owner);
+        self.poll_journal();
+    }
+    pub(crate) fn export_hook_reports(&self) -> Option<Value> {
+        let batch = self.transcripts.journal.reports.lock().unwrap();
+        (!batch.is_empty()).then(|| json!(*batch))
+    }
+    pub(crate) fn import_hook_reports(&self, batch: Value) -> std::io::Result<()> {
+        *self.transcripts.journal.reports.lock().unwrap() = serde_json::from_value(batch)?;
+        Ok(())
+    }
+
     fn sample_panes(&self) -> Panes {
         self.terminal_runtimes
             .iter()
@@ -1745,6 +1819,10 @@ exit 0"#,
         resumption("bg");
     }
     #[test]
+    fn accepted_hook_uses_only_the_original_process_even_if_already_answered() {
+        resumption("official");
+    }
+    #[test]
     fn permission_before_the_first_foreground_tick_is_not_withdrawn() {
         resumption("request");
     }
@@ -1932,6 +2010,39 @@ exit 0"#,
                 p.session = None;
             }
             poll(&mut s, &p);
+            if mode == "official" {
+                for other in [
+                    Identity {
+                        start_ticks: id.start_ticks + 1,
+                        ..id.clone()
+                    },
+                    Identity {
+                        session: "other".into(),
+                        ..id.clone()
+                    },
+                    Identity {
+                        epoch: id.epoch + 1,
+                        ..id.clone()
+                    },
+                ] {
+                    s.record_hook(4, &other).unwrap();
+                }
+                assert!(s.db.pending().unwrap().is_empty());
+                s.record_hook(5, &id).unwrap();
+                s.record_hook(5, &id).unwrap();
+                assert_eq!(s.db.pending().unwrap().len(), 1);
+                poll(&mut s, &p);
+                assert!(s.db.pending().unwrap().is_empty());
+                let page = s.api(read(&log), &Panes::new()).unwrap();
+                let actions: Vec<_> = page["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|e| e["event"]["action"].as_str())
+                    .collect();
+                assert_eq!(actions, ["request_open", "request_withdraw"], "{page}");
+                return;
+            }
             if mode == "conflict" {
                 for id in [11, 12] {
                     p.waiting.insert(id, Arc::new(AtomicBool::new(true)));
@@ -4085,6 +4196,23 @@ mod recovery_tests {
                 serde_json::from_str(&rx.recv_timeout(Duration::from_secs(3)).unwrap()).unwrap();
             assert_eq!(response["result"]["marked"], false);
             assert_eq!(bytes.try_recv().unwrap().as_ref(), b"/compact");
+            assert_eq!(bytes.try_recv().unwrap().as_ref(), b"\r");
+            app.terminal_runtimes
+                .get(&id)
+                .unwrap()
+                .test_process_pty_bytes("❯ unsent draft".as_bytes());
+            let reply = prompt(&mut app);
+            app.transcripts
+                .journal
+                .fence(Duration::from_secs(5))
+                .unwrap();
+            if let Ok(event) = app.event_rx.try_recv() {
+                app.handle_internal_event(event);
+            }
+            let res: Value =
+                serde_json::from_str(&reply.recv_timeout(Duration::from_secs(3)).unwrap()).unwrap();
+            assert_eq!(res["error"]["code"], "agent_busy", "{res}");
+            assert!(bytes.try_recv().is_err());
             app.transcripts.journal.close();
         }
         child.kill().unwrap();

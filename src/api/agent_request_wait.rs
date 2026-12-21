@@ -16,6 +16,44 @@ use crate::api::server::{
 use crate::api::{ApiRequestMessage, ApiRequestSender};
 use crate::ipc::LocalStream;
 
+// Only the hook connection and the app share this allocation. Keep a
+// duplicate available for SCM_RIGHTS while the connection owns the wait.
+#[cfg(unix)]
+mod sockets {
+    use super::*;
+    use std::{
+        collections::HashMap,
+        os::fd::OwnedFd,
+        sync::{LazyLock, Mutex},
+    };
+    static LIVE: LazyLock<Mutex<HashMap<usize, OwnedFd>>> = LazyLock::new(Mutex::default);
+    pub(crate) struct Registration(Arc<AtomicBool>);
+    impl Registration {
+        pub(crate) fn new(waiting: &Arc<AtomicBool>, fd: OwnedFd) -> Self {
+            LIVE.lock()
+                .unwrap()
+                .insert(Arc::as_ptr(waiting) as usize, fd);
+            Self(waiting.clone())
+        }
+    }
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            LIVE.lock()
+                .unwrap()
+                .remove(&(Arc::as_ptr(&self.0) as usize));
+        }
+    }
+    pub(crate) fn duplicate_hook_socket(waiting: &Arc<AtomicBool>) -> std::io::Result<OwnedFd> {
+        LIVE.lock()
+            .unwrap()
+            .get(&(Arc::as_ptr(waiting) as usize))
+            .ok_or_else(|| std::io::Error::other("missing waiting hook socket"))?
+            .try_clone()
+    }
+}
+#[cfg(unix)]
+pub(crate) use sockets::{duplicate_hook_socket, Registration};
+
 /// Waits for the outcome of a reported agent request. Returns `None` when the
 /// hook disconnected or the server stopped before an outcome was delivered.
 pub(super) fn wait_for_agent_request(
@@ -26,6 +64,12 @@ pub(super) fn wait_for_agent_request(
     running: &Arc<AtomicBool>,
 ) -> std::io::Result<Option<String>> {
     let waiting = Arc::new(AtomicBool::new(true));
+    #[cfg(unix)]
+    let _socket = {
+        use std::os::fd::AsFd;
+        let LocalStream::UdSocket(socket) = &*stream;
+        Registration::new(&waiting, socket.as_fd().try_clone_to_owned()?)
+    };
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     if let Err(err) = api_tx.send(ApiRequestMessage {
         request: Request {
@@ -46,6 +90,11 @@ pub(super) fn wait_for_agent_request(
     loop {
         match response_rx.recv_timeout(CONNECTION_POLL_INTERVAL) {
             Ok(response) => return Ok(Some(response)),
+            Err(RecvTimeoutError::Disconnected)
+                if !waiting.load(std::sync::atomic::Ordering::Acquire) =>
+            {
+                return Ok(None)
+            }
             Err(RecvTimeoutError::Disconnected) => {
                 return Ok(Some(error_response_json(
                     request_id,

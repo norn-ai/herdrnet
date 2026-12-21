@@ -1920,7 +1920,7 @@ fn prompt_ids_follow_native_inputs_across_replay() {
         return;
     }
     let prompt = "ab".repeat(32);
-    let tagged = "[h:0000000001] sample";
+    let tagged = "owner draft [h:malformed] [h:0000000001] sample";
     for cli in ["claude", "agy", "codex"] {
         let mut l = Lab::new(cli);
         assert_eq!(l.db.reserve_prompt(&prompt).unwrap(), "0000000001");

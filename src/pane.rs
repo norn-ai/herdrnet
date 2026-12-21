@@ -778,6 +778,7 @@ fn probe_foreground_process(pid: u32, foreground_pgid: Option<u32>) -> ProcessPr
 
 #[cfg(unix)]
 fn spawn_basic_detection_task(
+    mut wait_for_redraw: bool,
     pane_id: PaneId,
     child_pid: Arc<AtomicU32>,
     terminal: Arc<PaneTerminal>,
@@ -825,6 +826,7 @@ fn spawn_basic_detection_task(
             tokio::select! {
                 _ = tokio::time::sleep(sleep_duration) => {}
                 _ = detect_reset.notified() => {
+                    wait_for_redraw=false;
                     agent_presence = AgentDetectionPresence::from_agent(None);
                     state = AgentState::Unknown;
                     last_visible_idle = false;
@@ -1042,6 +1044,18 @@ fn spawn_basic_detection_task(
                 pending_idle.clear();
                 continue;
             };
+            // A full-screen CLI can defer SIGWINCH while waiting for a
+            // child. Silence on the newly created terminal proves no idle.
+            if wait_for_redraw {
+                if !process_exited && agent.is_some() && content.trim().is_empty() {
+                    if screen_detection.state == AgentState::Idle {
+                        pending_idle.clear();
+                        continue;
+                    }
+                } else if process_exited || !content.trim().is_empty() {
+                    wait_for_redraw = false;
+                }
+            }
             match decide_screen_detection_publish(
                 ScreenDetectionPublishInput {
                     screen_detection,
@@ -2154,6 +2168,7 @@ impl PaneRuntime {
             terminal_id: None,
             remote_answers: false,
             conversation_epoch: None,
+            wait_for_redraw: false,
             agy_proof: None,
         }
     }
@@ -2368,6 +2383,7 @@ impl PaneRuntime {
             terminal_id: _,
             remote_answers: _,
             conversation_epoch: _,
+            wait_for_redraw,
             agy_proof: _,
         } = state;
         let pane_id = PaneId::from_raw(pane_id);
@@ -2494,6 +2510,7 @@ impl PaneRuntime {
 
         let full_lifecycle_authority_active = Arc::new(AtomicBool::new(false));
         let (detect_handle, detect_reset_notify, pending_release) = spawn_basic_detection_task(
+            wait_for_redraw,
             pane_id,
             child_pid.clone(),
             terminal.clone(),

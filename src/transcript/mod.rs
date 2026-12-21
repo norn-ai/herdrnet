@@ -438,15 +438,18 @@ impl Reader {
                 .then(|| first["text"].as_str())
                 .flatten()
         });
-        let token = text
-            .and_then(|s| s.strip_prefix("[h:"))
-            .and_then(|s| s.split_once("] "))
-            .map(|(token, _)| token)
-            .filter(|s| {
-                s.len() == 10
-                    && s.bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            });
+        // A CLI may merge our paste with an invisible draft. Only reserved
+        // tokens resolve to digests in the journal writer.
+        let token = text.and_then(|s| {
+            s.match_indices("[h:").find_map(|(at, _)| {
+                let marker = s.get(at + 3..at + 15)?;
+                let token = marker.strip_suffix("] ")?;
+                token
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    .then_some(token)
+            })
+        });
         self.prompt_ids.resize(self.inputs.len(), None);
         self.prompt_ids.push(token.map(str::to_owned));
         self.inputs.push(native);

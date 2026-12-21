@@ -8,6 +8,38 @@ from scripts import agent_event_sender as sender
 
 
 class Sender(unittest.TestCase):
+    def test_pending_ownership_only_blocks_the_same_log(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = sender.Outbox(Path(d) / "pending", "/synthetic")
+            for n, log in enumerate(["waiting", "waiting", "ready"]):
+                box.put(dict(log_id=log, turn_id="t", id=str(n), session_id="s", action="completed"))
+                path = next(p for p in box.root.glob("*.json") if json.loads(p.read_bytes())["id"] == str(n))
+                os.utime(path, (n + 1, n + 1))
+            attempts = []
+            def send(_, event, timeout):
+                attempts.append(event["id"])
+                if len(attempts) == 1:
+                    return {"error": {"code": "ownership_unverified", "message": "retry"}}
+                return {"result": {"stream": dict(status="saved", seq=len(attempts), log_id=event["log_id"], action="completed")}}
+            with patch.object(sender, "request", side_effect=send):
+                self.assertFalse(box.flush())
+                self.assertEqual(attempts, ["0", "2"])
+                self.assertEqual(len(list(box.root.glob("*.json"))), 2)
+                self.assertTrue(box.flush())
+                self.assertEqual(attempts, ["0", "2", "0", "1"])
+                self.assertFalse(list(box.root.glob("*.quarantine")))
+
+    def test_resume_rechecks_temporary_ownership(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = sender.Outbox(Path(d) / "pending", "/synthetic")
+            box.put(dict(log_id="a", turn_id="t", id="id", session_id="s", action="completed"))
+            pending = {"error": dict(code="ownership_unverified", message="retry")}
+            saved = {"result": {"stream": dict(status="saved", seq=1, log_id="a", action="completed")}}
+            with patch.object(sender, "request", side_effect=[pending, saved]), patch.object(sender.time, "sleep") as delay:
+                self.assertEqual(box.deliver(resume=True), 0)
+                delay.assert_called_once_with(1)
+            self.assertFalse(list(box.root.glob("*.json")))
+
     def test_lost_response_legacy_ok_and_replay(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d) / "pending"

@@ -695,7 +695,7 @@ Codex の終了イベントでは `inputs=[]` と `prompt_ids=[]` になる場�
 
 送信側は明示的に拒否されたイベントを隔離して保持し、後続の送信を続けます。待機操作のリクエスト ID がなければ `invalid_fact` と処置 `rejected` が返ります。旧版の `invalid_request` は応答 ID が一致し処置が正確に `rejected` の場合だけ個別の拒否として扱います。プロトコルエラー、`unsupported_ingest_version`、サービス停止時は受領確認の再試行枠を消費せずキュー全体を停止します。
 
-`agent.ingest` の `ownership_unverified` と `message="retry"` では事実を保留し、セッション識別、最初の読み取り成功または一時停止の解除後に同じ ID で再試行します。セッションの不一致が確定すると `invalid_source` と `message="rejected"` を返します。
+プロセスが生存し、セッション識別、初回検証または一時停止の解除を待つ場合のみ、`agent.ingest` は `{"code":"ownership_unverified","message":"retry"}` を返します。事実の ID は変更しません。送信側は同一ログの後続分を保留し、他のログの配信を続けます。終了したログ（`stream_closed`）、終了したプロセス（`agent_exited`）、永続的な障害（例 `history_conflict`）、異なるセッション（`invalid_source`）は `message="rejected"` になります。`agent.events.open` で所有権が不明な場合も `rejected` です。引き継ぎでは最初の境界確認で `waiting_for_idle` を返します。前景でのアイドル状態の確認を 2 回待ちます。
 
 起動時の `journal_checking` では永続化機能は無効です。ディレクトリがない場合の `journal_not_open` では最初の `agent.events.open` が可能です。既存のディレクトリにデータベースがなければ `journal_missing` を返します。50 ミリ秒以内の解放確認は `journal.release=confirmed`、要求がキューで処理待ちの場合は `pending` です。後者で記録がなくても排他ロック取得と ID 照合に成功すれば `journal.transfer=recovered` となり、手動対応は不要です。解放失敗は `failed`、通知の欠落は `unknown` です。
 

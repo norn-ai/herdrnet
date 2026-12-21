@@ -458,7 +458,20 @@ fn recovery(reason: &str) -> &'static str {
 }
 fn reconcile_result(result: Result<Value>) -> Result<()> {
     match result {
-        Ok(_) | Err(Failure("source_conflict" | "journal_gap" | "ownership_unverified")) => Ok(()),
+        Ok(_)
+        | Err(Failure(
+            "source_conflict"
+            | "journal_gap"
+            | "pending_ownership"
+            | "ownership_unverified"
+            | "stream_closed"
+            | "agent_exited"
+            | "stream_fault"
+            | "history_conflict"
+            | "source_changed"
+            | "file_truncated"
+            | "binding_changed",
+        )) => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -700,10 +713,29 @@ impl Session {
                 if !i.session.is_empty() && p.session_id != i.session {
                     return Err(Failure("invalid_source"));
                 }
+                if active.lane.closed {
+                    return Err(Failure("stream_closed"));
+                }
+                if let Some(reason) = active
+                    .error
+                    .filter(|reason| recovery(reason) == "new_binding")
+                {
+                    return Err(Failure(if reason == "source_conflict" {
+                        "stream_fault"
+                    } else {
+                        reason
+                    }));
+                }
+                if boot()? != i.boot
+                    || platform::journal_process(i.pid, i.start_ticks).map_err(Failure)?
+                        == platform::JournalProcess::Gone
+                {
+                    return Err(Failure("agent_exited"));
+                }
                 if i.session.is_empty()
                     || (i.fresh.is_some() && (active.lane.rev == 0 || active.error.is_some()))
                 {
-                    return Err(Failure("ownership_unverified"));
+                    return Err(Failure("pending_ownership"));
                 }
                 let waiting = panes
                     .values()
@@ -1042,15 +1074,12 @@ pub(in crate::app::transcripts) struct Journal {
 fn respond(tx: Reply, id: String, result: Result<Value>) {
     let response = match result {
         Ok(stream) => encode_success(id, ResponseResult::AgentEvents { stream }),
+        Err(Failure("pending_ownership")) => encode_error(id, "ownership_unverified", "retry"),
         Err(Failure(reason)) => encode_error(
             id,
             reason,
             match reason {
-                "writer_busy"
-                | "retry_storage"
-                | "journal_busy"
-                | "checkpoint_changed"
-                | "ownership_unverified" => "retry",
+                "writer_busy" | "retry_storage" | "journal_busy" | "checkpoint_changed" => "retry",
                 "source_conflict" => "review",
                 "unknown_log" => "register",
                 "writer_lock_stalled"
@@ -4235,15 +4264,88 @@ mod recovery_tests {
         j.close();
     }
 
+    fn live_identity() -> Value {
+        let mut v = identity();
+        let pid = std::process::id();
+        v["pid"] = json!(pid);
+        v["start_ticks"] = json!(platform::journal_birth(pid).unwrap());
+        v["boot"] = json!(boot().unwrap());
+        v
+    }
+    #[test]
+    fn only_recoverable_ingest_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::open(&dir.path().join("db")).unwrap();
+        let rpc = |s: &mut Session, method: Method| {
+            let (tx, rx) = mpsc::channel();
+            respond(tx, "call".into(), s.api(method, &Panes::new()));
+            serde_json::from_str::<Value>(&rx.recv().unwrap()).unwrap()["error"].clone()
+        };
+        for (case, reason) in [
+            ("gone", "agent_exited"),
+            ("closed", "stream_closed"),
+            ("fault", "history_conflict"),
+        ] {
+            let mut identity = if case == "gone" {
+                identity()
+            } else {
+                live_identity()
+            };
+            identity["session"] = json!("");
+            let log = s.db.register(case, "r", &identity).unwrap()["log_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            if case == "fault" {
+                s.db.mark_gap(&log, reason).unwrap();
+            }
+            if case == "closed" {
+                s.api(
+                    Method::AgentJournalClose(crate::api::schema::JournalClose {
+                        log_id: log.clone(),
+                        instance: case.into(),
+                    }),
+                    &Panes::new(),
+                )
+                .unwrap();
+            }
+            let method = Method::AgentIngest(Ingest {
+                log_id: log,
+                session_id: "main".into(),
+                turn_id: "t".into(),
+                id: "id".into(),
+                version: 1,
+                action: JournalAction::Completed,
+                request_id: None,
+            });
+            assert_eq!(
+                rpc(&mut s, method),
+                json!({"code":reason,"message":"rejected"}),
+                "{case}"
+            );
+        }
+        let method = Method::AgentJournalOpen(crate::api::schema::JournalOpen {
+            target: "missing".into(),
+            reader: "r".into(),
+            instance: "missing".into(),
+            session_id: None,
+            start: JournalStart::Process,
+        });
+        assert_eq!(
+            rpc(&mut s, method),
+            json!({"code":"ownership_unverified","message":"rejected"})
+        );
+    }
+
     #[test]
     fn pending_ownership_retries_until_a_verified_scan() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Session::open(&dir.path().join("db")).unwrap();
-        let log = s.db.register("instance", "r", &identity()).unwrap()["log_id"]
+        let log = s.db.register("instance", "r", &live_identity()).unwrap()["log_id"]
             .as_str()
             .unwrap()
             .to_string();
-        s.load(&log, identity()).unwrap();
+        s.load(&log, live_identity()).unwrap();
         let fact = |session: &str| {
             Method::AgentIngest(Ingest {
                 version: 1,
@@ -4303,7 +4405,7 @@ mod recovery_tests {
         let mut session = Session::open(&root).unwrap();
         let log = session
             .db
-            .register("instance", "reader", &identity())
+            .register("instance", "reader", &live_identity())
             .unwrap()["log_id"]
             .as_str()
             .unwrap()
@@ -4373,7 +4475,7 @@ assert not list(box.root.glob("*.json"))
             }
             let result = session.api(req.method, &Panes::new());
             if count == 1 {
-                assert_eq!(result, Err(Failure("ownership_unverified")));
+                assert_eq!(result, Err(Failure("pending_ownership")));
                 session.active.get_mut(&log).unwrap().identity.session = "main".into();
             }
             if count == 0 {
@@ -4580,10 +4682,16 @@ assert not list(box.root.glob("*.json"))
                 request_id: None,
             })
         };
-        assert_eq!(session.api(replay(), &Panes::new()).unwrap()["seq"], 2);
+        assert_eq!(
+            session.api(replay(), &Panes::new()),
+            Err(Failure("stream_closed"))
+        );
         session.poll(&Panes::new());
         assert!(session.active.is_empty());
-        assert_eq!(session.api(replay(), &Panes::new()).unwrap()["seq"], 2);
+        assert_eq!(
+            session.api(replay(), &Panes::new()),
+            Err(Failure("stream_closed"))
+        );
         fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]

@@ -691,7 +691,7 @@ Codex 的结束事件可以带 `inputs=[]` 和 `prompt_ids=[]`。主动关闭后
 
 发送器隔离并保留明确拒绝的单条事实，继续发送后续事实。等待操作缺失请求 ID 时返回 `invalid_fact`，处置为 `rejected`。旧版日志返回 `invalid_request` 时，只有响应 ID 匹配请求且处置恰为 `rejected` 才按单条拒绝处理。协议错误、`unsupported_ingest_version` 和服务不可用会暂停整个队列，不消耗回执重试额度。
 
-`agent.ingest` 返回 `ownership_unverified` 且 `message="retry"` 时，事实保留在待发队列，等待识别会话、首次扫描成功或流恢复，再使用相同事实 ID 重试。已确认会话不匹配时返回 `invalid_source` 和 `message="rejected"`。
+仅当进程仍存活，正在等待会话识别、首次扫描验证或暂时性暂停解除时，`agent.ingest` 才返回 `{"code":"ownership_unverified","message":"retry"}`。请保留原事实 ID。发送端暂缓同一日志的后续事实，继续投递其他日志。已关流（`stream_closed`）、进程已退出（`agent_exited`）、永久故障（如 `history_conflict`）或会话不符（`invalid_source`）返回 `message="rejected"`。`agent.events.open` 无法核实归属时也返回 `rejected`。接管时初次边界检查已返回 `waiting_for_idle`，仍需等待两次核实前台空闲。
 
 启动时 `journal_checking` 期间持久化能力为 false。没有日志目录时报告 `journal_not_open`，可以首次调用 `agent.events.open`。目录存在却缺库时报告 `journal_missing`。50 毫秒内确认释放时报告 `journal.release=confirmed`，已排队仍在等待时为 `pending`。后者即使未留下释放标记，接手方独占重开并核对身份后也会报告 `journal.transfer=recovered`，无需人工处置。释放失败或通知丢失分别为 `failed` 或 `unknown`。
 

@@ -211,8 +211,12 @@ class Outbox:
                             return 0
                     # A concurrently enqueued fact is new work, not a retry.
                     continue
+                # Ownership retries consume the same three-attempt resume
+                # budget as storage retries. Hooks never sleep.
+                if resume and failures < 2 and any(isinstance(item, tuple) for item in deferred):
+                    deferred.clear()
                 if deferred:
-                    # A malformed receipt concerns only one operation. Finish
+                    # A deferred receipt concerns one operation or log. Finish
                     # concurrent publications before releasing the sender lock.
                     with self.publishing():
                         if any(path not in deferred for path in self.root.glob("*.json")):
@@ -257,6 +261,12 @@ class Outbox:
             except (OSError, ValueError, RecursionError):
                 invalid.add(path)
                 continue
+            # Keep a deferred log ordered across concurrent publications in
+            # this delivery pass. Other streams can still make progress.
+            ownership = ("ownership", event["log_id"])
+            if ownership in deferred:
+                deferred.add(path)
+                continue
             try:
                 response = request(self.address, dict(event, version=1), timeout)
             except (ValueError, RecursionError):
@@ -271,6 +281,9 @@ class Outbox:
             if "error" in response:
                 error = response["error"]
                 disposition = error.get("message") if isinstance(error, dict) else None
+                if disposition == "retry" and error.get("code") == "ownership_unverified":
+                    deferred.update((ownership, path))
+                    continue
                 if disposition in ("retry", "unavailable"):
                     deferred.clear()
                     return False

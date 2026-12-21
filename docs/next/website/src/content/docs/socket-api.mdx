@@ -1029,11 +1029,13 @@ Only bytes verified while the original process was alive can publish events. A s
 
 A stopped agent pauses with `agent_suspended` across restart and handoff. Foreground and background execution resume the same stream after process, session and file verification. A matching permission request can arrive before the next foreground poll. Reuse the original `instance` and reader.
 
-Until the first sample, an open stream returns `paused="not_sampled"` and `recovery="retry"`. Withhold input. The read page is authoritative. Info can lag by one sample, including for `source_conflict`. An unfinished trailing line at exit conservatively reports a gap.
+Until the first sample, an open stream returns `paused="not_sampled"` and `recovery="retry"`. Withhold input. The read page is authoritative. Info can lag by one sample, including for `source_conflict`.
 
 Codex can close a turn with `inputs=[]` and `prompt_ids=[]`. After detach, a replacement stream omits inputs already terminated in the old log, even when it replays their native records.
 
 For a foreground durable `start=process` stream, `paused="awaiting_records"` with no file yet, an empty file or a fully consumed idle prefix returns `recovery="next_turn"`. A Claude startup prefix can likewise show `awaiting_metadata` or `awaiting_metadata_timeout` with `next_turn`. Submit the first prompt once. A partial record, an ownership check or a suspended job still requires waiting. This does not override takeover admission.
+
+In particular, a missing Codex rollout can require the first prompt. This durable recovery policy differs from the live `agent.events.read` interface, which returns `retry` for `awaiting_records`.
 
 `agent.events` returns `result.stream.recovery` next to `paused`. The same fields appear in `journal.streams[]`. `null` means no pause. `next_turn` allows a clean input to end isolation, `retry` means wait for another sample and `new_binding` requires rebinding or manual review. Normal prompt checks still apply. During `handoff_interrupted` or `release_unconfirmed`, use each stream’s boolean `continuity_verified`. A live stream becomes readable independently after successful ownership and checkpoint verification. A gap still requires review. Once all loaded streams pass and loading is complete, `journal.transfer` becomes `recovered`. Always consume terminal events, even on a paused page.
 

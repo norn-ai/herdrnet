@@ -1397,3 +1397,13 @@ An isolated Linux test binary selected one change per process. All 48 controls p
 | SR46 | Drop verified Claude cancellation | `status_sampled_idle_requests_system_and_interrupts` |
 | SR47 | Consume the task notification without opening a turn | `status_continuation_survives_replay_and_closes_in_order` |
 | SR48 | Admit historical interruptions as format evidence | `historical_claude_rows_require_uuid_and_all_exclusions` |
+### Stream isolation
+
+Each pre-fix control failed with the listed behavior and passed after correction.
+
+| ID | Behavior removed | Detecting test |
+| --- | --- | --- |
+| IS1 | Overlay the sampled pause on pages without a stored fault | `read_reports_the_last_sample_even_without_events` |
+| IS2 | Preserve the pause during a deferred writer check | `deferred_checks_keep_the_last_pause` |
+| IS3 | Keep request errors out of journal capability state | `a_broken_receipt_does_not_disable_other_logs` |
+| IS4 | Terminate a Codex turn before dropping its isolated inputs | `codex_isolation_terminates_the_open_turn_only_once` |

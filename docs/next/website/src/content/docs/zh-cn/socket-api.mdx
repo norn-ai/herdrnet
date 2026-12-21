@@ -657,6 +657,8 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 进程退出时，持久日志只读取原进程存活期间已核验的文件前缀。同一文件后续追加的内容也可能来自后继进程。若尾部被排除，退出事件会带有 `tail_excluded=true`、`drain_complete=false` 和 `gap_from_byte`，回放页也会标明相同的缺口位置。请从该字节开始核对。前台进程挂起时，日志以 `agent_suspended` 暂停。进程回到前台后，核验进程、会话和文件归属，再继续读取原日志。
 
+`agent.events` 即使返回空页，也包含 `result.stream.paused`。它是字符串或 `null`，与 `journal.streams[].paused` 使用同一次采样，包括 `waiting_for_clean_turn`、`invalid_record`、`oversized_record` 和 `session_mismatch`。单次请求的 `journal_gap` 或 `source_conflict` 不会设置全局 `journal.error`。持久流中的 Codex 轮次被隔离时，只发一次 `turn.ended`，带 `reason="unconfirmed"`、`evidence="isolated"` 和该轮的 `inputs`。尚无会话记录读取器时退出，`source_id=["exit",session]`，事件没有 `session_id`，带 `drain_complete=false` 和 `gap_from_byte`。
+
 `super_journal_requires_review` 表示需要人工核对，并会重置写锁持续争用计时。轮询和请求共用打开退避期限。数据库和回滚日志未变时，工作线程复用拒绝结果，不打开外部 super-journal。修复后会自动轮询重试。
 
 发送器隔离并保留明确拒绝的单条事实，继续发送后续事实。等待操作缺失请求 ID 时返回 `invalid_fact`，处置为 `rejected`。旧版日志返回 `invalid_request` 时，只有响应 ID 匹配请求且处置恰为 `rejected` 才按单条拒绝处理。协议错误、`unsupported_ingest_version` 和服务不可用会暂停整个队列，不消耗回执重试额度。
@@ -696,7 +698,9 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 第 2 代持久日志可用时，交互式 Claude 和 agy 声明 `complete="status"`、`final="turn.ended.final"`、`continuation="turn.started.continues_turn_id"`、`background="turn.ended.background_pending"` 和 `end_reasons=["completed","cancelled","unconfirmed"]`，省略 `complete_paused`。已核验的正文立即作为进展发布。
 
-`evidence="status_idle"` 要求两次采样的空闲状态、会话、轮次和已验证的文件末尾一致。待答请求、半行、未读字节或读取失败会阻止确认。Claude 核对 `end_turn` 和同一记录链上允许结束的 Stop 摘要。agy 使用官方 Stop 核对无工具调用的回答，包括带截断标记的回答。后台工作本身不阻止结算。`background_pending` 为真时，后面可能还有工作。结算后由系统触发的续写有独立的 `turn.started`、回复和 `turn.ended`，输入为 `inputs=[]`，首尾事件用 `continues_turn_id` 引用原轮。
+`evidence="status_idle"` 要求两次采样的空闲状态、会话、轮次和已验证的文件末尾一致。待答请求、半行、未读字节或读取失败会阻止确认。Claude 核对 `end_turn` 和同一记录链上允许结束的 Stop 摘要。agy 使用官方 Stop 核对无工具调用的回答，包括带截断标记的回答。后台工作本身不阻止结算。`background_pending` 为真时，后面可能还有工作。续写轮以 `inputs=[]` 开始，`turn.started` 和 `turn.ended` 通过 `continues_turn_id` 引用原轮。Claude 在出现完成或取消证据前收到的排队输入、agy 在工具步骤中收到的输入可并入续写轮。后续回复带同一 `turn_id` 和已并入的输入，例如 `inputs=["joined"]`。轮末结算这些输入。
+
+`exited` 终止该进程全部未结算输入。可选的 `inputs` 仅涵盖 Claude 或 agy 尚未结束的轮次。Codex 退出或 `turn_id=null` 时，即使没有列表，也要按进程核对全部未结算输入。
 
 Claude 在确认完成前写入的排队输入并入当前轮，确认完成后写入的另起一轮。新一轮可以用 `evidence="next_input"` 结束上一轮。中断记录或模型取消步骤可证明取消。无法证明完成或取消时，上一轮以 `unconfirmed` 结束。隔离记录时也会用 `evidence="isolated"` 结束未决轮次。`cancelled` 和 `unconfirmed` 的 `final` 均为 null。Claude 或 agy 进程退出时，若仍有未结算的轮次，日志会在已验证的回复之后发布一次 `exited`，终止其 `turn_id` 对应的全部未决 `inputs`。
 

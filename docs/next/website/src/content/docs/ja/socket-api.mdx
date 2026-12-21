@@ -661,6 +661,8 @@ Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世�
 
 プロセスが終了すると、永続ログは元のプロセスの生存中に検証した範囲だけを読み取ります。同じファイルへの追記でも後続プロセスが書いた可能性があります。末尾を除外した場合、終了イベントに `tail_excluded=true`、`drain_complete=false`、`gap_from_byte` が付き、再生ページにも同じ欠落位置が示されます。そのバイト位置から照合してください。フォアグラウンドのエージェントが停止すると `agent_suspended` で一時停止します。フォアグラウンドに戻るとプロセス、セッション、ファイルの所有関係を検証して同じログの読み取りを再開します。
 
+`agent.events` は空のページでも `result.stream.paused` を返します。この文字列または `null` は `journal.streams[].paused` と同じ観測値で、`waiting_for_clean_turn`、`invalid_record`、`oversized_record`、`session_mismatch` も含みます。個別の要求の `journal_gap` や `source_conflict` は全体の `journal.error` に反映されません。永続ログで Codex の進行中のターンを隔離すると、`reason="unconfirmed"`、`evidence="isolated"` とその `inputs` を持つ `turn.ended` が一度だけ発行されます。読み取り開始前の終了は `source_id=["exit",session]` で、イベントに `session_id` はなく、`drain_complete=false` と `gap_from_byte` を含みます。
+
 `super_journal_requires_review` は手動確認が必要なことを示し、書き込みロックの連続競合時間をリセットします。ポーリングとリクエストは同じ再試行間隔を使います。データベースとロールバックジャーナルに変更がなければ拒否結果を再利用し、外部の super-journal は開きません。修復後は自動的に再試行します。
 
 送信側は明示的に拒否されたイベントを隔離して保持し、後続の送信を続けます。待機操作のリクエスト ID がなければ `invalid_fact` と処置 `rejected` が返ります。旧版の `invalid_request` は応答 ID が一致し処置が正確に `rejected` の場合だけ個別の拒否として扱います。プロトコルエラー、`unsupported_ingest_version`、サービス停止時は受領確認の再試行枠を消費せずキュー全体を停止します。
@@ -700,7 +702,9 @@ Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世�
 
 第 2 世代の永続ログが利用可能な場合、対話モードの Claude と agy は `complete="status"`、`final="turn.ended.final"`、`continuation="turn.started.continues_turn_id"`、`background="turn.ended.background_pending"`、`end_reasons=["completed","cancelled","unconfirmed"]` を宣言し、`complete_paused` を省略します。検証済みの本文はすぐに進捗として配信します。
 
-`evidence="status_idle"` には、待機状態、セッション、ターン、検証済みのファイル末尾が 2 回の観測で一致する必要があります。応答待ち、未完の行、未読データ、読み取りエラーがあれば確定を保留します。Claude は `end_turn` と同じ記録チェーン上で終了を許可する Stop の概要を照合します。agy は切り詰めの印がある場合も、ツール呼び出しのない応答を公式の Stop と照合します。バックグラウンド処理だけでは確定を保留しません。`background_pending` が真なら後続処理があり得ます。確定後にシステムが開始する継続ターンには独自の `turn.started`、応答、`turn.ended` があります。`inputs=[]` で、開始と終了の両方に元のターンを指す `continues_turn_id` が付きます。
+`evidence="status_idle"` には、待機状態、セッション、ターン、検証済みのファイル末尾が 2 回の観測で一致する必要があります。応答待ち、未完の行、未読データ、読み取りエラーがあれば確定を保留します。Claude は `end_turn` と同じ記録チェーン上で終了を許可する Stop の概要を照合します。agy は切り詰めの印がある場合も、ツール呼び出しのない応答を公式の Stop と照合します。バックグラウンド処理だけでは確定を保留しません。`background_pending` が真なら後続処理があり得ます。継続ターンは `inputs=[]` で始まり、`turn.started` と `turn.ended` は `continues_turn_id` で元のターンを参照します。Claude の完了またはキャンセルの証拠が得られる前のキュー入力や、agy のツール実行中の入力は継続ターンに加わることがあります。以降の応答は同じ `turn_id` と追加の入力（例 `inputs=["joined"]`）を持ち、終了時にそれらが確定します。
+
+`exited` はプロセスの未確定入力をすべて終了させます。省略可能な `inputs` は Claude または agy の進行中のターンだけを対象とします。Codex または `turn_id=null` の場合、リストがなくてもプロセス単位で全未確定入力を照合してください。
 
 Claude のキュー入力は完了確認前に記録されると同じターンに加わり、確認後なら新しいターンを開始します。新しいターンは `evidence="next_input"` で前のターンを終了できます。中断記録またはモデルのキャンセル済みステップがキャンセルの証拠になります。完了もキャンセルも確認できない場合は `unconfirmed` で終了します。記録の隔離時も `evidence="isolated"` で未確定のターンを終了します。`cancelled` と `unconfirmed` の `final` は null です。Claude または agy のプロセス終了時に未確定のターンがあれば、検証済みの応答の後に `exited` が一度だけ配信され、該当する `turn_id` の未確定の `inputs` がすべて終了します。
 

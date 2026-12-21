@@ -240,6 +240,13 @@ impl Reader {
             self.continuation = Default::default();
         }
         self.continued();
+        if self.cli == "codex" && self.decisions.is_some() && self.turn.is_some() {
+            self.publish(
+                json!({"type":"turn.ended","source":"codex","turn_id":self.turn,
+                "inputs":self.inputs,"reason":"unconfirmed","evidence":"isolated",
+                "offset":self.offset,"observed_at_ms":now_unix_ms()}),
+            );
+        }
         self.isolating = true;
         self.pending = None;
         self.end = None;
@@ -298,6 +305,10 @@ impl Reader {
                     && self.cli == "agy"
                     && self.turn.is_none()
                     && self.continuation.previous.is_some())
+                || (self.decisions.is_some()
+                    && self.cli == "codex"
+                    && self.pending.is_some()
+                    && !self.gaps.is_empty())
             {
                 2
             } else {

@@ -602,6 +602,7 @@ fn respond(tx: Reply, id: String, result: Result<Value>) {
                 | "journal_changed"
                 | "journal_gap"
                 | "unsafe_journal"
+                | "super_journal_requires_review"
                 | "sequence_exhausted" => "unavailable",
                 _ => "rejected",
             },
@@ -803,6 +804,15 @@ impl Journal {
                             }
                             session = Some(s);
                             active.store(true, Ordering::Release);
+                        }
+                        Err(e @ Failure("super_journal_requires_review")) => {
+                            // Resume on demand after repair, without polling an external file.
+                            active.store(false, Ordering::Release);
+                            if let Ok(mut state) = status.lock() {
+                                *state = json!({"error":e.0,"action_required":true});
+                            }
+                            job.unavailable(e);
+                            continue;
                         }
                         Err(e) => {
                             let (e, info) = retry.failure(e, recovering, now());
@@ -1580,6 +1590,44 @@ mod transfer {
 mod fault_tests {
     use super::*;
     #[test]
+    fn super_journal_suspends_polling_until_manual_repair() {
+        use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("agent-events");
+        let id = Store::open(&root).unwrap().id().unwrap();
+        let path = root.join("events.db-journal");
+        let mut file = fs::File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        // Even an alias of the virtual WAL path must not be treated as absent.
+        let name = b"/herdr-preview.db-wal";
+        let mut log = vec![1; 512];
+        log.extend(name);
+        log.extend((name.len() as u32).to_be_bytes());
+        log.extend(name.iter().map(|&b| b as u32).sum::<u32>().to_be_bytes());
+        log.extend([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+        file.write_all(&log).unwrap();
+        drop(file);
+        let mut j = Journal::default();
+        j.start(root);
+        assert_eq!(
+            j.fence(Duration::from_secs(5)),
+            Err(Failure("super_journal_requires_review"))
+        );
+        assert!(!j.active.load(Ordering::Acquire));
+        assert_eq!(j.info()["action_required"], true);
+        assert!(j.info()["retry_delay_ms"].is_null());
+        assert_eq!(fs::read(&path).unwrap(), log);
+        fs::remove_file(path).unwrap();
+        assert_eq!(j.fence(Duration::from_secs(5)), Ok(Some(id)));
+        assert!(j.active.load(Ordering::Acquire));
+        j.close();
+    }
+
+    #[test]
     fn preview_failure_throttles_ticks_calls_and_fences() {
         use std::{fs, process::Command};
         const CHILD: &str = "HERDR_TEST_RETRY_SPILL";
@@ -1990,6 +2038,7 @@ mod fault_tests {
             ("journal_changed", "unavailable"),
             ("journal_gap", "unavailable"),
             ("unsafe_journal", "unavailable"),
+            ("super_journal_requires_review", "unavailable"),
             ("invalid_source", "rejected"),
         ] {
             let (tx, rx) = mpsc::channel();

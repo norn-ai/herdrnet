@@ -18,6 +18,8 @@ struct View {
     length: u64,
     original: u64,
     journal_len: u64,
+    replaying: bool,
+    super_journal: bool,
     last_read: Option<(u64, usize)>,
     page_size: u64,
     // Each journal page can retain only a prefix after a partial truncate.
@@ -33,6 +35,8 @@ impl View {
             length,
             original: length,
             journal_len: journal.metadata()?.len(),
+            replaying: false,
+            super_journal: false,
             last_read: None,
             page_size: 512,
             pages: HashMap::new(),
@@ -174,6 +178,8 @@ pub(super) fn validate(main: &File, journal: &File, expected: Option<&str>) -> R
     // Some VFS callbacks have no error channel, or an error SQLite may ignore.
     if PANICKED.get() {
         Err(Failure("retry_storage"))
+    } else if VIEW.with(|v| v.borrow().as_ref().is_some_and(|v| v.super_journal)) {
+        Err(Failure("super_journal_requires_review"))
     } else {
         result
     }
@@ -261,7 +267,8 @@ unsafe extern "C" fn open(
         if !(journal || name == DB && flags & SQLITE_OPEN_MAIN_DB != 0) {
             return SQLITE_CANTOPEN;
         }
-        with_view(|_| {
+        with_view(|v| {
+            v.replaying = journal && flags & SQLITE_OPEN_READWRITE != 0;
             unsafe {
                 if !out.is_null() {
                     *out = flags;
@@ -279,6 +286,13 @@ unsafe extern "C" fn access(_: Vfs, name: *const c_char, _: i32, out: *mut i32) 
     callback(SQLITE_IOERR_ACCESS, || {
         let name = unsafe { CStr::from_ptr(name) };
         with_view(|v| {
+            // During hot playback SQLite checks a super-journal by name.
+            // Its presence changes the commit decision. Never follow a path
+            // from the journal, even if it aliases one of our virtual names.
+            if v.replaying {
+                v.super_journal = true;
+                return SQLITE_IOERR_ACCESS;
+            }
             let exists = if name == JOURNAL {
                 v.journal_len > 0
             } else if name == DB {
@@ -299,6 +313,7 @@ unsafe extern "C" fn delete(_: Vfs, name: *const c_char, _: i32) -> i32 {
             return SQLITE_IOERR_DELETE;
         }
         with_view(|v| {
+            v.replaying = false;
             v.journal_len = 0;
             SQLITE_OK
         })
@@ -580,6 +595,56 @@ mod tests {
     }
 
     #[test]
+    fn super_journal_needs_review_before_real_recovery() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("case.db");
+        let log = dir.path().join("case.db-journal");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch("PRAGMA page_size=1024; PRAGMA user_version=1;")
+            .unwrap();
+        let old = fs::read(&db).unwrap();
+        c.execute_batch("PRAGMA user_version=2;").unwrap();
+        drop(c);
+        let dirty = fs::read(&db).unwrap();
+        let parent = dir.path().join("super");
+        for exists in [false, true] {
+            if exists {
+                let mut child = log.as_os_str().as_encoded_bytes().to_vec();
+                child.push(0);
+                fs::write(&parent, child).unwrap();
+            }
+            let name = parent.as_os_str().as_encoded_bytes();
+            let mut journal = hot(1024, 1, &[(1, &old)]);
+            journal.extend((0x40000000u32 / 1024 + 1).to_be_bytes());
+            journal.extend(name);
+            journal.extend((name.len() as u32).to_be_bytes());
+            journal.extend(
+                name.iter()
+                    .map(|&b| b as i8 as i32)
+                    .sum::<i32>()
+                    .to_be_bytes(),
+            );
+            journal.extend(MAGIC);
+            fs::write(&log, &journal).unwrap();
+            assert_eq!(
+                validate(&File::open(&db).unwrap(), &File::open(&log).unwrap(), None),
+                Err(Failure("super_journal_requires_review"))
+            );
+            assert!(fs::read(&log).unwrap() == journal && fs::read(&db).unwrap() == dirty);
+            Connection::open(&db)
+                .unwrap()
+                .execute_batch("SELECT * FROM sqlite_schema;")
+                .unwrap();
+            assert!(!log.exists());
+            assert_eq!(
+                fs::read(&db).unwrap(),
+                if exists { old.clone() } else { dirty.clone() }
+            );
+        }
+    }
+
+    #[test]
     fn playback_requires_exact_journal_bytes_and_complete_pages() {
         let main = tempfile::tempfile().unwrap();
         let journal = tempfile::tempfile().unwrap();
@@ -662,7 +727,7 @@ mod tests {
                                 null,
                                 JOURNAL.as_ptr(),
                                 h,
-                                SQLITE_OPEN_MAIN_JOURNAL,
+                                SQLITE_OPEN_MAIN_JOURNAL | SQLITE_OPEN_READWRITE,
                                 ptr::null_mut()
                             ),
                             SQLITE_OK

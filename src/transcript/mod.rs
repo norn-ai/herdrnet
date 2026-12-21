@@ -215,6 +215,13 @@ impl Reader {
             self.issues.last_reason = Some(reason);
             self.issues.offset = self.offset;
         }
+        if self.cli == "codex" && self.decisions.is_some() && self.turn.is_some() {
+            self.publish(
+                json!({"type":"turn.ended","source":"codex","turn_id":self.turn,
+                "inputs":self.inputs,"reason":"unconfirmed","evidence":"isolated",
+                "offset":self.offset,"observed_at_ms":now_unix_ms()}),
+            );
+        }
         self.isolating = true;
         self.pending = None;
         self.end = None;
@@ -265,7 +272,16 @@ impl Reader {
         loop {
             // Finishing a turn may emit a final and its end together. Leave
             // the next complete record in the file until both slots exist.
-            let slots = if self.end.is_some() { 2 } else { 1 };
+            let slots = if self.end.is_some()
+                || (self.decisions.is_some()
+                    && self.cli == "codex"
+                    && self.pending.is_some()
+                    && !self.gaps.is_empty())
+            {
+                2
+            } else {
+                1
+            };
             if !self.draining && self.events.len() + slots > MAX_EVENTS {
                 self.backpressured = true;
                 return Ok(());

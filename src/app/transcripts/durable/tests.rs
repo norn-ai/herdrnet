@@ -2,6 +2,32 @@ use super::*;
 use crate::transcript::tests::{candidate_rows, lines};
 use std::{fs, io::Write, os::unix::fs::MetadataExt};
 
+#[test]
+fn codex_isolation_terminates_the_open_turn_only_once() {
+    use crate::transcript::tests::{codex, message, start};
+    for trigger in ["bad_phase", "next", "gap"] {
+        let mut rows = codex();
+        let mut r = Reader::new("codex", "main", 0);
+        r.decisions = Some(Vec::new());
+        r.poll(std::io::Cursor::new(lines(&rows)), false, false);
+        match trigger {
+            "bad_phase" => rows.push(message("one", "id", "hidden", "private")),
+            "next" => rows.extend(start("two")),
+            _ => r.resume_after_conflict(r.offset, r.offset),
+        }
+        for _ in 0..2 {
+            r.poll(std::io::Cursor::new(lines(&rows)), false, false);
+        }
+        assert_eq!(r.events.len(), 1, "{trigger}");
+        let e = &r.events[0];
+        assert_eq!(e["type"], "turn.ended");
+        assert_eq!(e["reason"], "unconfirmed");
+        assert_eq!(e["evidence"], "isolated");
+        assert_eq!(e["turn_id"], "one");
+        assert_eq!(e["inputs"], json!(["input-one"]));
+    }
+}
+
 fn fixture() -> (std::path::PathBuf, Store, String) {
     let path = std::env::temp_dir().join(generation());
     let mut db = Store::open(&path).unwrap();
@@ -461,6 +487,31 @@ fn durable_exit_rechecks_stale_writers_and_preserves_the_verified_half_line() {
     }
 }
 
+#[test]
+fn deferred_checks_keep_the_last_pause() {
+    let (root, mut db, log) = fixture();
+    let path = root.join("bad");
+    fs::write(&path, b"not-json\n").unwrap();
+    let f = fs::File::open(path).unwrap();
+    let owner = synthetic_owner(&f);
+    let sweep = Sweep::new(Instant::now());
+    let mut lane = Lane::default();
+    for _ in 0..2 {
+        assert_eq!(
+            lane.page(
+                &mut db,
+                &log,
+                &binding("codex"),
+                (owner, f.try_clone().unwrap(), f.metadata().unwrap().len()),
+                true,
+                false,
+                &sweep
+            ),
+            Err(Failure("invalid_record"))
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
 #[test]
 fn deferred_growth_never_commits_and_reopen_retains_a_verified_codex_answer() {
     use crate::transcript::tests::{codex, message};

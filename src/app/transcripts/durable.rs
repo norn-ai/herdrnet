@@ -166,7 +166,10 @@ impl Lane {
         self.scan
             .read_verified(b, owner, (file, end), held, false, sweep);
         if self.scan.deferred {
-            return Ok(());
+            return self
+                .scan
+                .error
+                .map_or(Ok(()), |reason| Err(Failure(reason)));
         }
         let reason = self.scan.error;
         if let Some(reader) = self.scan.reader.as_ref() {

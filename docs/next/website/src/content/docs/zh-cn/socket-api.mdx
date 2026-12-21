@@ -657,6 +657,8 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 进程退出时，持久日志只读取原进程存活期间已核验的文件前缀。同一文件后续追加的内容也可能来自后继进程。若尾部被排除，退出事件会带有 `tail_excluded=true`、`drain_complete=false` 和 `gap_from_byte`，回放页也会标明相同的缺口位置。请从该字节开始核对。前台进程挂起时，日志以 `agent_suspended` 暂停。进程回到前台后，核验进程、会话和文件归属，再继续读取原日志。
 
+`agent.events` 即使返回空页，也包含 `result.stream.paused`。它是字符串或 `null`，与 `journal.streams[].paused` 使用同一次采样，包括 `waiting_for_clean_turn`、`invalid_record`、`oversized_record` 和 `session_mismatch`。单次请求的 `journal_gap` 或 `source_conflict` 不会设置全局 `journal.error`。持久流中的 Codex 轮次被隔离时，只发一次 `turn.ended`，带 `reason="unconfirmed"`、`evidence="isolated"` 和该轮的 `inputs`。尚无会话记录读取器时退出，`source_id=["exit",session]`，事件没有 `session_id`，带 `drain_complete=false` 和 `gap_from_byte`。
+
 `super_journal_requires_review` 表示需要人工核对，并会重置写锁持续争用计时。轮询和请求共用打开退避期限。数据库和回滚日志未变时，工作线程复用拒绝结果，不打开外部 super-journal。修复后会自动轮询重试。
 
 发送器隔离并保留明确拒绝的单条事实，继续发送后续事实。等待操作缺失请求 ID 时返回 `invalid_fact`，处置为 `rejected`。旧版日志返回 `invalid_request` 时，只有响应 ID 匹配请求且处置恰为 `rejected` 才按单条拒绝处理。协议错误、`unsupported_ingest_version` 和服务不可用会暂停整个队列，不消耗回执重试额度。

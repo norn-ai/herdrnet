@@ -1300,3 +1300,14 @@ The isolated worker test exercises Claude and agy records with a foreground fixt
 | CF29 | Report an incomplete drain for a clean exit | `slash_exit_and_pane_close_drain_before_binding_changes` |
 
 All eight individual mutations failed. CF22 and CF24 left the log paused at `binding_changed` with no events. CF25 lost the tail and CF26 produced an empty page. CF27 reported `ownership_unverified` in place of `binding_changed`. A separate socket check used disposable servers with synthetic foreground processes, Claude registrations and agy presence locks. Sending `/exit` through `pane.send_input` and closing via `pane.close` each yielded a single exit with the original unanswered turn ID, `drain_complete=true` and a null drain error for both formats.
+
+### Stream isolation
+
+Each pre-fix control failed with the listed behavior and passed after correction.
+
+| ID | Behavior removed | Detecting test |
+| --- | --- | --- |
+| IS1 | Overlay the sampled pause on pages without a stored fault | `read_reports_the_last_sample_even_without_events` |
+| IS2 | Preserve the pause during a deferred writer check | `deferred_checks_keep_the_last_pause` |
+| IS3 | Keep request errors out of journal capability state | `a_broken_receipt_does_not_disable_other_logs` |
+| IS4 | Terminate a Codex turn before dropping its isolated inputs | `codex_isolation_terminates_the_open_turn_only_once` |

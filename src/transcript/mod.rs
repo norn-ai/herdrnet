@@ -224,6 +224,28 @@ impl Reader {
         true
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn silent_tail(&self, file: &std::fs::File, end: u64) -> bool {
+        if self.paused.is_some() {
+            return false;
+        }
+        let mut probe = self.clone();
+        probe.events.clear();
+        probe.release_verified_prefix();
+        probe.events.clear();
+        let turn = probe.turn.clone();
+        let inputs = probe.inputs.clone();
+        probe.poll_snapshot(file, end, false, false);
+        probe.release_verified_prefix();
+        probe.offset == end
+            && probe.paused.is_none()
+            && probe.events.is_empty()
+            && probe.turn == turn
+            && probe.inputs == inputs
+            && !probe.backpressured
+            && probe.unresolved().is_none()
+    }
+
     pub(crate) fn release_verified_prefix(&mut self) {
         self.finish();
         self.publish_pending_progress();

@@ -229,6 +229,9 @@ thread_local! { static PANICKED: std::cell::Cell<bool> = const { std::cell::Cell
 thread_local! { static INJECT_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
 #[cfg(test)]
+thread_local! { static TARGET: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") }; }
+
+#[cfg(test)]
 fn inject_fault() {
     assert!(!INJECT_PANIC.replace(false), "injected VFS failure");
 }
@@ -389,6 +392,12 @@ unsafe extern "C" fn size(h: Handle, out: *mut i64) -> i32 {
 // Only one private pager can see this view. No physical sync or additional
 // lock is needed. The live connection uses the regular unix VFS and flock.
 unsafe extern "C" fn close(_: Handle) -> i32 {
+    #[cfg(test)]
+    if TARGET.get() == "close" {
+        TARGET.set("");
+        INJECT_PANIC.set(true);
+    }
+
     callback(SQLITE_IOERR, || SQLITE_OK)
 }
 unsafe extern "C" fn noop(_: Handle, _: i32) -> i32 {
@@ -401,12 +410,24 @@ unsafe extern "C" fn reserved(_: Handle, out: *mut i32) -> i32 {
     })
 }
 unsafe extern "C" fn control(_: Handle, _: i32, _: *mut c_void) -> i32 {
+    #[cfg(test)]
+    if TARGET.get() == "control" {
+        TARGET.set("");
+        INJECT_PANIC.set(true);
+    }
+
     callback(SQLITE_IOERR, || SQLITE_NOTFOUND)
 }
 unsafe extern "C" fn sector(_: Handle) -> i32 {
     callback(4096, || 4096)
 }
 unsafe extern "C" fn device(_: Handle) -> i32 {
+    #[cfg(test)]
+    if TARGET.get() == "device" {
+        TARGET.set("");
+        INJECT_PANIC.set(true);
+    }
+
     // Match the live unix VFS. POWERSAFE_OVERWRITE makes SQLite use a
     // 512-byte initial sector. Otherwise readJournalHdr skips hot journals
     // shorter than xSectorSize (4096) and can authorize a dirty identity.
@@ -834,6 +855,25 @@ mod tests {
         assert!(PANICKED.get());
     }
 
+    #[test]
+    fn validation_rejects_panics_in_sqlite_advisory_callbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let store = super::super::Store::open(&root).unwrap();
+        let expected = store.id().unwrap();
+        drop(store);
+        let main = File::open(root.join("events.db")).unwrap();
+        File::create_new(dir.path().join("rollback")).unwrap();
+        let journal = File::open(dir.path().join("rollback")).unwrap();
+        assert_eq!(validate(&main, &journal, Some(&expected)), Ok(()));
+        for name in ["close", "control", "device"] {
+            TARGET.set(name);
+            let result = validate(&main, &journal, Some(&expected));
+            assert_eq!(TARGET.get(), "", "{name}");
+            assert!(PANICKED.get(), "{name}");
+            assert_eq!(result, Err(Failure("retry_storage")), "{name}");
+        }
+    }
     #[test]
     fn all_fourteen_preview_callbacks_contain_panics() {
         let mut slot = Slot {

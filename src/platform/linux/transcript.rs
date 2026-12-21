@@ -252,6 +252,28 @@ pub(crate) fn owned_transcript(
     })
 }
 
+// Only for a process already bound while in the foreground. A resumed
+// background job must still share the shell's session and pass the same
+// native registry, file and writer checks as a foreground job.
+pub(crate) fn resumed_transcript(
+    child: u32,
+    pid: u32,
+    start: u64,
+    cli: &str,
+    id: &str,
+    checks: &WriterChecks,
+) -> Result<(TranscriptOwner, File, u64), &'static str> {
+    let home = std::env::home_dir()
+        .and_then(|p| p.canonicalize().ok())
+        .ok_or(UNVERIFIED)?;
+    verify_owner(&AGY_HELP, &home, cli, id, checks, || {
+        // SAFETY: getsid only queries kernel state for these process IDs.
+        let (shell, job) = unsafe { (libc::getsid(child as i32), libc::getsid(pid as i32)) };
+        (shell > 0 && job == shell && journal_process(pid, start).ok()? == JournalProcess::Running)
+            .then_some((pid, start))
+    })
+}
+
 fn open_session(path: &Path) -> Result<(File, fs::Metadata), &'static str> {
     open_regular(path).ok_or_else(|| match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => NO_RECORDS,

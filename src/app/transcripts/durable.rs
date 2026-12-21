@@ -58,7 +58,9 @@ struct Lane {
 impl Lane {
     fn load(db: &Store, log: &str) -> Result<Self> {
         let (rev, saved) = db.checkpoint(log)?;
-        if (rev == 0 && !saved.is_null()) || (rev > 0 && !saved.is_object()) {
+        if (rev == 0 && !saved.is_null() && saved != json!({"suspended":true}))
+            || (rev > 0 && !saved.is_object())
+        {
             return Err(Failure("journal_invalid"));
         }
         let mut scan = Scan::default();
@@ -108,6 +110,9 @@ impl Lane {
             "rotation":self.rotation,"retiring":self.retiring,"closed":self.closed,"contested":self.scan.contested,"records":records,
             "pending":pending,"position":pending.unwrap_or(reader.offset),"reader":snapshot,
             "parsed":reader.offset,"anchor":boundary});
+        if self.saved["suspended"] == true && !self.closed {
+            state["suspended"] = json!(true);
+        }
         if let Some(gap) = events
             .last()
             .and_then(|fact| fact.event["gap_from_byte"].as_u64())
@@ -318,7 +323,7 @@ impl Lane {
             // the pinned inode nor an empty writer index proves ownership
             // beyond the last length sampled with the original process alive.
             let limit = self.scan.verified_end.unwrap_or(0);
-            let excluded = current > limit;
+            let growth = current > limit;
             let before = reader.offset;
             let mut candidate = reader.clone();
             candidate.decisions = Some(Vec::new());
@@ -335,6 +340,9 @@ impl Lane {
             {
                 return self.persist(db, log, b);
             }
+            // A shutdown record may follow registry removal. Probe a copy;
+            // neither the cursor nor any unowned event can reach the journal.
+            let excluded = growth && (reader.offset != limit || !reader.silent_tail(file, current));
             let reason = reader.paused.or_else(|| {
                 if reader.offset != limit {
                     Some("incomplete_exit")

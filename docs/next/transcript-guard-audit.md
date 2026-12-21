@@ -1229,7 +1229,7 @@ VB1, VB2 and VB3 first differed from the reference file at offsets 1536, 1024 an
 
 ## Process ownership, outbox and recovery follow-up
 
-The Linux audit ran 39 single changes. All controls passed and all 39 changes failed. A separate source tree selected one change per process. The 14 callback bypasses deliberately let the injected panic reach the C boundary in a child with core dumps disabled. All 14 children aborted. The shared no-op implementation covers sync, lock and unlock. The production binary had no fault injection symbol. Four Python changes used private module copies and temporary outboxes.
+The Linux audit ran 39 single changes. All controls passed and all 39 changes failed. A separate source tree selected one change per process. Bypassing the callback wrapper also skips its fault injector. The direct callback test detects each bypass by assertion failure. The shared no-op implementation covers sync, lock and unlock. The production binary had no fault injection symbol. Four Python changes used private module copies and temporary outboxes.
 
 | ID | Removed or changed guard | Failing test |
 | --- | --- | --- |
@@ -1312,3 +1312,26 @@ Each pre-fix control failed with the listed behavior and passed after correction
 | IS3 | Keep request errors out of journal capability state | `a_broken_receipt_does_not_disable_other_logs` |
 | IS4 | Terminate a Codex turn before dropping its isolated inputs | `codex_isolation_terminates_the_open_turn_only_once` |
 | IS5 | Restore the isolation pause when transient diagnostics have been discarded | `restored_isolation_stays_visible_without_diagnostic_history` |
+
+### Exit tail, job control and registration
+
+Linux controls passed. Each of 25 independent changes failed its test.
+The first 14 repeat the callback checks above. All failures were assertions
+(test exit code 101). The other 11 are new.
+
+| Change | Detecting test |
+| --- | --- |
+| Bypass each of 14 VFS callback wrappers separately | `all_fourteen_preview_callbacks_contain_panics` |
+| Ignore the panic flag in real validation for close, device or control separately | `validation_rejects_panics_in_sqlite_advisory_callbacks` |
+| Report every append as a gap | `claude_cost_state_after_unregister_is_not_a_gap` |
+| Ignore every unverified append | `finished_successor_cannot_extend_retired_stream` |
+| Remove the stopped-process condition with the pane still active | `stopped_agent_is_not_an_exit` |
+| Ignore the persisted suspension | `suspended_restart_resumes_the_original_log` |
+| Disable background verification | `bg_keeps_reading_the_original_owner` |
+| Require the old epoch immediately after foreground return | `permission_before_the_first_foreground_tick_is_not_withdrawn` |
+| Skip the open process and session check | `duplicate_process_registration_is_rejected` |
+| Suppress the independent super-journal warning | `opening_errors_log_one_reason_and_back_off_even_when_the_cause_changes` |
+
+The server process test sends Python requests through a private API socket after
+transfer. A separate socket test closes the dispatch channel to force
+`server_unavailable` deterministically and checks the pending outbox.

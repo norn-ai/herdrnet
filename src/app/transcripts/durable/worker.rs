@@ -116,8 +116,14 @@ impl Active {
             return self.lane.retire(db, log, &b, sweep);
         }
         if process == JournalProcess::Stopped || pane.is_some_and(|p| p.exited) {
-            self.suspended = true;
-            return Err(Failure("agent_suspended"));
+            if !self.suspended {
+                db.suspend(log, self.lane.rev)?;
+                self.lane.saved["suspended"] = json!(true);
+                self.suspended = true;
+            }
+            if process == JournalProcess::Stopped {
+                return Err(Failure("agent_suspended"));
+            }
         }
         if platform::journal_birth(i.child) != Some(i.born) {
             return Err(Failure("ownership_unverified"));
@@ -134,15 +140,28 @@ impl Active {
             return Err(Failure("takeover_pending"));
         }
         let p = pane.ok_or(Failure("ownership_unverified"))?;
+        let background = self.suspended
+            && (p.exited || platform::foreground_process_group_id(p.child) != Some(i.pid));
         if self.suspended {
-            if p.session.is_none() || p.cli.as_ref() != Some(&i.cli) {
+            if !background && (p.session.is_none() || p.cli.as_ref() != Some(&i.cli)) {
                 return Err(Failure("agent_suspended"));
             }
         } else if !i.matches(p) {
             return Err(Failure("ownership_unverified"));
         }
-        let snapshot = platform::owned_transcript(b.child, &b.cli, &b.session, &sweep.writers)
-            .map_err(Failure)?;
+        let snapshot = if background {
+            platform::resumed_transcript(
+                b.child,
+                i.pid,
+                i.start_ticks,
+                &b.cli,
+                &b.session,
+                &sweep.writers,
+            )
+        } else {
+            platform::owned_transcript(b.child, &b.cli, &b.session, &sweep.writers)
+        }
+        .map_err(Failure)?;
         if (snapshot.0.pid, snapshot.0.born) != (i.pid, i.start_ticks) {
             return Err(Failure("ownership_unverified"));
         }
@@ -178,12 +197,13 @@ impl Active {
             }
             return Err(Failure("source_changed"));
         }
-        if self.suspended {
+        if self.suspended && !background {
             // Only the original process owning the same native session and
             // pinned file may resume after the terminal advanced its epoch.
-            if i.epoch != p.epoch {
-                db.resume_epoch(log, &json!(i), p.epoch)?;
-                self.identity.epoch = p.epoch;
+            db.resume_epoch(log, &json!(i), p.epoch)?;
+            self.identity.epoch = p.epoch;
+            if let Some(state) = self.lane.saved.as_object_mut() {
+                state.remove("suspended");
             }
             self.suspended = false;
         }
@@ -192,8 +212,8 @@ impl Active {
             log,
             &self.identity.binding(),
             snapshot,
-            p.session.is_some(),
-            p.held,
+            background || p.session.is_some(),
+            !background && p.held,
             sweep,
         )
     }
@@ -283,11 +303,11 @@ impl Session {
                 log.to_owned(),
                 Active {
                     identity,
+                    suspended: lane.saved["suspended"] == true,
                     lane,
                     error,
                     retry: None,
                     waiting_since: None,
-                    suspended: false,
                     reported: None,
                 },
             );
@@ -301,6 +321,7 @@ impl Session {
                     .get(&p.target)
                     .ok_or(Failure("ownership_unverified"))?;
                 let identity = Identity::capture(pane, &p.session_id, p.start)?;
+                self.db.check_instance(&p.instance, &identity)?;
                 let binding =
                     serde_json::to_value(&identity).map_err(|_| Failure("journal_invalid"))?;
                 let mut result = self.db.register(&p.instance, &p.reader, &binding)?;
@@ -308,15 +329,8 @@ impl Session {
                     .as_str()
                     .ok_or(Failure("journal_invalid"))?
                     .to_string();
-                let active = self.active.entry(log.clone()).or_insert(Active {
-                    identity: identity.clone(),
-                    lane: Lane::load(&self.db, &log)?,
-                    error: None,
-                    retry: None,
-                    waiting_since: None,
-                    suspended: false,
-                    reported: None,
-                });
+                self.load(&log, binding)?;
+                let active = self.active.get_mut(&log).ok_or(Failure("unknown_log"))?;
                 if identity.start == JournalStart::Takeover && active.lane.rev == 0 {
                     active.lane.takeover(
                         &mut self.db,
@@ -362,7 +376,18 @@ impl Session {
                 let i = &active.identity;
                 let waiting = panes
                     .values()
-                    .filter(|v| i.matches(v) && !v.exited && v.session.is_some())
+                    .filter(|v| {
+                        !v.exited
+                            && v.session.as_ref() == Some(&i.session)
+                            && (i.matches(v)
+                                || (active.suspended
+                                    && v.child == i.child
+                                    && v.cli.as_ref() == Some(&i.cli)
+                                    && platform::journal_birth(v.child) == Some(i.born)
+                                    && platform::foreground_process_group_id(v.child)
+                                        == Some(i.pid)
+                                    && platform::journal_birth(i.pid) == Some(i.start_ticks)))
+                    })
                     .any(|v| {
                         p.request_id
                             .and_then(|id| v.waiting.get(&id))
@@ -563,6 +588,7 @@ struct OpenRetry {
     delay: Duration,
     pending: Option<(Instant, &'static str)>,
     logged: bool,
+    logged_super: bool,
 }
 impl OpenRetry {
     fn blocked(&self, now: Instant) -> Option<Failure> {
@@ -578,6 +604,14 @@ impl OpenRetry {
         if error.0 == "writer_busy" {
             if let Some(since) = self.lock.since {
                 due = due.min(since + WRITER_STALL_LIMIT);
+            }
+        } else if error.0 == "super_journal_requires_review" {
+            if !self.logged_super {
+                tracing::warn!(
+                    reason = error.0,
+                    "journal recovery requires super-journal review"
+                );
+                self.logged_super = true;
             }
         } else if error.0 != "writer_lock_stalled" && !self.logged {
             tracing::warn!(
@@ -1067,6 +1101,10 @@ mod tests {
     fn stopped_agent_is_not_an_exit() {
         exercise_exit(&["stopped"]);
     }
+    #[test]
+    fn claude_cost_state_after_unregister_is_not_a_gap() {
+        exercise_exit(&["cost exit", "cost close"]);
+    }
     fn exercise_exit(cases: &[&str]) {
         use std::{
             io::Write,
@@ -1080,11 +1118,29 @@ mod tests {
         fs::File::create(presence.join("main.lock")).unwrap();
         for cli in ["claude", "agy"] {
             for &close in cases {
+                let cost = close.starts_with("cost");
+                if cost && cli != "claude" {
+                    continue;
+                }
                 let successor = close.ends_with("resume");
                 let root = home.join(generation());
                 let mut s = Session::open(&root).unwrap();
                 let mut agent = Command::new("/bin/sh")
-                    .args(["-c", r#"read -r line && test "$line" = /exit"#])
+                    .env("FIXTURE_HOME", &*home)
+                    .env("COST", if cost { "1" } else { "0" })
+                    .args([
+                        "-c",
+                        r#"read -r line && test "$line" = /exit || exit 1
+if [ "$COST" = 1 ]; then
+  cd "$FIXTURE_HOME" || exit 1
+  unlink ".claude/sessions/$$.json" || exit 1
+  printf '%s\n' '{"type":"cost-state","sessionId":"main"}' >> transcript
+  echo flushed
+  read -r done
+fi
+exit 0"#,
+                    ])
+                    .stdout(Stdio::piped())
                     .stdin(Stdio::piped())
                     .spawn()
                     .unwrap();
@@ -1183,12 +1239,12 @@ mod tests {
                         epoch: 2,
                         session: None,
                         cli: None,
-                        exited: true,
+                        exited: false,
                         held: false,
                         waiting: HashMap::new(),
                         imported_without_epoch: false,
                     };
-                    s.poll(&Panes::from([("shell".into(), stopped)]));
+                    let paused = s.poll(&Panes::from([("shell".into(), stopped)]));
                     assert!(Command::new("kill")
                         .args(["-CONT", &pid.to_string()])
                         .status()
@@ -1197,13 +1253,32 @@ mod tests {
                     let live = s.active.contains_key(&log);
                     agent.stdin.take().unwrap().write_all(b"/exit\n").unwrap();
                     agent.wait().unwrap();
+                    assert_eq!(paused["streams"][0]["paused"], "agent_suspended");
                     assert!(
                         live && s.db.read(&log, "reader", None).unwrap()["events"] == json!([])
                     );
                     continue;
                 }
                 let mut panes = Panes::new();
-                if close == "pane close" {
+                if cost {
+                    use std::io::BufRead;
+                    let dir = home.join(".claude/sessions");
+                    fs::create_dir_all(&dir).unwrap();
+                    let registry = dir.join(format!("{pid}.json"));
+                    fs::write(&registry, br#"{"sessionId":"main"}"#).unwrap();
+                    agent.stdin.as_mut().unwrap().write_all(b"/exit\n").unwrap();
+                    let mut line = String::new();
+                    std::io::BufReader::new(agent.stdout.take().unwrap())
+                        .read_line(&mut line)
+                        .unwrap();
+                    assert_eq!(line.trim(), "flushed");
+                    assert!(!registry.exists());
+                    if close == "cost close" {
+                        agent.kill().unwrap();
+                    } else {
+                        drop(agent.stdin.take());
+                    }
+                } else if close == "pane close" {
                     agent.kill().unwrap();
                 } else {
                     agent.stdin.take().unwrap().write_all(b"/exit\n").unwrap();
@@ -1264,7 +1339,10 @@ mod tests {
                         s.active.get_mut(&log).unwrap().retry = None;
                     }
                 }
-                assert_eq!(status.success(), close != "pane close");
+                assert_eq!(
+                    status.success(),
+                    !matches!(close, "pane close" | "cost close")
+                );
                 s.poll(&panes);
                 s.poll(&panes);
                 let page = s.db.read(&log, "reader", None).unwrap();
@@ -1294,7 +1372,9 @@ mod tests {
                 }
                 assert!(prefix.iter().all(|e| e["event"]["type"] != "exited"));
                 assert_eq!(exit["event"]["type"], "exited");
-                assert_eq!(exit["event"]["drain_complete"], true);
+                assert_eq!(exit["event"]["drain_complete"], true, "{page}");
+                assert!(page["gap_from_byte"].is_null());
+                assert!(exit["event"]["tail_excluded"].is_null());
                 assert!(exit["event"]["drain_error"].is_null());
                 assert!(!s.active.contains_key(&log));
             }
@@ -1303,63 +1383,142 @@ mod tests {
 
     #[test]
     fn foreground_return_continues_the_same_stream() {
-        platform::AgyHelp::with_foreground_agy(
-            "app::transcripts::durable::worker::tests::foreground_return_continues_the_same_stream",
-            || {
-                let home = std::env::home_dir().unwrap();
-                let path = home.join(
-                    ".gemini/antigravity-cli/brain/main/.system_generated/logs/transcript.jsonl",
+        resumption("fg");
+    }
+    #[test]
+    fn suspended_handoff_resumes_the_original_log() {
+        resumption("handoff");
+    }
+    #[test]
+    fn suspended_restart_resumes_the_original_log() {
+        resumption("restart");
+    }
+    #[test]
+    fn bg_keeps_reading_the_original_owner() {
+        resumption("bg");
+    }
+    #[test]
+    fn permission_before_the_first_foreground_tick_is_not_withdrawn() {
+        resumption("request");
+    }
+    #[test]
+    fn duplicate_process_registration_is_rejected() {
+        resumption("duplicate");
+    }
+    fn resumption(mode: &str) {
+        platform::AgyHelp::with_foreground_agy(std::thread::current().name().unwrap(), || {
+            let home = std::env::home_dir().unwrap();
+            let path = home
+                .join(".gemini/antigravity-cli/brain/main/.system_generated/logs/transcript.jsonl");
+            let mut s = Session::open(&home.join("journal")).unwrap();
+            let mut p = Pane {
+                child: std::process::id(),
+                epoch: 1,
+                imported_without_epoch: false,
+                cli: Some("agy".into()),
+                session: Some("main".into()),
+                held: false,
+                exited: false,
+                waiting: HashMap::new(),
+            };
+            let mut rows = candidate_rows("agy");
+            for row in &mut rows {
+                row["created_at"] = json!("2099-01-01T00:00:00Z");
+            }
+            fs::write(&path, lines(&rows[..1])).unwrap();
+            let id = Identity::capture(&p, "main", JournalStart::Process).unwrap();
+            let log = s.db.register("instance", "reader", &json!(id)).unwrap()["log_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            s.load(&log, json!(id)).unwrap();
+            let poll = |s: &mut Session, p: &Pane| {
+                s.poll(&Panes::from([("pane".into(), p.clone())]));
+            };
+            poll(&mut s, &p);
+            if mode == "duplicate" {
+                let open = Method::AgentJournalOpen(crate::api::schema::JournalOpen {
+                    target: "pane".into(),
+                    instance: "another".into(),
+                    session_id: "main".into(),
+                    reader: "other".into(),
+                    start: JournalStart::Process,
+                });
+                assert_eq!(
+                    s.api(open, &Panes::from([("pane".into(), p)])),
+                    Err(Failure("instance_conflict"))
                 );
-                let mut s = Session::open(&home.join("journal")).unwrap();
-                let mut p = Pane {
-                    child: std::process::id(),
-                    epoch: 1,
-                    imported_without_epoch: false,
-                    cli: Some("agy".into()),
-                    session: Some("main".into()),
-                    held: false,
-                    exited: false,
-                    waiting: HashMap::new(),
-                };
-                let mut rows = candidate_rows("agy");
-                for row in &mut rows {
-                    row["created_at"] = json!("2099-01-01T00:00:00Z");
+                return;
+            }
+            p.epoch = 2;
+            p.exited = true;
+            p.session = None;
+            poll(&mut s, &p);
+            if matches!(mode, "restart" | "handoff") {
+                if mode == "handoff" {
+                    s.db.mark_transfer().unwrap();
                 }
-                fs::write(&path, lines(&rows[..1])).unwrap();
-                let id = Identity::capture(&p, "main", JournalStart::Process).unwrap();
-                let log = s.db.register("instance", "reader", &json!(id)).unwrap()["log_id"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned();
-                s.load(&log, json!(id)).unwrap();
-                let poll = |s: &mut Session, p: &Pane| {
-                    s.poll(&Panes::from([("pane".into(), p.clone())]));
-                };
-                poll(&mut s, &p);
-                p.epoch = 2;
-                p.exited = true;
-                p.session = None;
-                poll(&mut s, &p);
-                p.epoch = 3;
-                p.exited = false;
-                p.session = Some("main".into());
+                drop(s);
+                s = Session::resume(
+                    Store::open(&home.join("journal")).unwrap(),
+                    mode == "handoff",
+                )
+                .unwrap();
+            }
+            if mode == "bg" {
+                use std::os::unix::process::CommandExt;
+                let mut shell = std::process::Command::new("/bin/sleep")
+                    .arg("20")
+                    .process_group(0)
+                    .spawn()
+                    .unwrap();
+                // SAFETY: this isolated PTY and its job group belong to the test.
+                let rc = unsafe { libc::tcsetpgrp(0, shell.id() as i32) };
                 fs::write(&path, lines(&rows)).unwrap();
                 poll(&mut s, &p);
-                poll(&mut s, &p);
                 let page = s.db.read(&log, "reader", None).unwrap();
+                shell.kill().unwrap();
+                shell.wait().unwrap();
+                assert_eq!(rc, 0);
                 assert_eq!(page["last_seq"], 4, "{page}");
-                assert_eq!(page["events"][3]["event"]["text"], "Choose?");
-                assert!(page["paused"].is_null());
-                assert_eq!(s.active[&log].identity.epoch, p.epoch);
-                drop(s);
-                let mut reopened = Session::open(&home.join("journal")).unwrap();
-                poll(&mut reopened, &p);
-                assert_eq!(reopened.active[&log].identity.epoch, p.epoch);
-                let page = reopened.db.read(&log, "reader", None).unwrap();
-                assert_eq!(page["last_seq"], 4);
-                assert!(page["paused"].is_null());
-            },
-        );
+                return;
+            }
+            p.epoch = 3;
+            p.exited = false;
+            p.session = Some("main".into());
+            if mode == "request" {
+                p.waiting.insert(9, Arc::new(AtomicBool::new(true)));
+                let request = Method::AgentIngest(Ingest {
+                    version: 1,
+                    log_id: log.clone(),
+                    session_id: "main".into(),
+                    turn_id: "one".into(),
+                    id: "ask".into(),
+                    request_id: Some(9),
+                    action: JournalAction::RequestOpen,
+                });
+                let panes = Panes::from([("pane".into(), p)]);
+                assert_eq!(s.api(request, &panes).unwrap()["action"], "request_open");
+                s.poll(&panes);
+                assert_eq!(s.db.read(&log, "reader", None).unwrap()["last_seq"], 1);
+                return;
+            }
+            fs::write(&path, lines(&rows)).unwrap();
+            poll(&mut s, &p);
+            poll(&mut s, &p);
+            let page = s.db.read(&log, "reader", None).unwrap();
+            assert_eq!(page["last_seq"], 4, "{page}");
+            assert_eq!(page["events"][3]["event"]["text"], "Choose?");
+            assert!(page["paused"].is_null());
+            assert_eq!(s.active[&log].identity.epoch, p.epoch);
+            drop(s);
+            let mut reopened = Session::open(&home.join("journal")).unwrap();
+            poll(&mut reopened, &p);
+            assert_eq!(reopened.active[&log].identity.epoch, p.epoch);
+            let page = reopened.db.read(&log, "reader", None).unwrap();
+            assert_eq!(page["last_seq"], 4);
+            assert!(page["paused"].is_null());
+        });
     }
 
     #[test]
@@ -1630,6 +1789,19 @@ mod tests {
                 Err(Failure("binding_changed"))
             );
         }
+        let mut legacy = panes.clone();
+        let old = legacy.get_mut("pane").unwrap();
+        old.epoch = 0;
+        old.imported_without_epoch = true;
+        s.resolve_imports(&mut legacy).unwrap();
+        assert_eq!(legacy["pane"].epoch, 7);
+        assert_eq!(s.api(open(), &legacy).unwrap()["log_id"], id);
+        let mut current = panes.clone();
+        current.get_mut("pane").unwrap().epoch = 0;
+        s.resolve_imports(&mut current).unwrap();
+        assert_eq!(s.api(open(), &current), Err(Failure("instance_conflict")));
+        // Only the low-level fixture can create two checkpoints for the
+        // same process. Exercise API reopens before injecting the second.
         let mut takeover = Lane::default();
         let b = original.binding();
         assert_eq!(
@@ -1664,17 +1836,6 @@ mod tests {
             .ok();
         assert_eq!(s.db.read(&new_log, "reader", None).unwrap()["last_seq"], 0);
         s.poll(&panes);
-        let mut legacy = panes.clone();
-        let old = legacy.get_mut("pane").unwrap();
-        old.epoch = 0;
-        old.imported_without_epoch = true;
-        s.resolve_imports(&mut legacy).unwrap();
-        assert_eq!(legacy["pane"].epoch, 7);
-        assert_eq!(s.api(open(), &legacy).unwrap()["log_id"], id);
-        let mut current = panes.clone();
-        current.get_mut("pane").unwrap().epoch = 0;
-        s.resolve_imports(&mut current).unwrap();
-        assert_eq!(s.api(open(), &current), Err(Failure("instance_conflict")));
         let mut extra = events.last().unwrap().clone();
         extra["step_index"] = json!(301);
         use std::io::Write;
@@ -2251,6 +2412,13 @@ mod fault_tests {
                     assert_eq!(retry.blocked(now), None);
                 }
                 assert_eq!(*warnings.0.lock().unwrap(), [r#""retry_storage""#]);
+                for _ in 0..2 {
+                    retry.failure(Failure("super_journal_requires_review"), true, now);
+                }
+                assert_eq!(
+                    *warnings.0.lock().unwrap(),
+                    [r#""retry_storage""#, r#""super_journal_requires_review""#]
+                );
             },
         );
     }

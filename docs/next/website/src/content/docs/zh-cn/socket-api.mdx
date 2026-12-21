@@ -655,7 +655,9 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 打开日志失败后，身份检查、回滚预演和读写打开共用退避期限。间隔从 250 毫秒逐次翻倍至 8 秒，到达 10 秒写锁告警界限时会提前复查。`journal.retry_delay_ms` 给出上次安排的等待毫秒数。等待期间请求直接返回已记录的错误，持久化能力保持关闭。到期后的首次轮询会自动重试，核验成功后清除错误和等待间隔。交接时收到释放通知或连接断开，后台线程立即重新核验。若锁仍被占用，重试间隔从 250 毫秒重新开始，锁竞争告警计时保持不变。
 
-进程退出时，持久日志只读取原进程存活期间已核验的文件前缀。同一文件后续追加的内容也可能来自后继进程。若尾部被排除，退出事件会带有 `tail_excluded=true`、`drain_complete=false` 和 `gap_from_byte`，回放页也会标明相同的缺口位置。请从该字节开始核对。前台进程挂起时，日志以 `agent_suspended` 暂停。进程回到前台后，核验进程、会话和文件归属，再继续读取原日志。
+只有原进程存活时核验过的前缀能发布事件。退出时用独立的解析器检查后续字节，不推进读取游标。完整且不影响事件或待处理工作的记录（如 Claude 最后的 `cost-state`）允许 `drain_complete=true`。无法核实归属的回复或不完整的尾部会标记 `tail_excluded=true`、`drain_complete=false` 和 `gap_from_byte`，回放页报告相同缺口。
+
+挂起时的 `agent_suspended` 状态跨重启和交接保留。进程在前台或后台恢复后，核验进程、会话和文件归属，再继续读取原日志。前台恢复后，匹配的权限请求可在下一次采样前到达。请复用原 `instance` 和读者。同一进程和会话另用新实例打开会返回 `instance_conflict`，防止重复发布。
 
 `agent.events` 即使返回空页，也包含 `result.stream.paused`。它是字符串或 `null`，与 `journal.streams[].paused` 使用同一次采样，包括 `waiting_for_clean_turn`、`invalid_record`、`oversized_record` 和 `session_mismatch`。单次请求的 `journal_gap` 或 `source_conflict` 不会设置全局 `journal.error`。持久流中的 Codex 轮次被隔离时，只发一次 `turn.ended`，带 `reason="unconfirmed"`、`evidence="isolated"` 和该轮的 `inputs`。尚无会话记录读取器时退出，`source_id=["exit",session]`，事件没有 `session_id`，带 `drain_complete=false` 和 `gap_from_byte`。
 

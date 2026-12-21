@@ -28,7 +28,9 @@ mod config_file_tests;
 
 mod transcript;
 pub(crate) use transcript::{agy_help::AgySamples, owned_transcript, WriterChecks};
-pub(crate) use transcript::{birth as journal_birth, journal_process, JournalProcess};
+pub(crate) use transcript::{
+    birth as journal_birth, journal_process, resumed_transcript, JournalProcess,
+};
 mod shutdown;
 pub(crate) use shutdown::monitor_host_shutdown;
 

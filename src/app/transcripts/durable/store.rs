@@ -768,7 +768,7 @@ impl Store {
                     }
                 }
             }
-            if let Some(tokens) = event["prompt_ids"].as_array_mut() {
+            if let Some(tokens) = event.get_mut("prompt_ids").and_then(Value::as_array_mut) {
                 for token in tokens.iter_mut().filter(|v| v.is_string()) {
                     let n = i64::from_str_radix(token.as_str().unwrap_or_default(), 16)
                         .map_err(|_| Failure("journal_invalid"))?;

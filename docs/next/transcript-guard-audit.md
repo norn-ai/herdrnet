@@ -1495,3 +1495,47 @@ The macOS 27.2.1 rerun of `320dc69e` passed 4,136 of 4,137 tests with six skippe
 | Closed peer | `pending_release_requires_exclusive_reopen_and_matching_identity`, `timeout_failure_still_reads_buffered_release_without_blocking` | Inject EINVAL after peer close. Preserve P, F and R. Distinguish EOF and bound the wait on a live silent peer. Only an exclusive reopen of the expected journal proves ownership. |
 
 Run the native controls on macOS. Linux exercises the injected error and ordinary Unix handoff. Cross-compilation alone cannot validate Darwin socket behavior or vnode visibility. The macOS implementation provides no agy ownership evidence.
+
+### Foreground resume without a second SessionStart
+
+The foreground fixture clears the pane session, resumes the original job,
+then appends two batches and reopens the journal. Each change below failed
+the named test on Linux. The unchanged tests passed. An isolated test build
+selected one mutation per process.
+
+| Change | Detecting test |
+| --- | --- |
+| Require another session report on foreground return | `foreground_return_continues_the_same_stream` |
+| Ignore a different foreground CLI | `foreground_return_requires_the_bound_agent_and_session` |
+| Allow an unconfirmed candidate without a verified prefix to resume | `foreground_return_cannot_confirm_a_candidate_file` |
+| Omit the resume marker from the atomic epoch update | `foreground_return_continues_the_same_stream` |
+| Omit the in-memory resume marker | `foreground_return_continues_the_same_stream` |
+| Ignore the marker when admitting subsequent pages | `foreground_return_continues_the_same_stream` |
+| Drop the marker on the next checkpoint | `foreground_return_continues_the_same_stream` |
+
+### Reply hook and exit boundary
+
+The PTY fixture waits for the writer to acknowledge the append. No periodic
+sample runs from that point through process exit. The hook response precedes
+`/exit`. In the successor case a second process also appends and exits before
+the next tick. Replacing the verified limit with the current length published
+the second process's reply. Restoring the immediate response lost the original
+reply and reported a gap at byte 526.
+
+Each independent mutation below failed the named test on Linux with exit 101.
+The unchanged tests passed. The hook only schedules a live ownership check.
+If the writer has already exited or the check cannot run, the existing
+verified limit and gap rules still apply.
+
+| Change | Detecting test |
+| --- | --- |
+| Send the response immediately without scheduling verification | `reply_hook_verifies_the_last_reply_before_exit` |
+| Skip refreshing the pane snapshot | `reply_hook_verifies_the_last_reply_before_exit` |
+| Skip the worker's live sample | `reply_hook_verifies_the_last_reply_before_exit` |
+| Schedule work on an inactive journal | `reply_hook_ack_waits_for_the_worker_but_survives_queue_failure` |
+| Omit response delivery when dropping a pending hook | `reply_hook_ack_waits_for_the_worker_but_survives_queue_failure` |
+| Sample other panes on the same hook | `reply_hook_retries_only_the_reporting_child` |
+| Keep the pending retry deadline | `reply_hook_retries_only_the_reporting_child` |
+| Reuse the previous conflict check | `reply_hook_retries_only_the_reporting_child` |
+| Sample while the journal file is unavailable | `reply_hook_does_not_admit_a_finished_successor` |
+| Read through current EOF at retirement | `reply_hook_does_not_admit_a_finished_successor` |

@@ -867,6 +867,15 @@ impl App {
     ) {
         let _ = tx.send(self.handle_api_request(request));
     }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn acknowledge_reply_hook(
+        &self,
+        _pane: &str,
+        tx: mpsc::Sender<String>,
+        response: String,
+    ) {
+        let _ = tx.send(response);
+    }
     pub(crate) fn poll_transcripts(&mut self, now: Instant) {
         if self.transcripts.next.is_some_and(|at| at > now) {
             return;

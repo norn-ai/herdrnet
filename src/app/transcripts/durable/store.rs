@@ -558,7 +558,7 @@ impl Store {
         self.check_file()?;
         let mut next = original.clone();
         next["epoch"] = json!(epoch);
-        let changed=self.conn.execute("UPDATE streams SET binding=?,checkpoint=CASE WHEN rev=0 THEN 'null' ELSE json_remove(checkpoint,'$.suspended') END WHERE log=? AND binding=? AND fault IS NULL AND json_extract(checkpoint,'$.closed') IS NOT 1",params![next.to_string(),log,original.to_string()])?;
+        let changed=self.conn.execute("UPDATE streams SET binding=?,checkpoint=CASE WHEN rev=0 THEN 'null' ELSE json_set(json_remove(checkpoint,'$.suspended'),'$.resumed',json('true')) END WHERE log=? AND binding=? AND fault IS NULL AND json_extract(checkpoint,'$.closed') IS NOT 1",params![next.to_string(),log,original.to_string()])?;
         if changed != 1 {
             return Err(Failure("binding_changed"));
         }

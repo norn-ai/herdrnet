@@ -3202,6 +3202,10 @@ impl HeadlessServer {
             self.app.state.view.terminal_area =
                 Rect::new(0, 0, self.effective_size.0, self.effective_size.1);
         }
+        let reply_pane = match &msg.request.method {
+            api::schema::Method::PaneReportAgentReply(p) => Some(p.pane_id.clone()),
+            _ => None,
+        };
         let mut response = if matches!(
             &msg.request.method,
             api::schema::Method::ServerReloadConfig(_)
@@ -3264,7 +3268,12 @@ impl HeadlessServer {
                 }
             }
         }
-        let _ = msg.respond_to.send(response);
+        if let Some(pane) = reply_pane {
+            self.app
+                .acknowledge_reply_hook(&pane, msg.respond_to, response);
+        } else {
+            let _ = msg.respond_to.send(response);
+        }
 
         if let Some(revision_before) = pane_graphics_revision_before {
             changed |= revision_before != self.app.pane_graphics.revision();

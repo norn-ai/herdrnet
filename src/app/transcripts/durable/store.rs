@@ -33,7 +33,7 @@ impl Drop for WriterLock {
     }
 }
 pub(super) struct Store {
-    predecessors: std::collections::HashMap<String, Vec<String>>,
+    related_logs: std::collections::HashMap<String, Vec<String>>,
     // Field order closes SQLite before releasing the exclusive lock.
     conn: Connection,
     lock: WriterLock,
@@ -347,7 +347,7 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let directory = File::open(root).map_err(|_| Failure("retry_storage"))?;
         let db = Self {
-            predecessors: Default::default(),
+            related_logs: Default::default(),
             conn,
             lock,
             path,
@@ -546,8 +546,6 @@ impl Store {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
-    // The session worker serializes ownership checks and registration. Include
-    // unbound registrations so an explicit open cannot outrun first binding.
     // Allocate under the single writer before permitting PTY input. Never
     // recycle identifiers, even if submitting the prompt subsequently fails.
     pub fn reserve_prompt(&mut self, digest: &str) -> Result<String> {
@@ -580,19 +578,24 @@ impl Store {
         }
         Ok(())
     }
-    // Earlier stopped logs are immutable for transcript publication. Keep only their
-    // names in memory and consult indexed receipts even after event reclamation.
-    fn predecessors(&self, log: &str) -> Result<Vec<String>> {
-        let mut q=self.conn.prepare("SELECT a.log FROM streams a JOIN streams b ON b.log=?
- WHERE a.rowid<b.rowid AND (json_extract(a.checkpoint,'$.closed')=1 OR a.paused IS NOT NULL OR a.fault IS NOT NULL)
+    // The worker admits only one healthy publisher per process and session.
+    // A failed stream may flush buffered records after its successor has begun.
+    // Check the other logs in either order, even after event reclamation.
+    fn related_logs(&self, log: &str) -> Result<Vec<String>> {
+        let mut q = self.conn.prepare(
+            "SELECT a.log FROM streams a JOIN streams b ON b.log=?
+ WHERE a.log<>b.log AND (json_extract(a.checkpoint,'$.closed')=1 OR a.paused IS NOT NULL
+ OR a.fault IS NOT NULL OR b.fault IS NOT NULL OR b.paused IS NOT NULL)
  AND json_extract(a.binding,'$.pid','$.start_ticks','$.boot','$.child','$.born','$.cli','$.session')
  = json_extract(b.binding,'$.pid','$.start_ticks','$.boot','$.child','$.born','$.cli','$.session')
- AND json_extract(b.binding,'$.pid') IS NOT NULL")?;
+ AND json_extract(b.binding,'$.pid') IS NOT NULL",
+        )?;
         let logs = q
             .query_map([log], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(logs)
     }
+    // Include unbound registrations so an explicit open cannot outrun first binding.
     pub fn check_instance(&self, instance: &str, i: &super::worker::Identity) -> Result<()> {
         self.check_file()?;
         let duplicate: bool = self.conn.query_row(
@@ -697,9 +700,13 @@ impl Store {
         ids: &[(String, Option<u64>)],
     ) -> Result<Vec<u64>> {
         self.check_file()?;
-        if checkpoint.is_some() && !facts.is_empty() && !self.predecessors.contains_key(log) {
-            self.predecessors
-                .insert(log.to_owned(), self.predecessors(log)?);
+        // Refresh on close since a replacement can have opened since the last poll.
+        if checkpoint.is_some_and(|(_, state)| state["closed"] == true) {
+            self.related_logs.remove(log);
+        }
+        if checkpoint.is_some() && !facts.is_empty() && !self.related_logs.contains_key(log) {
+            self.related_logs
+                .insert(log.to_owned(), self.related_logs(log)?);
         }
         let tx = self.conn.transaction()?;
         let (mut high, paused): (u64, Option<String>) = tx
@@ -717,7 +724,7 @@ impl Store {
             let key = f.key.to_string();
             if f.key[0] == "file" && f.event["type"] != "exited" {
                 let mut duplicate = false;
-                for old in self.predecessors.get(log).into_iter().flatten() {
+                for old in self.related_logs.get(log).into_iter().flatten() {
                     if tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM receipts WHERE log=? AND source=?)",
                         params![old, key],
@@ -740,7 +747,7 @@ impl Store {
                     for (n, input) in inputs.iter().enumerate() {
                         let source = json!(["settled", input]).to_string();
                         let mut prior = false;
-                        for old in self.predecessors.get(log).into_iter().flatten() {
+                        for old in self.related_logs.get(log).into_iter().flatten() {
                             if tx.query_row(
                                 "SELECT EXISTS(SELECT 1 FROM receipts WHERE log=? AND source=?)",
                                 params![old, source],
@@ -879,6 +886,9 @@ impl Store {
         self.directory
             .sync_all()
             .map_err(|_| Failure("retry_storage"))?;
+        if checkpoint.is_some_and(|(_, state)| state["closed"] == true) {
+            self.related_logs.remove(log);
+        }
         Ok(positions)
     }
     pub fn save(&mut self, log: &str, rev: u64, state: &Value, facts: &[Fact]) -> Result<Vec<u64>> {

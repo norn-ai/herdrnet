@@ -653,6 +653,8 @@ Linux のローカルサーバーで `agent.events.info` を呼び、第 2 世�
 
 ローカルの `agent.events.close` に `params={"log_id":"L","instance":"I"}` を渡します。一致すれば再試行でも `result.stream={"log_id":"L","instance":"I","closed":true}` が返ります。エラーは `unknown_log` または `instance_mismatch` です。明示的な終了では `exited`（`reason="detached"`、`gap_from_byte`）を一度記録し、リーダーとカーソル、通常の保持期間内のイベントを残します。同じプロセスとセッションが配信可能な間は停止中でも別のインスタンスに `instance_conflict` が返ります。終了後や永続的なソース障害後は欠落範囲を照合し、新しいインスタンスで `start=process` を指定します。旧ログの受領記録で回収後も重複を防ぎます。`start=takeover` は欠落部分を含む既存の全バイトを飛ばします。
 
+障害後に新しいログを開いてから古いログを閉じる場合、終了順序は問いません。どちらも保留中の記録を配信する前に相手の受領記録を確認します。
+
 書き込み権限の引き継ぎに成功すると `journal.transfer=verified` を返します。`release_unconfirmed` または `handoff_interrupted` の場合は連続性を確認してください。終了時に元のファイル記述子がなければ、終了イベントの `drain_complete` は false になり、終了イベントと再読ページは欠落の開始位置 `gap_from_byte` を返します。上限は不明です。コミット済みのイベントは再読できます。起動時に `journal.loading` が真なら、復元待ちのストリームがあります。
 
 `journal.handoff_error` は引き継ぎ元の書き込みバリアのエラーを記録します。現在の状態は `journal.error` で確認します。状態更新中は一時的に `journal_busy` を返す場合があります。排他ロックの取得待ちは `writer_busy` です。競合が 10 秒続くと `writer_lock_stalled`、`action_required=true`、`elapsed_ms` を返します。理由は引き継ぎ時には `previous_writer_not_released`、通常起動時には `writer_lock_held` です。ロック保持プロセスとストレージを確認してください。同じジャーナルを使うストリームは一時的に利用できません。未確認ファイルを保持してください。バックグラウンドで再試行し、ロック取得後にジャーナルの検証に成功すると自動復旧します。

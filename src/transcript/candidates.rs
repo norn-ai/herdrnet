@@ -36,7 +36,7 @@ impl Reader {
         self.evidence.history == ClaudeHistory::OldInput
     }
 
-    fn input(&mut self, id: String, at: Option<u64>, queued: bool) -> Check {
+    fn input(&mut self, id: String, at: Option<u64>, queued: bool, content: &Value) -> Check {
         if at.ok_or("missing_start")? / 1000 < self.since {
             return Ok(());
         }
@@ -55,7 +55,7 @@ impl Reader {
             self.evidence.before_tool.clear();
             self.stuck = false;
         }
-        self.inputs.push(id);
+        self.record_input(id, content);
         Ok(())
     }
 
@@ -154,6 +154,7 @@ impl Reader {
                 required(&row["uuid"])?.into(),
                 at,
                 row["promptSource"] == "queued",
+                &msg["content"],
             )?;
             self.format_verified = true;
             return Ok(());
@@ -250,7 +251,12 @@ impl Reader {
             let id = row["step_index"].as_u64().ok_or("missing_step")?;
             self.format_verified = true;
             // Only the journal can distinguish an active tool from a stopped turn.
-            return self.input(id.to_string(), at, self.decisions.is_some());
+            return self.input(
+                id.to_string(),
+                at,
+                self.decisions.is_some(),
+                &row["content"],
+            );
         }
         if row["type"] == "PLANNER_RESPONSE"
             && (!row["status"].is_string() || !row["source"].is_string())
@@ -266,7 +272,7 @@ impl Reader {
                     return Ok(());
                 }
                 if row["status"] == "DONE" {
-                    self.begin_continuation(&step.to_string(), None);
+                    self.agy_resume(step);
                 }
             }
         }

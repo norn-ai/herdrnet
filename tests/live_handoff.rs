@@ -2871,7 +2871,7 @@ fn check_journal_transfer(delay_release: bool, downgrade: bool) {
     fs::write(
         &script,
         format!(
-            "exec 3>>{}\necho online\nread -r input\n",
+            "exec 3>>{}\necho online\nwhile IFS= read -r input; do printf '%s\\n' \"$input\" >> prompts; done\n",
             rollout.display()
         ),
     )
@@ -2892,6 +2892,8 @@ fn check_journal_transfer(delay_release: bool, downgrade: bool) {
     let open = || {
         call("agent.events.open",json!({"target":pane,"instance":"fixture","session_id":"main","reader":"a","start":"process"}))["stream"].clone()
     };
+    let terminal = agent_info(&api, pane_id)["terminal_id"].clone();
+    assert!(terminal.is_string());
     let registered = open();
     assert_eq!(
         registered["binding"]["boot"],
@@ -3031,6 +3033,7 @@ fn check_journal_transfer(delay_release: bool, downgrade: bool) {
     }
     wait_for_writer();
     let page = wait(1);
+    assert_eq!(agent_info(&api, pane_id)["terminal_id"], terminal);
     assert_eq!(page["events"][0]["seq"], 1);
     assert_eq!(info()["journal_id"], identity);
     assert_eq!(open()["log_id"], log);
@@ -3072,6 +3075,34 @@ for _ in range(2):
             String::from_utf8_lossy(&client.stderr)
         );
         assert_eq!(wait(3)["last_seq"], 3);
+        use sha2::{Digest, Sha256};
+        let delivered = call(
+            "agent.prompt",
+            json!({"target":pane,"text":"journal input"}),
+        );
+        assert_eq!(delivered["agent"]["terminal_id"], terminal);
+        let token = format!("{:x}", Sha256::digest(b"proof"));
+        let until = Instant::now() + Duration::from_secs(4);
+        let input = loop {
+            let value = fs::read_to_string(base.join("prompts")).unwrap_or_default();
+            if !value.is_empty() {
+                break value;
+            }
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            input.trim(),
+            format!("[herdr-prompt:{token}] journal input")
+        );
+        item(
+            json!({"type":"UserMessage","id":"prompt","content":[{"type":"text","text":input.trim()}]}),
+        );
+        event(json!({"type":"turn_aborted","turn_id":"one"}));
+        assert_eq!(
+            wait(4)["events"][3]["event"]["prompt_ids"],
+            json!([null, token])
+        );
     }
     let state = info();
     call("server.stop", json!({}));

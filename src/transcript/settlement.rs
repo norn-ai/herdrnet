@@ -8,6 +8,8 @@ pub(super) struct Continuation {
     parent: Option<String>,
     tasks: std::collections::BTreeMap<String, String>,
     background: bool,
+    #[serde(default)]
+    agy_parent: Option<String>,
 }
 
 #[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -158,6 +160,17 @@ impl Reader {
         self.settlement.candidate = event.map(|e| source_id(&self.cli, &self.session, e));
     }
 
+    pub(super) fn agy_resume(&mut self, step: u64) {
+        // A Stop can precede idle by the lifetime of a background command.
+        // A subsequent planner response must not replace that stopped answer.
+        if self.settlement.confirmed && self.settlement.background {
+            self.close_status("background_stop", false);
+        }
+        if self.turn.is_none() {
+            let parent = self.continuation.agy_parent.take();
+            self.begin_continuation(&step.to_string(), parent);
+        }
+    }
     pub(super) fn agy_step(&mut self, row: &Value) {
         self.continued();
         self.settlement.tool = row["tool_calls"]
@@ -198,6 +211,9 @@ impl Reader {
         {
             self.last_stop = seq;
             self.settlement.background = proof.background.is_some();
+            if self.settlement.background && self.continuation.agy_parent.is_none() {
+                self.continuation.agy_parent.clone_from(&self.turn);
+            }
             self.settlement.confirmed = true;
             return true;
         }

@@ -111,6 +111,8 @@ pub(crate) struct Reader {
     continuation: settlement::Continuation,
     turn: Option<String>,
     inputs: Vec<String>,
+    #[serde(default)]
+    prompt_ids: Vec<Option<String>>,
     seen: HashSet<String>,
     finished: HashSet<String>,
     pending: Option<Value>,
@@ -428,7 +430,39 @@ impl Reader {
         Ok(())
     }
 
+    fn record_input(&mut self, native: String, content: &Value) {
+        // Store only the reserved request token. Input bodies never enter checkpoints.
+        let text = content.as_str().or_else(|| {
+            let first = content.as_array()?.first()?;
+            (first["type"] == "text")
+                .then(|| first["text"].as_str())
+                .flatten()
+        });
+        let token = text
+            .and_then(|s| s.strip_prefix("[herdr-prompt:"))
+            .and_then(|s| s.split_once("] "))
+            .map(|(token, _)| token)
+            .filter(|s| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+        self.prompt_ids.resize(self.inputs.len(), None);
+        self.prompt_ids.push(token.map(str::to_owned));
+        self.inputs.push(native);
+    }
+
     fn publish(&mut self, mut event: Value) {
+        if matches!(
+            event["type"].as_str(),
+            Some("turn.started" | "turn.ended" | "exited")
+        ) {
+            if let Some(inputs) = event["inputs"].as_array() {
+                let n = inputs.len();
+                self.prompt_ids.resize(n, None);
+                event["prompt_ids"] = json!(self.prompt_ids);
+            }
+        }
         let Some(seq) = self.seq.checked_add(1) else {
             self.paused = Some(INVALID_SEQUENCE);
             return;
@@ -539,11 +573,18 @@ impl Reader {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn open_inputs(&self) -> Value {
+        json!({"turn_id":self.turn,"inputs":self.inputs,"prompt_ids":self.prompt_ids})
+    }
+    #[cfg(target_os = "linux")]
     pub(crate) fn exit_journal(&mut self, error: Option<&str>) {
+        if self.can_settle() {
+            self.close_status("exit", false);
+        }
         let mut event = exit_event(self.turn.as_deref(), error);
         // An open turn may contain queued input IDs absent from every reply.
         // Process exit terminates them without inventing completion evidence.
-        if self.turn.is_some() && matches!(self.cli.as_str(), "claude" | "agy") {
+        if self.turn.is_some() {
             event["inputs"] = json!(self.inputs);
         }
         self.publish_exit(event);

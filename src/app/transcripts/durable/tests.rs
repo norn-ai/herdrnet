@@ -1775,3 +1775,139 @@ fn continuation_settles_inputs_joined_after_its_start() {
         assert_eq!(reply["turn_id"], end["turn_id"]);
     }
 }
+
+#[test]
+fn exit_uses_evidence_before_idle() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    for cli in ["claude", "agy"] {
+        for cancelled in [false, true] {
+            let mut l = Lab::new(cli);
+            let r = candidate_rows(cli);
+            l.add(&[r[0].clone(), r.last().unwrap().clone()]);
+            if cancelled {
+                if cli == "agy" {
+                    l.add(&[json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":7,"status":"CANCELED"})]);
+                } else {
+                    let mut u = r[0].clone();
+                    u.as_object_mut().unwrap().remove("promptSource");
+                    u["uuid"] = json!("cancel");
+                    u["rowSource"] = json!("harness");
+                    u["message"]["content"] = json!("[Request interrupted by user]");
+                    u["interruptedMessageId"] = json!("m4");
+                    l.add(&[u]);
+                }
+            } else if cli == "claude" {
+                l.add(&[summary("r4")]);
+            }
+            l.poll(stopped("Choose?"), false).unwrap();
+            l.lane
+                .retire(&mut l.db, &l.log, &l.b, &Sweep::new(Instant::now()))
+                .unwrap();
+            let e = l.events();
+            assert_eq!(
+                e[1]["event"]["reason"],
+                if cancelled { "cancelled" } else { "completed" },
+                "{e:?}"
+            );
+            assert_eq!(e[2]["event"]["type"], "exited");
+            assert!(e[2]["event"]["inputs"].is_null());
+        }
+    }
+}
+
+#[test]
+fn rewind_retains_latest_unsettled_inputs() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    let mut l = Lab::new("claude");
+    let r = candidate_rows("claude");
+    l.add(&r[..1]);
+    l.poll(idle(1), false).unwrap();
+    let mut b = r[0].clone();
+    b["uuid"] = json!("B");
+    l.add(&[b, r[1].clone()]);
+    l.poll(idle(2), false).unwrap();
+    assert_eq!(l.events()[0]["event"]["inputs"], json!(["input"]));
+    l.resume();
+    l.lane
+        .retire(&mut l.db, &l.log, &l.b, &Sweep::new(Instant::now()))
+        .unwrap();
+    let e = l.events();
+    assert_eq!(e[1]["event"]["inputs"], json!(["B"]), "{e:?}");
+}
+
+#[test]
+fn agy_background_report_cannot_replace_foreground_final() {
+    let mut l = Lab::new("agy");
+    let r = candidate_rows("agy");
+    let mut busy = Status::default();
+    busy.agy.background = Some(1_800_000_000_000_000_000);
+    l.add(&[r[0].clone(), r[3].clone()]);
+    l.poll(busy, false).unwrap();
+    let mut b = r[0].clone();
+    b["step_index"] = json!(5);
+    let mut answer = r[4].clone();
+    answer["step_index"] = json!(6);
+    busy.agy.background = Some(1_800_000_000_000_000_001);
+    l.add(&[b, answer]);
+    l.poll(busy, false).unwrap();
+    l.resume();
+    let mut report = r[3].clone();
+    report["step_index"] = json!(7);
+    l.add(&[report]);
+    let mut stop = stopped("waiting");
+    stop.agy.stop.as_mut().unwrap().0 += 2;
+    l.twice(stop);
+    let e = l.events();
+    assert_eq!(e[3]["event"]["final"], e[2]["source_id"], "{e:?}");
+    assert_eq!(e[4]["event"]["inputs"], json!([]));
+    assert_eq!(e[4]["event"]["continues_turn_id"], "0");
+}
+
+#[test]
+fn prompt_ids_follow_native_inputs_across_replay() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    let prompt = "ab".repeat(32);
+    let tagged = format!("[herdr-prompt:{prompt}] sample");
+    for cli in ["claude", "agy", "codex"] {
+        let mut l = Lab::new(cli);
+        let mut rows = if cli == "codex" {
+            crate::transcript::tests::codex()
+        } else {
+            candidate_rows(cli)[..1].to_vec()
+        };
+        match cli {
+            "codex" => rows[2]["payload"]["item"]["content"][0]["text"] = json!(tagged),
+            "agy" => rows[0]["content"] = json!(tagged),
+            _ => rows[0]["message"]["content"] = json!(tagged),
+        }
+        l.add(&rows);
+        l.file = fs::File::open(l.root.join("transcript")).unwrap();
+        l.poll(idle(1), false).unwrap();
+        l.resume();
+        l.lane
+            .retire(&mut l.db, &l.log, &l.b, &Sweep::new(Instant::now()))
+            .unwrap();
+        let e = l.events();
+        let exit = &e.last().unwrap()["event"];
+        assert_eq!(exit["prompt_ids"], json!([prompt]), "{cli}: {e:?}");
+        assert_eq!(exit["inputs"].as_array().unwrap().len(), 1);
+    }
+    let mut l = Lab::new("claude");
+    let mut first = candidate_rows("claude")[0].clone();
+    let mut second = first.clone();
+    first["message"]["content"] = json!([{"type":"text","text":tagged}]);
+    second["uuid"] = json!("owner");
+    second["promptSource"] = json!("queued");
+    l.add(&[first, second]);
+    l.poll(idle(1), false).unwrap();
+    l.lane
+        .retire(&mut l.db, &l.log, &l.b, &Sweep::new(Instant::now()))
+        .unwrap();
+    assert_eq!(l.events()[0]["event"]["prompt_ids"], json!([prompt, null]));
+}

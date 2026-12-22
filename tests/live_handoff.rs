@@ -61,6 +61,22 @@ fn spawn_server_with_env(
     api_socket: &Path,
     extra_env: &[(&str, &str)],
 ) -> SpawnedHerdr {
+    spawn_server_binary(
+        Path::new(env!("CARGO_BIN_EXE_herdr")),
+        config_home,
+        runtime_dir,
+        api_socket,
+        extra_env,
+    )
+}
+
+fn spawn_server_binary(
+    binary: &Path,
+    config_home: &Path,
+    runtime_dir: &Path,
+    api_socket: &Path,
+    extra_env: &[(&str, &str)],
+) -> SpawnedHerdr {
     fs::create_dir_all(config_home.join("herdr")).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
     if !config_home.join("herdr/config.toml").exists() {
@@ -79,7 +95,7 @@ fn spawn_server_with_env(
             pixel_height: 0,
         })
         .unwrap();
-    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_herdr"));
+    let mut cmd = CommandBuilder::new(binary);
     cmd.arg("server");
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
@@ -3199,7 +3215,6 @@ for _ in range(2):
             String::from_utf8_lossy(&client.stderr)
         );
         assert_eq!(wait(3)["last_seq"], 3);
-        use sha2::{Digest, Sha256};
         let delivered = call(
             "agent.prompt",
             json!({"target":pane,"text":"journal input"}),
@@ -3229,18 +3244,16 @@ for _ in range(2):
             assert!(Instant::now() < until);
             thread::sleep(Duration::from_millis(20));
         };
-        let tokens =
-            ["proof", "controlled"].map(|id| format!("{:x}", Sha256::digest(id.as_bytes())));
         for (i, line) in input.lines().enumerate() {
-            assert_eq!(line, format!("[h:{:010x}] journal input", i + 1));
+            assert_eq!(line, "journal input", "{i}");
             item(
                 json!({"type":"UserMessage","id":format!("prompt-{i}"),"content":[{"type":"text","text":line}]}),
             );
         }
         event(json!({"type":"turn_aborted","turn_id":"one"}));
         assert_eq!(
-            wait(4)["events"][3]["event"]["prompt_ids"],
-            json!([null, tokens[0], tokens[1]])
+            wait(4)["events"][3]["event"]["inputs"],
+            json!(["u", "prompt-0", "prompt-1"])
         );
     }
     let state = info();
@@ -3573,15 +3586,12 @@ fn cold_claude_restore(interrupted: bool) {
             assert!(Instant::now() < until, "{page} {}", journal());
             thread::sleep(Duration::from_millis(30));
         }
-        assert_eq!(
-            call("agent.prompt", json!({"target":pane,"text":"hello"}))["marked"],
-            true
-        );
+        call("agent.prompt", json!({"target":pane,"text":"hello"}));
         let until = Instant::now() + Duration::from_secs(10);
         loop {
             if let Ok(input) = fs::read_to_string(base.join("first-input")) {
                 if input.contains("hello") {
-                    assert!(input.contains("[h:"), "{input}");
+                    assert_eq!(input, "hello\n");
                     break;
                 }
             }
@@ -3722,6 +3732,187 @@ fn cold_claude_restore(interrupted: bool) {
     call("server.stop", json!({}));
 }
 
+/// Hands over from a real server that still marked prompts, in the middle of
+/// a Claude turn whose checkpoint is behind events it already committed.
+/// `HERDR_TEST_MARKED_SERVER` names a build of a75043fc.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs HERDR_TEST_MARKED_SERVER, a herdr binary that marks prompts"]
+fn live_handoff_from_a_marking_server_keeps_a_claude_turn_publishing_once() {
+    use serde_json::json;
+    let old = PathBuf::from(
+        std::env::var_os("HERDR_TEST_MARKED_SERVER").expect("HERDR_TEST_MARKED_SERVER"),
+    );
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let _cleanup = Cleanup(&base);
+    let runtime = base.join("runtime");
+    let api = runtime.join("herdr.sock");
+    let mut server = spawn_server_binary(
+        &old,
+        &base.join("config"),
+        &runtime,
+        &api,
+        &[
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", base.to_str().unwrap()),
+            ("XDG_STATE_HOME", base.to_str().unwrap()),
+        ],
+    );
+    wait_for_socket(&api, Duration::from_secs(10));
+    register_runtime_dir(&runtime);
+    let call = |method: &str, params: serde_json::Value| {
+        let v = request(&api, json!({"id":"proof","method":method,"params":params}));
+        assert!(v.get("error").is_none(), "{method} {v}");
+        v["result"].clone()
+    };
+    let pane = call("workspace.create", json!({"cwd":base,"focus":true}))["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(
+        base.join("claude"),
+        "echo online; read -r line; echo \"$line\" > received; \
+         while [ ! -f redraw ]; do sleep 0.05; done; echo ready; read line",
+    )
+    .unwrap();
+    call(
+        "pane.send_input",
+        json!({"pane_id":pane,"text":"HERDR_AGENT=claude /bin/sh ./claude","keys":["Enter"]}),
+    );
+    wait_for_agent(&api, &pane, "Claude fixture", |r| {
+        r["result"]["agent"]["agent"] == "claude"
+    });
+    call(
+        "pane.report_agent_session",
+        json!({"pane_id":pane,"agent":"claude","source":"herdr:claude","seq":1,"agent_session_id":"main","session_start_source":"startup"}),
+    );
+    let file = base.join(".claude/projects/-fixture/main.jsonl");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "").unwrap();
+    let open = json!({"target":pane,"instance":"fixture","session_id":"main","reader":"a",
+        "start":"process","features":["turn_started"]});
+    // The pid the registry must name is only known from a registration.
+    let probe = call("agent.events.open", open.clone())["stream"].clone();
+    let pid = probe["binding"]["pid"].as_u64().unwrap();
+    let born = probe["binding"]["start_ticks"].to_string();
+    fs::create_dir_all(base.join(".claude/sessions")).unwrap();
+    fs::write(base.join(format!(".claude/sessions/{pid}.json")),json!({"pid":pid,"procStart":born,"sessionId":"main","entrypoint":"cli","kind":"interactive","cwd":"/fixture"}).to_string()).unwrap();
+    let log = probe["log_id"].clone();
+    let read = || call("agent.events", json!({"log_id":log,"reader":"a"}))["stream"].clone();
+    let until = Instant::now() + Duration::from_secs(10);
+    while read()["paused"] != "awaiting_records" {
+        assert!(Instant::now() < until, "{}", read());
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(
+        call("agent.prompt", json!({"target":pane,"text":"sample"}))["marked"],
+        true
+    );
+    let prompt = loop {
+        let line = fs::read_to_string(base.join("received")).unwrap_or_default();
+        if line.ends_with('\n') {
+            break line.trim_end().to_owned();
+        }
+        assert!(Instant::now() < until, "the prompt never reached Claude");
+        thread::sleep(Duration::from_millis(30));
+    };
+    assert!(prompt.starts_with("[h:"), "{prompt}");
+    // One write, so the server reads all rows on one page. The last text block
+    // still waits for its tool call, which keeps the checkpoint behind the
+    // turn.started committed from that page.
+    let append = |rows: &[serde_json::Value]| {
+        let mut text = String::new();
+        for row in rows {
+            let mut row = row.clone();
+            row["sessionId"] = json!("main");
+            row["isSidechain"] = json!(false);
+            row["entrypoint"] = json!("cli");
+            row["version"] = json!("2.1.352");
+            row["timestamp"] = json!("2099-01-01T00:00:00Z");
+            text.push_str(&format!("{row}\n"));
+        }
+        let mut out = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        out.write_all(text.as_bytes()).unwrap();
+    };
+    let block = |id: &str, message: &str, index: u64, reason: &str, content: serde_json::Value| json!({"type":"assistant","uuid":id,"apiBlockIndex":index,"madeBy":"model","message":{"id":message,"role":"assistant","type":"message","model":"sample","stop_reason":reason,"content":[content]}});
+    let wait = |count: usize| {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let page = read();
+            assert_ne!(page["paused"], "source_conflict", "{page}");
+            if page["events"].as_array().unwrap().len() >= count {
+                return page;
+            }
+            assert!(Instant::now() < until, "{page}");
+            thread::sleep(Duration::from_millis(30));
+        }
+    };
+    let text = |id: &str, message: &str, stop: &str| {
+        block(id, message, 0, stop, json!({"type":"text","text":id}))
+    };
+    let tool = |id: &str, message: &str| {
+        [
+            block(
+                id,
+                message,
+                1,
+                "tool_use",
+                json!({"type":"tool_use","id":id,"name":"Read","input":{}}),
+            ),
+            json!({"type":"user","uuid":format!("{id}-result"),"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"sample"}]}}),
+        ]
+    };
+    let [call_first, first_result] = tool("call", "first");
+    append(&[
+        json!({"type":"user","uuid":"input","promptSource":"typed","message":{"role":"user","content":prompt}}),
+        text("first", "first", "tool_use"),
+        call_first,
+        first_result,
+        text("checking", "checking", "tool_use"),
+    ]);
+    let before = wait(2);
+    assert_eq!(before["events"][0]["event"]["type"], "turn.started");
+    assert!(
+        before["events"][0]["event"]["prompt_ids"][0].is_string(),
+        "{before}"
+    );
+
+    call(
+        "server.live_handoff",
+        json!({"import_exe":env!("CARGO_BIN_EXE_herdr")}),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "old server did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+    wait_for_api(&api, Duration::from_secs(10));
+    let [call_again, again_result] = tool("again", "checking");
+    append(&[
+        call_again,
+        again_result,
+        text("last", "last", "end_turn"),
+        json!({"type":"system","subtype":"stop_hook_summary","parentUuid":"last","preventedContinuation":false}),
+    ]);
+    fs::write(base.join("redraw"), "").unwrap();
+    let after = wait(5);
+    let events = after["events"].as_array().unwrap();
+    assert!(after["paused"].is_null(), "{after}");
+    assert_eq!(events[..2], before["events"].as_array().unwrap()[..2]);
+    let types: Vec<_> = events
+        .iter()
+        .map(|e| e["event"]["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        ["turn.started", "reply", "reply", "reply", "turn.ended"],
+        "{after}"
+    );
+    assert!(events[4]["event"].get("prompt_ids").is_none(), "{after}");
+    call("server.stop", json!({}));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn official_requests_follow_the_journal_and_waiting_socket() {
@@ -3859,10 +4050,7 @@ while read -r input; do [ "$input" = exit ] && break; echo "$input" >> received;
                 assert!(Instant::now() < until, "{p}");
                 thread::sleep(Duration::from_millis(30));
             }
-            assert_eq!(
-                call("agent.prompt", json!({"target":pane,"text":"first"}))["marked"],
-                true
-            );
+            call("agent.prompt", json!({"target":pane,"text":"first"}));
             while !fs::read_to_string(base.join("received"))
                 .unwrap_or_default()
                 .contains("first")

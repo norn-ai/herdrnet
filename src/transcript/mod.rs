@@ -127,8 +127,6 @@ pub(crate) struct Reader {
     calls: features::Calls,
     turn: Option<String>,
     inputs: Vec<String>,
-    #[serde(default)]
-    prompt_ids: Vec<Option<String>>,
     seen: HashSet<String>,
     finished: HashSet<String>,
     pending: Option<Value>,
@@ -451,42 +449,7 @@ impl Reader {
         Ok(())
     }
 
-    fn record_input(&mut self, native: String, content: &Value) {
-        // Store only the reserved request token. Input bodies never enter checkpoints.
-        let text = content.as_str().or_else(|| {
-            let first = content.as_array()?.first()?;
-            (first["type"] == "text")
-                .then(|| first["text"].as_str())
-                .flatten()
-        });
-        // A CLI may merge our paste with an invisible draft. Only reserved
-        // tokens resolve to digests in the journal writer.
-        let token = text.and_then(|s| {
-            s.match_indices("[h:").find_map(|(at, _)| {
-                let marker = s.get(at + 3..at + 15)?;
-                let token = marker.strip_suffix("] ")?;
-                token
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    .then_some(token)
-            })
-        });
-        self.prompt_ids.resize(self.inputs.len(), None);
-        self.prompt_ids.push(token.map(str::to_owned));
-        self.inputs.push(native);
-    }
-
     fn publish(&mut self, mut event: Value) {
-        if matches!(
-            event["type"].as_str(),
-            Some("turn.started" | "turn.ended" | "exited")
-        ) {
-            if let Some(inputs) = event["inputs"].as_array() {
-                let n = inputs.len();
-                self.prompt_ids.resize(n, None);
-                event["prompt_ids"] = json!(self.prompt_ids);
-            }
-        }
         let Some(seq) = self.seq.checked_add(1) else {
             self.paused = Some(INVALID_SEQUENCE);
             return;
@@ -598,7 +561,7 @@ impl Reader {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn open_inputs(&self) -> Value {
-        json!({"turn_id":self.turn,"inputs":self.inputs,"prompt_ids":self.prompt_ids})
+        json!({"turn_id":self.turn,"inputs":self.inputs})
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn exit_journal(&mut self, error: Option<&str>) {

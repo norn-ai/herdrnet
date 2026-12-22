@@ -52,20 +52,9 @@ pub struct WorktreeRemoveResult {
     pub result: Result<(), String>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[derive(Debug)]
-pub(crate) struct ReservedPrompt {
-    pub id: String,
-    pub params: crate::api::schema::AgentPromptParams,
-    pub terminal: String,
-    pub child: u32,
-    pub reply: std::sync::mpsc::Sender<String>,
-}
 /// An event from a background task to the main loop.
 #[derive(Debug)]
 pub enum AppEvent {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    ReservedPrompt(Box<ReservedPrompt>, String),
     /// A pane's child process exited.
     PaneDied {
         pane_id: PaneId,

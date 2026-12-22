@@ -472,7 +472,6 @@ impl Lane {
             let mut event = crate::transcript::exit_event(open["turn_id"].as_str(), Some(reason));
             event["session_id"] = json!(b.session);
             event["inputs"] = open["inputs"].clone();
-            event["prompt_ids"] = open["prompt_ids"].clone();
             exit = Some(vec![Fact::new(
                 crate::transcript::source_id(&b.cli, &b.session, &event),
                 event,

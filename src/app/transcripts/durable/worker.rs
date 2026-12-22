@@ -717,7 +717,7 @@ impl Session {
                     .to_string();
                 // register already committed. If loading fails, another full
                 // pass must account for this registration before a negative
-                // lookup can authorize an unmarked prompt.
+                // lookup can authorize a prompt.
                 if let Err(e) = self.load(&log, binding) {
                     self.next = Some(String::new());
                     return Err(e);
@@ -1245,10 +1245,6 @@ impl Drop for HookReply {
 }
 
 enum Work {
-    Reserve(
-        Box<crate::events::ReservedPrompt>,
-        tokio::sync::mpsc::Sender<crate::events::AppEvent>,
-    ),
     ReplyCheckpoint(u32, HookReply),
     Notice(std::os::unix::net::UnixStream),
     Release(mpsc::Sender<Result<()>>),
@@ -1256,18 +1252,9 @@ enum Work {
     Tick,
     Call(Box<Request>, Reply),
 }
-fn prompt_busy(reply: Reply, id: String) {
-    let _ = reply.send(encode_error(
-        id,
-        "agent_busy",
-        "journal cannot reserve a prompt",
-    ));
-}
-
 impl Work {
     fn unavailable(self, error: Failure) {
         match self {
-            Work::Reserve(p, _) => prompt_busy(p.reply, p.id),
             Work::Call(req, reply) => respond(reply, req.id, Err(error)),
             Work::Fence(tx) => {
                 let _ = tx.send(Err(error));
@@ -1511,7 +1498,6 @@ impl Journal {
                             *state = json!({"error":"journal_not_open"});
                         }
                         match job {
-                            Work::Reserve(p, _) => prompt_busy(p.reply, p.id),
                             Work::Call(req, reply) => {
                                 respond(reply, req.id, Err(Failure("journal_missing")))
                             }
@@ -1604,22 +1590,6 @@ impl Journal {
                     }
                 };
                 match job {
-                    Work::Reserve(p, events) => {
-                        let digest = format!("{:x}", Sha256::digest(p.id.as_bytes()));
-                        match s.db.reserve_prompt(&digest) {
-                            Ok(token) => {
-                                let reply = p.reply.clone();
-                                let id = p.id.clone();
-                                if events
-                                    .try_send(crate::events::AppEvent::ReservedPrompt(p, token))
-                                    .is_err()
-                                {
-                                    prompt_busy(reply, id);
-                                }
-                            }
-                            Err(_) => prompt_busy(p.reply, p.id),
-                        }
-                    }
                     Work::Notice(_) => continue,
                     Work::Release(_) => break,
                     Work::Fence(tx) => {
@@ -1720,8 +1690,9 @@ impl App {
         let Some(pid) = child else {
             return false;
         };
-        // Calls and notices also submit input, bypassing marker reservation.
-        // A takeover may still be on a later page of the open registrations.
+        // Input opens a turn that the journal reads back, so nothing is
+        // submitted while the open registrations are being restored. A
+        // takeover may still be on a later page of them.
         if self.journal_tracks(pid).is_none() {
             return true;
         }
@@ -1790,18 +1761,6 @@ impl App {
         j.expected = id;
         j.transfer_error = issue;
         self
-    }
-    pub(crate) fn reserve_prompt(&self, p: crate::events::ReservedPrompt) {
-        let reply = p.reply.clone();
-        let id = p.id.clone();
-        if self
-            .transcripts
-            .journal
-            .submit(Work::Reserve(Box::new(p), self.event_tx.clone()))
-            .is_err()
-        {
-            prompt_busy(reply, id);
-        }
     }
     pub(crate) fn journal_tracks(&self, child: u32) -> Option<bool> {
         let journal = &self.transcripts.journal;
@@ -5379,7 +5338,6 @@ mod recovery_tests {
             )
             .unwrap();
             db.register("instance", "reader", &json!(identity)).unwrap();
-            assert_eq!(db.reserve_prompt("earlier").unwrap(), "0000000001");
             if handoff {
                 db.mark_transfer().unwrap();
                 app = app.expect_journal(Some(db.id().unwrap()), None);
@@ -5410,85 +5368,15 @@ mod recovery_tests {
                 .fence(Duration::from_secs(5))
                 .unwrap();
             let reply = prompt(&mut app);
-            app.transcripts
-                .journal
-                .fence(Duration::from_secs(5))
-                .unwrap();
-            let event = app.event_rx.try_recv().unwrap();
-            app.handle_internal_event(event);
             let result = reply.recv_timeout(Duration::from_secs(3)).unwrap();
             assert!(result.contains("agent_prompted"), "{result}");
-            let response: Value = serde_json::from_str(&result).unwrap();
-            assert_eq!(response["result"]["marked"], true);
-            let text = bytes.try_recv().unwrap();
-            assert!(
-                String::from_utf8_lossy(&text).contains("[h:0000000002] new input"),
-                "{text:?}"
-            );
-            assert_eq!(bytes.try_recv().unwrap().as_ref(), b"\r");
-            for change in ["terminal", "child", "registration"] {
-                let response = prompt(&mut app);
-                app.transcripts
-                    .journal
-                    .fence(Duration::from_secs(5))
-                    .unwrap();
-                let mut event = app.event_rx.try_recv().unwrap();
-                let crate::events::AppEvent::ReservedPrompt(p, _) = &mut event else {
-                    panic!()
-                };
-                match change {
-                    "terminal" => p.terminal.push_str("-old"),
-                    "child" => p.child += 1,
-                    _ => app
-                        .transcripts
-                        .journal
-                        .tracked
-                        .lock()
-                        .unwrap()
-                        .children
-                        .clear(),
-                }
-                app.handle_internal_event(event);
-                let response: Value =
-                    serde_json::from_str(&response.recv_timeout(Duration::from_secs(3)).unwrap())
-                        .unwrap();
-                assert_eq!(
-                    response["error"]["code"],
-                    if change == "registration" {
-                        "agent_busy"
-                    } else {
-                        "instance_mismatch"
-                    }
-                );
-                assert!(bytes.try_recv().is_err());
-            }
-            app.transcripts
-                .journal
-                .tracked
-                .lock()
-                .unwrap()
-                .children
-                .insert(pid);
-            let (tx, rx) = mpsc::channel();
-            let req=serde_json::from_value(json!({"id":"slash","method":"agent.prompt","params":{"target":target,"text":"/compact"}})).unwrap();
-            assert!(app.handle_deferred_agent_api_request(req, tx));
-            let response: Value =
-                serde_json::from_str(&rx.recv_timeout(Duration::from_secs(3)).unwrap()).unwrap();
-            assert_eq!(response["result"]["marked"], false);
-            assert_eq!(bytes.try_recv().unwrap().as_ref(), b"/compact");
+            assert_eq!(bytes.try_recv().unwrap().as_ref(), b"new input");
             assert_eq!(bytes.try_recv().unwrap().as_ref(), b"\r");
             app.terminal_runtimes
                 .get(&id)
                 .unwrap()
                 .test_process_pty_bytes("❯ unsent draft".as_bytes());
             let reply = prompt(&mut app);
-            app.transcripts
-                .journal
-                .fence(Duration::from_secs(5))
-                .unwrap();
-            if let Ok(event) = app.event_rx.try_recv() {
-                app.handle_internal_event(event);
-            }
             let res: Value =
                 serde_json::from_str(&reply.recv_timeout(Duration::from_secs(3)).unwrap()).unwrap();
             assert_eq!(res["error"]["code"], "agent_busy", "{res}");

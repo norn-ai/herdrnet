@@ -1751,9 +1751,9 @@ fn claude_row(mut row: Value) -> Value {
     }
     row
 }
-fn claude_prompt(uuid: &str, source: &str, token: &str) -> Value {
+fn claude_prompt(uuid: &str, source: &str) -> Value {
     claude_row(
-        json!({"type":"user","uuid":uuid,"promptSource":source,"message":{"content":format!("[h:{token}] private")}}),
+        json!({"type":"user","uuid":uuid,"promptSource":source,"message":{"content":"private"}}),
     )
 }
 fn claude_tool_use(uuid: &str, call: &str) -> Value {
@@ -1770,7 +1770,7 @@ fn claude_tool_result(uuid: &str, call: &str, is_error: Option<bool>) -> Value {
 }
 fn claude_tool_turn() -> Vec<Value> {
     vec![
-        claude_prompt("input", "typed", "000000011f"),
+        claude_prompt("input", "typed"),
         claude_tool_use("t1", "call1"),
         claude_tool_result("r1", "call1", Some(false)),
     ]
@@ -1797,7 +1797,6 @@ fn requested_features_publish_the_root_turn_and_tool_calls_before_any_text() {
     assert_eq!(e[0]["source"], "claude");
     assert_eq!(e[0]["turn_id"], "input");
     assert_eq!(e[0]["inputs"], json!(["input"]));
-    assert_eq!(e[0]["prompt_ids"], json!(["000000011f"]));
     assert_eq!(e[0]["source_at_ms"], 1_767_225_600_123u64);
     assert!(e[0].get("continues_turn_id").is_none());
     for (event, phase) in [(&e[1], "start"), (&e[2], "end")] {
@@ -1841,7 +1840,7 @@ fn requested_features_publish_the_root_turn_and_tool_calls_before_any_text() {
 
 #[test]
 fn claude_tool_errors_and_missing_flags_map_to_results() {
-    let mut rows = vec![claude_prompt("input", "typed", "000000011f")];
+    let mut rows = vec![claude_prompt("input", "typed")];
     for (n, is_error) in [Some(true), None].into_iter().enumerate() {
         rows.push(claude_tool_use(&format!("t{n}"), &format!("call{n}")));
         rows.push(claude_tool_result(
@@ -1874,9 +1873,9 @@ fn replay_journal(cli: &str, rows: &[Value]) -> Reader {
 #[test]
 fn queued_prompt_joins_the_running_turn_and_the_next_root_follows_its_end() {
     let mut rows = vec![
-        claude_prompt("input", "typed", "000000011f"),
+        claude_prompt("input", "typed"),
         claude_tool_use("t1", "call1"),
-        claude_prompt("joined", "queued", "0000000120"),
+        claude_prompt("joined", "queued"),
         claude_tool_result("r1", "call1", Some(false)),
     ];
     let r = replay_journal("claude", &rows);
@@ -1886,7 +1885,7 @@ fn queued_prompt_joins_the_running_turn_and_the_next_root_follows_its_end() {
     let end = of(&r, "tool").pop().unwrap();
     assert_eq!(end["inputs"], json!(["input", "joined"]));
 
-    rows.push(claude_prompt("next", "typed", "0000000121"));
+    rows.push(claude_prompt("next", "typed"));
     let r = replay_journal("claude", &rows);
     let types: Vec<_> = r.events.iter().map(|e| e["type"].clone()).collect();
     assert_eq!(
@@ -1900,7 +1899,6 @@ fn queued_prompt_joins_the_running_turn_and_the_next_root_follows_its_end() {
     let next = &r.events[4];
     assert_eq!(next["turn_id"], "next");
     assert_eq!(next["inputs"], json!(["next"]));
-    assert_eq!(next["prompt_ids"], json!(["0000000121"]));
 }
 
 #[test]
@@ -1936,7 +1934,7 @@ fn features_requested_later_skip_records_read_before_the_request() {
         since: r.offset,
     };
     rows.push(claude_tool_result("r1", "call1", Some(false)));
-    rows.push(claude_prompt("next", "typed", "0000000121"));
+    rows.push(claude_prompt("next", "typed"));
     rows.push(claude_tool_use("t2", "call2"));
     r.poll(Cursor::new(lines(&rows)), false, false);
     let types: Vec<_> = r.events.iter().map(|e| e["type"].clone()).collect();
@@ -1956,7 +1954,7 @@ fn agy_root_turn_and_positional_tool_results() {
     let rows = vec![
         agy_row(
             0,
-            json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"[h:000000011f] private"}),
+            json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"private"}),
         ),
         agy_row(
             1,
@@ -2008,7 +2006,6 @@ fn agy_root_turn_and_positional_tool_results() {
     assert_eq!(e[0]["turn_id"], "0");
     assert_eq!(e[0]["source"], "agy");
     assert_eq!(e[0]["inputs"], json!(["0"]));
-    assert_eq!(e[0]["prompt_ids"], json!(["000000011f"]));
     assert_eq!(e[0]["source_at_ms"], 1_767_225_601_000u64);
     assert_eq!(e[2]["name"], "run_command");
     assert_eq!(e[3]["name"], "read_file");

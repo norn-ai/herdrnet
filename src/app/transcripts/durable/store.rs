@@ -676,23 +676,6 @@ impl Store {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
-    // Allocate under the single writer before permitting PTY input. Never
-    // recycle identifiers, even if submitting the prompt subsequently fails.
-    pub fn reserve_prompt(&mut self, digest: &str) -> Result<String> {
-        self.check_file()?;
-        let tx = self.conn.transaction()?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS prompt_tokens(token INTEGER PRIMARY KEY AUTOINCREMENT,digest TEXT NOT NULL)")?;
-        tx.execute("INSERT INTO prompt_tokens(digest) VALUES(?)", [digest])?;
-        let token = tx.last_insert_rowid();
-        if token > 0xff_ffff_ffff {
-            return Err(Failure("sequence_exhausted"));
-        }
-        tx.commit()?;
-        self.directory
-            .sync_all()
-            .map_err(|_| Failure("retry_storage"))?;
-        Ok(format!("{token:010x}"))
-    }
     pub fn verify_instance(&self, log: &str, instance: &str) -> Result<()> {
         let matches: bool = self
             .conn
@@ -918,8 +901,15 @@ impl Store {
             }
             let mut event = f.event.clone();
             // Keep informational clocks out of receipts, including after reclamation.
+            // A boundary restored unpublished from a checkpoint of a server that
+            // marked prompts still carries `prompt_ids`, which is not published.
             if let Some(map) = event.as_object_mut() {
-                for key in ["observed_at_ms", "source_at_ms", "committed_at_ms"] {
+                for key in [
+                    "observed_at_ms",
+                    "source_at_ms",
+                    "committed_at_ms",
+                    "prompt_ids",
+                ] {
                     map.remove(key);
                 }
             }
@@ -958,36 +948,23 @@ impl Store {
                         }
                     }
                     if keep.len() != inputs.len() {
-                        for name in ["inputs", "prompt_ids"] {
-                            if let Some(items) = f.event[name].as_array() {
-                                event[name] = Value::Array(
-                                    keep.iter()
-                                        .map(|n| items.get(*n).cloned().unwrap_or_default())
-                                        .collect(),
-                                );
-                            }
-                        }
+                        event["inputs"] =
+                            Value::Array(keep.iter().map(|n| inputs[*n].clone()).collect());
                     }
                 }
             }
-            if let Some(tokens) = event.get_mut("prompt_ids").and_then(Value::as_array_mut) {
-                for token in tokens.iter_mut().filter(|v| v.is_string()) {
-                    let n = i64::from_str_radix(token.as_str().unwrap_or_default(), 16)
-                        .map_err(|_| Failure("journal_invalid"))?;
-                    let exists: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='prompt_tokens')",
-                        [],
-                        |r| r.get(0),
-                    )?;
-                    *token = if exists {
-                        json!(tx
-                            .query_row("SELECT digest FROM prompt_tokens WHERE token=?", [n], |r| r
-                                .get::<_, String>(0))
-                            .optional()?)
-                    } else {
-                        Value::Null
-                    };
-                }
+            // Servers that marked prompts hashed `prompt_ids` into the receipt
+            // of a turn boundary. That list cannot be rebuilt, so their receipts
+            // match a reparsed boundary by source alone. `plain_boundaries` lists
+            // the receipts written without it, which still compare digests.
+            let boundary = matches!(
+                event["type"].as_str(),
+                Some("turn.started" | "turn.ended" | "exited")
+            );
+            if boundary {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS plain_boundaries(log TEXT,source TEXT,PRIMARY KEY(log,source))",
+                )?;
             }
             let body = event.to_string();
             let digest = Sha256::digest(body.as_bytes()).to_vec();
@@ -999,7 +976,13 @@ impl Store {
                 )
                 .optional()?;
             if let Some((old, seq)) = prior {
-                if old != digest {
+                let comparable = !boundary
+                    || tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM plain_boundaries WHERE log=? AND source=?)",
+                        params![log, key],
+                        |r| r.get::<_, bool>(0),
+                    )?;
+                if comparable && old != digest {
                     tx.rollback()?;
                     self.conn.execute(
                         "UPDATE streams SET paused='source_conflict' WHERE log=?",
@@ -1037,6 +1020,12 @@ impl Store {
                 "INSERT INTO receipts VALUES(?,?,?,?)",
                 params![log, key, digest, high],
             )?;
+            if boundary {
+                tx.execute(
+                    "INSERT INTO plain_boundaries VALUES(?,?)",
+                    params![log, key],
+                )?;
+            }
             // These internal receipt keys outlive reclaimed events. A later
             // process scan may see the same native input in a different turn.
             for source in settled {

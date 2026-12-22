@@ -106,7 +106,7 @@ impl Reader {
             return;
         }
         let event = json!({"type":"turn.started","source":self.cli,"turn_id":self.turn,
-            "inputs":self.inputs,"prompt_ids":self.prompt_ids,"offset":self.offset,
+            "inputs":self.inputs,"offset":self.offset,
             "observed_at_ms":now_unix_ms(),"source_at_ms":at});
         self.ready.push_back(event);
     }

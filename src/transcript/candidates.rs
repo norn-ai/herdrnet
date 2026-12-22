@@ -36,7 +36,7 @@ impl Reader {
         self.evidence.history == ClaudeHistory::OldInput
     }
 
-    fn input(&mut self, id: String, at: Option<u64>, queued: bool, content: &Value) -> Check {
+    fn input(&mut self, id: String, at: Option<u64>, queued: bool) -> Check {
         if at.ok_or("missing_start")? / 1000 < self.since {
             if self.fresh {
                 return Err("history_conflict");
@@ -59,7 +59,7 @@ impl Reader {
             self.evidence.before_tool.clear();
             self.stuck = false;
         }
-        self.record_input(id, content);
+        self.inputs.push(id);
         if root {
             self.root_turn_started(at);
         }
@@ -165,7 +165,6 @@ impl Reader {
                 required(&row["uuid"])?.into(),
                 at,
                 row["promptSource"] == "queued",
-                &msg["content"],
             )?;
             self.format_verified = true;
             return Ok(());
@@ -263,12 +262,7 @@ impl Reader {
             let id = row["step_index"].as_u64().ok_or("missing_step")?;
             self.format_verified = true;
             // Only the journal can distinguish an active tool from a stopped turn.
-            return self.input(
-                id.to_string(),
-                at,
-                self.decisions.is_some(),
-                &row["content"],
-            );
+            return self.input(id.to_string(), at, self.decisions.is_some());
         }
         if row["type"] == "PLANNER_RESPONSE"
             && (!row["status"].is_string() || !row["source"].is_string())

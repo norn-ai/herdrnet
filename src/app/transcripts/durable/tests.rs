@@ -1934,54 +1934,6 @@ fn agy_background_report_cannot_replace_foreground_final() {
 }
 
 #[test]
-fn prompt_ids_follow_native_inputs_across_replay() {
-    if crate::app::transcripts::tests::isolated_home().is_none() {
-        return;
-    }
-    let prompt = "ab".repeat(32);
-    let tagged = "owner draft [h:malformed] [h:0000000001] sample";
-    for cli in ["claude", "agy", "codex"] {
-        let mut l = Lab::new(cli);
-        assert_eq!(l.db.reserve_prompt(&prompt).unwrap(), "0000000001");
-        let mut rows = if cli == "codex" {
-            crate::transcript::tests::codex()
-        } else {
-            candidate_rows(cli)[..1].to_vec()
-        };
-        match cli {
-            "codex" => rows[2]["payload"]["item"]["content"][0]["text"] = json!(tagged),
-            "agy" => rows[0]["content"] = json!(tagged),
-            _ => rows[0]["message"]["content"] = json!(tagged),
-        }
-        l.add(&rows);
-        l.file = fs::File::open(l.root.join("transcript")).unwrap();
-        l.poll(idle(1), false).unwrap();
-        l.resume();
-        l.lane
-            .retire(&mut l.db, &l.log, &l.b, &Sweep::new(Instant::now()))
-            .unwrap();
-        let e = l.events();
-        let exit = &e.last().unwrap()["event"];
-        assert_eq!(exit["prompt_ids"], json!([prompt]), "{cli}: {e:?}");
-        assert_eq!(exit["inputs"].as_array().unwrap().len(), 1);
-    }
-    let mut l = Lab::new("claude");
-    assert_eq!(l.db.reserve_prompt(&prompt).unwrap(), "0000000001");
-    assert_eq!(l.db.reserve_prompt(&"cd".repeat(32)).unwrap(), "0000000002");
-    let mut first = candidate_rows("claude")[0].clone();
-    let mut second = first.clone();
-    first["message"]["content"] = json!([{"type":"text","text":tagged}]);
-    second["uuid"] = json!("owner");
-    second["promptSource"] = json!("queued");
-    l.add(&[first, second]);
-    l.poll(idle(1), false).unwrap();
-    l.lane
-        .retire(&mut l.db, &l.log, &l.b, &Sweep::new(Instant::now()))
-        .unwrap();
-    assert_eq!(l.events()[0]["event"]["prompt_ids"], json!([prompt, null]));
-}
-
-#[test]
 fn terminal_commit_withdraws_pending_requests_atomically_across_restart() {
     let (root, mut db, log) = fixture();
     let ask = |id: u64| Ingest {
@@ -2071,7 +2023,7 @@ fn stored_features_survive_restart_and_replay_once_from_a_rewound_checkpoint() {
     };
     let rows = [
         claude(
-            json!({"type":"user","uuid":"input","promptSource":"typed","message":{"content":"[h:000000011f] private"}}),
+            json!({"type":"user","uuid":"input","promptSource":"typed","message":{"content":"private"}}),
         ),
         claude(
             json!({"type":"assistant","uuid":"text","apiBlockIndex":0,"message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"text","text":"checking"}]}}),
@@ -2398,4 +2350,162 @@ fn status_claude_task_notification_after_a_settled_turn_continues_it() {
         assert_eq!(last["reason"], "completed");
         assert_eq!(last["final"], e[2]["source_id"]);
     }
+}
+
+/// Rewrite a committed boundary the way a server that marked prompts stored
+/// it: with a `prompt_ids` list inside the body its receipt digests.
+fn store_boundaries_with_prompt_ids(root: &std::path::Path, digest: &str) {
+    let conn = rusqlite::Connection::open(root.join("events.db")).unwrap();
+    let rows: Vec<(u64, String)> = conn
+        .prepare("SELECT seq,body FROM events")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for (seq, body) in rows {
+        let mut event: Value = serde_json::from_str(&body).unwrap();
+        let Some(n) = event["inputs"].as_array().map(Vec::len) else {
+            continue;
+        };
+        if !matches!(
+            event["type"].as_str(),
+            Some("turn.started" | "turn.ended" | "exited")
+        ) {
+            continue;
+        }
+        event["prompt_ids"] = json!(vec![digest; n]);
+        let body = event.to_string();
+        let sum = <sha2::Sha256 as sha2::Digest>::digest(body.as_bytes()).to_vec();
+        conn.execute(
+            "UPDATE events SET body=? WHERE seq=?",
+            rusqlite::params![body, seq],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE receipts SET digest=? WHERE seq=? AND source=(SELECT source FROM events WHERE seq=?)",
+            rusqlite::params![sum, seq, seq],
+        )
+        .unwrap();
+    }
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS plain_boundaries;
+         CREATE TABLE prompt_tokens(token INTEGER PRIMARY KEY AUTOINCREMENT,digest TEXT NOT NULL);
+         INSERT INTO prompt_tokens VALUES(287,'digest');",
+    )
+    .unwrap();
+}
+
+fn marked_claude_row(mut row: Value) -> Value {
+    row["sessionId"] = json!("main");
+    row["isSidechain"] = json!(false);
+    row["timestamp"] = json!("2026-01-01T00:00:00.123Z");
+    row["version"] = json!("2.1.352");
+    row["entrypoint"] = json!("cli");
+    if row["type"] == "assistant" {
+        row["madeBy"] = json!("model");
+        row["message"]["type"] = json!("message");
+        row["message"]["model"] = json!("sample");
+        row["message"]["role"] = json!("assistant");
+    } else if row["type"] == "user" {
+        row["message"]["role"] = json!("user");
+    }
+    row
+}
+
+fn marked_prompt(id: &str) -> Value {
+    marked_claude_row(
+        json!({"type":"user","uuid":id,"promptSource":"typed","message":{"content":"[h:000000011f] private"}}),
+    )
+}
+
+fn request_turn_starts(l: &mut Lab) {
+    let features = crate::transcript::features::Features {
+        turn_started: true,
+        tool_calls: false,
+        since: 0,
+    };
+    l.db.set_features(&l.log, &features).unwrap();
+    l.resume();
+}
+
+// A server that marked prompts committed boundaries with `prompt_ids`. Its
+// successor reparses them from a rewound Claude checkpoint without that list.
+#[test]
+fn boundaries_committed_with_prompt_ids_replay_once_from_a_rewound_checkpoint() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    let mut l = Lab::new("claude");
+    request_turn_starts(&mut l);
+    let answer = |uuid: &str, stop: &str| {
+        marked_claude_row(
+            json!({"type":"assistant","uuid":uuid,"apiBlockIndex":0,"message":{"id":uuid,"stop_reason":stop,"content":[{"type":"text","text":uuid}]}}),
+        )
+    };
+    l.add(&[
+        marked_prompt("input"),
+        answer("done", "end_turn"),
+        summary("done"),
+        marked_prompt("next"),
+        answer("checking", "tool_use"),
+    ]);
+    l.twice(idle(1));
+    let types = |events: &[Value]| -> Vec<String> {
+        events
+            .iter()
+            .map(|e| e["event"]["type"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let before = l.events();
+    assert_eq!(
+        types(&before),
+        ["turn.started", "reply", "turn.ended", "turn.started"],
+        "{before:?}"
+    );
+    assert_eq!(
+        l.db.checkpoint(&l.log).unwrap().1["parsed"],
+        Value::Null,
+        "the checkpoint must be rewound behind the committed boundaries"
+    );
+    store_boundaries_with_prompt_ids(&l.root, "digest");
+    let before = l.events();
+
+    l.resume();
+    l.poll(idle(2), false).unwrap();
+    l.add(&[marked_claude_row(
+        json!({"type":"assistant","uuid":"tool","apiBlockIndex":1,"message":{"id":"checking","stop_reason":"tool_use","content":[{"type":"tool_use","id":"call","name":"Read","input":{}}]}}),
+    )]);
+    l.poll(idle(2), false).unwrap();
+    let page = l.db.read(&l.log, "reader", None).unwrap();
+    assert!(page["paused"].is_null(), "{page}");
+    let after = l.events();
+    assert_eq!(after[..before.len()], before[..]);
+    assert_eq!(types(&after[before.len()..]), ["reply"], "{after:?}");
+}
+
+#[test]
+fn restored_unpublished_boundary_is_published_without_prompt_ids() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    let mut l = Lab::new("claude");
+    request_turn_starts(&mut l);
+    l.add(&[marked_prompt("input")]);
+    l.poll(idle(1), false).unwrap();
+    let queued = json!({"type":"turn.started","source":"claude","turn_id":"queued",
+        "inputs":["queued"],"prompt_ids":["000000011f"],"offset":1});
+    rusqlite::Connection::open(l.root.join("events.db"))
+        .unwrap()
+        .execute(
+            "UPDATE streams SET checkpoint=json_set(checkpoint,'$.reader.ready',json(?)) WHERE log=?",
+            rusqlite::params![json!([queued]).to_string(), l.log],
+        )
+        .unwrap();
+    l.resume();
+    l.poll(idle(2), false).unwrap();
+    let events = l.events();
+    let last = &events.last().unwrap()["event"];
+    assert_eq!(last["turn_id"], "queued", "{events:?}");
+    assert!(last.get("prompt_ids").is_none(), "{last}");
 }

@@ -80,22 +80,24 @@ fn late_detach_checks_the_replacement_before_flushing_buffered_replies() {
 }
 
 #[test]
-fn prompt_counter_stops_at_forty_bits() {
+fn a_turn_boundary_that_changes_on_replay_pauses_the_log() {
     let tmp = Temp::new();
     let mut db = tmp.open();
-    db.reserve_prompt("first").unwrap();
-    db.conn
-        .execute(
-            "UPDATE sqlite_sequence SET seq=? WHERE name='prompt_tokens'",
-            [0xff_ffff_fffe_i64],
+    let log = bind(&mut db);
+    let start = |inputs: &str| {
+        Fact::new(
+            json!(["file", "claude", "main", "turn.started", "turn"]),
+            json!({"type":"turn.started","inputs":[inputs]}),
         )
-        .unwrap();
-    assert_eq!(db.reserve_prompt("last").unwrap(), "ffffffffff");
+    };
+    assert_eq!(db.save(&log, 0, &json!({}), &[start("one")]).unwrap(), [1]);
+    assert_eq!(db.save(&log, 1, &json!({}), &[start("one")]).unwrap(), [1]);
     assert_eq!(
-        db.reserve_prompt("excess"),
-        Err(Failure("sequence_exhausted"))
+        db.save(&log, 2, &json!({}), &[start("other")]),
+        Err(Failure("source_conflict"))
     );
 }
+
 #[test]
 fn replay_after_disconnect_is_exact_even_after_ack_loss() {
     let tmp = Temp::new();

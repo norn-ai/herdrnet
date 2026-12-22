@@ -1523,7 +1523,7 @@ on the original code.
 
 ### Settlement during replacement and exit
 
-Four Linux controls passed. Six independent deletions failed.
+Four Linux controls passed. Four independent deletions failed.
 
 | Omission | Test |
 | --- | --- |
@@ -1531,8 +1531,21 @@ Four Linux controls passed. Six independent deletions failed.
 | Preserve the original background parent | `agy_background_report_cannot_replace_foreground_final` |
 | Settle evidence at exit | `exit_uses_evidence_before_idle` |
 | Save outstanding inputs separately from a rewound cursor | `rewind_retains_latest_unsettled_inputs` |
-| Publish the aligned prompt IDs | `prompt_ids_follow_native_inputs_across_replay` |
-| Keep the prompt token at native input acceptance | `prompt_ids_follow_native_inputs_across_replay` |
+
+### Turn boundaries written while prompts were marked
+
+Receipts of `turn.started`, `turn.ended` and `exited` from a server that added
+`[h:...]` markers hash a `prompt_ids` list that no later server can rebuild.
+Those receipts match a reparsed boundary by source key alone. The
+`plain_boundaries` table lists the receipts written without the list, and they
+still compare digests.
+
+| Guard | Detecting test |
+| --- | --- |
+| Match an older receipt by source key alone | `boundaries_committed_with_prompt_ids_replay_once_from_a_rewound_checkpoint` |
+| Drop `prompt_ids` from a restored unpublished boundary | `restored_unpublished_boundary_is_published_without_prompt_ids` |
+| Keep comparing digests of receipts listed in `plain_boundaries` | `a_turn_boundary_that_changes_on_replay_pauses_the_log` |
+
 ### Journal admission and delivery regression checks
 
 Each of these five independent deletions failed its named test with exit 101.
@@ -1666,7 +1679,7 @@ verified limit and gap rules still apply.
 - `official_requests_follow_the_journal_and_waiting_socket` exercises the shipped scripts with isolated homes. Check the same numeric ID before and after handoff, the answer delivered to the original hook and a single open/withdraw pair.
 - `accepted_hook_uses_only_the_original_process_even_if_already_answered` checks owner, session and epoch boundaries. `pending_ownership_retries_until_a_verified_scan` covers delayed verification.
 - `unavailable_prompt_was_never_dispatched` distinguishes failed dispatch from lost replies. `agent_wait_probe_only_translates_agent_disappearance` covers post-submit probes.
-- `restored_prompt_waits_for_registration_before_first_sample` protects visible drafts. `prompt_ids_follow_native_inputs_across_replay` covers embedded markers.
+- `restored_prompt_waits_for_registration_before_first_sample` protects visible drafts.
 - `live_handoff_waits_for_a_busy_alternate_screen_to_redraw` checks an empty imported display after startup grace.
 
 Follow up after 6B on cold restart. A CLI relaunched with `--resume` may still lack an adopter when another input arrives, allowing a second process for the same conversation.

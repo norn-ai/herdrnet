@@ -137,7 +137,7 @@ impl Reader {
             // A joined input supersedes the apparent final. Publish it once
             // for the inputs present when it was observed, before joining.
             self.publish_pending_progress();
-            self.record_input(id.into(), &item["content"]);
+            self.inputs.push(id.into());
             return Ok(());
         }
         if !late && self.inputs.is_empty() {

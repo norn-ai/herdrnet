@@ -52,13 +52,17 @@ impl Reader {
         }
         self.before_input(queued);
         self.continued();
-        if !queued || self.turn.is_none() {
+        let root = !queued || self.turn.is_none();
+        if root {
             self.turn = Some(id.clone());
             self.inputs.clear();
             self.evidence.before_tool.clear();
             self.stuck = false;
         }
         self.record_input(id, content);
+        if root {
+            self.root_turn_started(at);
+        }
         Ok(())
     }
 
@@ -113,6 +117,7 @@ impl Reader {
                     self.background_task(row);
                 }
                 self.claude_interrupted(row);
+                self.claude_tool_results(&msg["content"], at);
             }
         }
         // Historical user-role rows include tool results and local commands.
@@ -210,6 +215,7 @@ impl Reader {
                     }
                 }
             }
+            self.claude_tool_use(block, at);
             return Ok(());
         }
         let text = block["text"].as_str().ok_or("invalid_text")?;
@@ -286,6 +292,7 @@ impl Reader {
             return Ok(());
         }
         self.agy_step(row);
+        self.agy_tools(row, at);
         if row["type"] != "PLANNER_RESPONSE" || row["status"] != "DONE" || row["source"] != "MODEL"
         {
             return Ok(());

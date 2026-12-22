@@ -725,6 +725,9 @@ impl Session {
                     return Err(e);
                 }
                 let active = self.active.get_mut(&log).ok_or(Failure("unknown_log"))?;
+                let requested =
+                    crate::transcript::features::Features::requested(&identity.cli, &p.features, 0);
+                active.lane.request_features(&self.db, &log, requested)?;
                 if identity.start == JournalStart::Takeover && active.lane.rev == 0 {
                     active.lane.takeover(
                         &mut self.db,
@@ -2302,6 +2305,7 @@ exit 0"#,
             session_id: Some("main".into()),
             reader: "r".into(),
             start: JournalStart::Takeover,
+            features: Vec::new(),
         });
         let log = s.api(open.clone(), &panes).unwrap()["log_id"]
             .as_str()
@@ -2391,6 +2395,136 @@ exit 0"#,
         assert_eq!(page["events"].as_array().unwrap().len(), 1, "{page}");
         assert_eq!(page["events"][0]["event"]["inputs"], json!(["6"]));
         assert!(s.takeovers().is_empty());
+    }
+
+    #[test]
+    fn opt_in_events_follow_the_latest_open_of_an_agy_log() {
+        platform::AgyHelp::with_foreground_agy(
+            "app::transcripts::durable::worker::tests::opt_in_events_follow_the_latest_open_of_an_agy_log",
+            exercise_opt_in_events,
+        );
+    }
+    fn exercise_opt_in_events() {
+        let home = std::env::home_dir().unwrap();
+        let path =
+            home.join(".gemini/antigravity-cli/brain/main/.system_generated/logs/transcript.jsonl");
+        let root = home.join("journal");
+        let mut s = Session::open(&root).unwrap();
+        let panes = Panes::from([(
+            "pane".into(),
+            Pane {
+                status: Status::default(),
+                child: std::process::id(),
+                epoch: 1,
+                imported_without_epoch: false,
+                cli: Some("agy".into()),
+                session: Some("main".into()),
+                held: false,
+                exited: false,
+                waiting: HashMap::new(),
+            },
+        )]);
+        let open = |features: &[&str]| {
+            Method::AgentJournalOpen(crate::api::schema::JournalOpen {
+                target: "pane".into(),
+                instance: "opt-in".into(),
+                session_id: Some("main".into()),
+                reader: "r".into(),
+                start: JournalStart::Process,
+                features: features.iter().map(|f| f.to_string()).collect(),
+            })
+        };
+        // One prompt, one planner step with a tool call and its result.
+        let turn = |step: u64| {
+            [
+                json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"private"}),
+                json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"",
+                    "tool_calls":[{"name":"run_command","args":"private"}]}),
+                json!({"type":"GENERIC","source":"MODEL","status":"DONE","exit_code":0,"content":"private"}),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(n, mut row)| {
+                row["step_index"] = json!(step + n as u64);
+                row["created_at"] = json!("2099-01-01T00:00:00Z");
+                row
+            })
+            .collect::<Vec<_>>()
+        };
+        let mut rows = turn(0);
+        fs::write(&path, lines(&rows)).unwrap();
+        let opened = s
+            .api(
+                open(&["turn_started", "tool_calls", "not_yet_known"]),
+                &panes,
+            )
+            .unwrap();
+        let log = opened["log_id"].as_str().unwrap().to_owned();
+        // A client compares the binding on every reopen. Features are not
+        // part of it, so changing them never looks like a new binding.
+        assert!(opened["binding"].get("features").is_none(), "{opened}");
+        let binding = opened["binding"].clone();
+        let read = |s: &mut Session| {
+            let page = s
+                .api(
+                    serde_json::from_value::<Request>(
+                        json!({"id":"q","method":"agent.events","params":{"reader":"r","log_id":log}}),
+                    )
+                    .unwrap()
+                    .method,
+                    &Panes::new(),
+                )
+                .unwrap();
+            page["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| {
+                    let e = &e["event"];
+                    format!("{} {} {}", e["type"], e["turn_id"], e["phase"])
+                })
+                .collect::<Vec<_>>()
+        };
+        s.poll(&panes);
+        let first = [
+            r#""turn.started" "0" null"#,
+            r#""tool" "0" "start""#,
+            r#""tool" "0" "end""#,
+        ];
+        assert_eq!(read(&mut s), first);
+
+        // A restart loads the features with the log and republishes nothing.
+        drop(s);
+        let mut s = Session::open(&root).unwrap();
+        s.poll(&panes);
+        assert_eq!(read(&mut s), first);
+
+        // The latest open decides. Without features only default events follow.
+        let reopened = s.api(open(&[]), &panes).unwrap();
+        assert_eq!(reopened["log_id"], log);
+        assert_eq!(reopened["binding"], binding);
+        rows.extend(turn(3));
+        fs::write(&path, lines(&rows)).unwrap();
+        s.poll(&panes);
+        let mut expected = first.to_vec();
+        expected.push(r#""turn.ended" "0" null"#);
+        assert_eq!(read(&mut s), expected);
+
+        // Requesting them again covers only records written after that open.
+        let reopened = s
+            .api(open(&["tool_calls", "turn_started"]), &panes)
+            .unwrap();
+        assert_eq!(reopened["binding"], binding);
+        rows.extend(turn(6));
+        fs::write(&path, lines(&rows)).unwrap();
+        s.poll(&panes);
+        expected.extend([
+            r#""turn.ended" "3" null"#,
+            r#""turn.started" "6" null"#,
+            r#""tool" "6" "start""#,
+            r#""tool" "6" "end""#,
+        ]);
+        assert_eq!(read(&mut s), expected);
     }
 
     #[test]
@@ -2854,6 +2988,7 @@ exit 0"#,
                     session_id: Some("main".into()),
                     reader: "other".into(),
                     start: JournalStart::Process,
+                    features: Vec::new(),
                 });
                 assert_eq!(
                     s.api(open, &Panes::from([("pane".into(), p)])),
@@ -3013,6 +3148,7 @@ exit 0"#,
                 reader: "r".into(),
                 session_id: None,
                 start,
+                features: Vec::new(),
             })
         };
         for case in ["existing", "known", "copied", "new", "resumed"] {
@@ -3167,6 +3303,7 @@ exit 0"#,
                     reader: "offline".into(),
                     session_id: Some("main".into()),
                     start: JournalStart::Process,
+                    features: Vec::new(),
                 }),
                 &panes,
             )
@@ -3248,6 +3385,7 @@ exit 0"#,
                 reader: "adapter".into(),
                 session_id: Some("main".into()),
                 start: JournalStart::Process,
+                features: Vec::new(),
             })
         };
         let pane = &panes["pane"];
@@ -3682,6 +3820,7 @@ test "$line" = /exit"#,
                     reader: "reader".into(),
                     session_id: Some("main".into()),
                     start: JournalStart::Process,
+                    features: Vec::new(),
                 }),
             },
             tx.clone(),
@@ -3823,6 +3962,7 @@ test "$line" = /exit"#,
                             reader: "reader".into(),
                             session_id: Some(name.clone()),
                             start: JournalStart::Process,
+                            features: Vec::new(),
                         }),
                         &panes,
                     )
@@ -4596,6 +4736,7 @@ mod fault_tests {
                 reader: "reader".into(),
                 session_id: Some("main".into()),
                 start: JournalStart::Process,
+                features: Vec::new(),
             })
         };
         let (mut app, _, target) = crate::app::transcripts::tests::bound_app();
@@ -4645,12 +4786,32 @@ mod fault_tests {
         assert_eq!(info["durable_accept"], false);
         assert_eq!(info["handoff"], false);
         assert_eq!(info["journal"]["error"], "journal_checking");
+        // Opt-in journal events exist only where agent.events.open works.
+        for cli in ["claude", "codex", "agy"] {
+            assert_eq!(info["integrations"][cli]["features"], json!([]), "{cli}");
+        }
         assert!(!app.transcripts.journal.supported(&json!({"error":null})));
         assert_eq!(
             app.transcripts.journal.fence(Duration::from_secs(5)),
             Ok(Some(id))
         );
-        assert_eq!(app.transcripts.info()["durable_accept"], true);
+        let info = app.transcripts.info();
+        assert_eq!(info["durable_accept"], true);
+        assert_eq!(info["integrations"]["codex"]["features"], json!([]));
+        for cli in ["claude", "agy"] {
+            // Clients check `tools` for the legacy reader. Opt-in events
+            // are declared only through `features`.
+            assert_eq!(info["integrations"][cli]["tools"], false, "{cli}");
+            assert_eq!(
+                info["integrations"][cli]["features"],
+                if platform::transcript_ownership(cli) {
+                    json!(["turn_started", "tool_calls"])
+                } else {
+                    json!([])
+                },
+                "{cli}"
+            );
+        }
         let status = app.transcripts.journal.status.clone();
         let healthy = json!({"journal_id":"test","verified":["agy","codex","claude"],"streams":[],"loading":false});
         for (field, value) in [
@@ -4886,6 +5047,7 @@ mod fault_tests {
                 reader: "reader".into(),
                 session_id: Some("foreign".into()),
                 start: JournalStart::Process,
+                features: Vec::new(),
             })
         };
         assert_eq!(
@@ -5547,6 +5709,7 @@ mod recovery_tests {
             instance: "missing".into(),
             session_id: None,
             start: JournalStart::Process,
+            features: Vec::new(),
         });
         assert_eq!(
             rpc(&mut s, method),

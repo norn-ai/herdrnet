@@ -1720,3 +1720,314 @@ fn fresh_sessions_reject_copied_history_for_every_cli() {
         assert!(reader.events.is_empty());
     }
 }
+
+// A durable journal reader. Only an open that names the opt-in events
+// receives them; without them the reader must behave exactly as before.
+fn journal(cli: &str, requested: bool) -> Reader {
+    let mut r = Reader::new(cli, "main", 0);
+    r.decisions = Some(Vec::new());
+    if requested {
+        r.features = features::Features {
+            turn_started: true,
+            tool_calls: true,
+            since: 0,
+        };
+    }
+    r
+}
+fn claude_row(mut row: Value) -> Value {
+    row["sessionId"] = json!("main");
+    row["isSidechain"] = json!(false);
+    row["timestamp"] = json!("2026-01-01T00:00:00.123Z");
+    row["version"] = json!("2.1.352");
+    row["entrypoint"] = json!("cli");
+    if row["type"] == "assistant" {
+        row["madeBy"] = json!("model");
+        row["message"]["type"] = json!("message");
+        row["message"]["model"] = json!("sample");
+        row["message"]["role"] = json!("assistant");
+    } else {
+        row["message"]["role"] = json!("user");
+    }
+    row
+}
+fn claude_prompt(uuid: &str, source: &str, token: &str) -> Value {
+    claude_row(
+        json!({"type":"user","uuid":uuid,"promptSource":source,"message":{"content":format!("[h:{token}] private")}}),
+    )
+}
+fn claude_tool_use(uuid: &str, call: &str) -> Value {
+    claude_row(
+        json!({"type":"assistant","uuid":uuid,"apiBlockIndex":0,"message":{"id":format!("m-{uuid}"),"stop_reason":"tool_use","content":[{"type":"tool_use","id":call,"name":"Bash","input":{"command":"private"}}]}}),
+    )
+}
+fn claude_tool_result(uuid: &str, call: &str, is_error: Option<bool>) -> Value {
+    let mut block = json!({"type":"tool_result","tool_use_id":call,"content":"private"});
+    if let Some(is_error) = is_error {
+        block["is_error"] = json!(is_error);
+    }
+    claude_row(json!({"type":"user","uuid":uuid,"message":{"content":[block]},"toolUseResult":{}}))
+}
+fn claude_tool_turn() -> Vec<Value> {
+    vec![
+        claude_prompt("input", "typed", "000000011f"),
+        claude_tool_use("t1", "call1"),
+        claude_tool_result("r1", "call1", Some(false)),
+    ]
+}
+fn source_ids(r: &Reader) -> Vec<Value> {
+    r.events
+        .iter()
+        .map(|e| source_id(&r.cli, &r.session, e))
+        .collect()
+}
+
+#[test]
+fn requested_features_publish_the_root_turn_and_tool_calls_before_any_text() {
+    let rows = claude_tool_turn();
+    let mut r = journal("claude", true);
+    for _ in 0..2 {
+        r.poll(Cursor::new(lines(&rows)), false, false);
+    }
+    assert_eq!(r.paused, None);
+    assert!(!json!(r.events).to_string().contains("private"));
+    let e: Vec<_> = r.events.iter().cloned().collect();
+    assert_eq!(e.len(), 3, "{e:?}");
+    assert_eq!(e[0]["type"], "turn.started");
+    assert_eq!(e[0]["source"], "claude");
+    assert_eq!(e[0]["turn_id"], "input");
+    assert_eq!(e[0]["inputs"], json!(["input"]));
+    assert_eq!(e[0]["prompt_ids"], json!(["000000011f"]));
+    assert_eq!(e[0]["source_at_ms"], 1_767_225_600_123u64);
+    assert!(e[0].get("continues_turn_id").is_none());
+    for (event, phase) in [(&e[1], "start"), (&e[2], "end")] {
+        assert_eq!(event["type"], "tool");
+        assert_eq!(event["source"], "claude");
+        assert_eq!(event["turn_id"], "input");
+        assert_eq!(event["inputs"], json!(["input"]));
+        assert_eq!(event["id"], "call1");
+        assert_eq!(event["name"], "Bash");
+        assert_eq!(event["phase"], phase);
+    }
+    assert_eq!(e[1]["started_at_ms"], 1_767_225_600_123u64);
+    assert_eq!(e[2]["result"], "success");
+    assert_eq!(e[2]["ended_at_ms"], 1_767_225_600_123u64);
+    assert_eq!(
+        source_ids(&r),
+        [
+            json!([
+                "file",
+                "claude",
+                "main",
+                "turn.started",
+                "input",
+                null,
+                null
+            ]),
+            json!(["file", "claude", "main", "tool", null, "call1", "start"]),
+            json!(["file", "claude", "main", "tool", null, "call1", "end"]),
+        ]
+    );
+
+    // Without the features the same transcript publishes nothing, and the
+    // checkpoint carries no state for them.
+    let mut plain = journal("claude", false);
+    for _ in 0..2 {
+        plain.poll(Cursor::new(lines(&rows)), false, false);
+    }
+    assert!(plain.events.is_empty());
+    assert!(json!(plain).get("calls").is_none());
+}
+
+#[test]
+fn claude_tool_errors_and_missing_flags_map_to_results() {
+    let mut rows = vec![claude_prompt("input", "typed", "000000011f")];
+    for (n, is_error) in [Some(true), None].into_iter().enumerate() {
+        rows.push(claude_tool_use(&format!("t{n}"), &format!("call{n}")));
+        rows.push(claude_tool_result(
+            &format!("r{n}"),
+            &format!("call{n}"),
+            is_error,
+        ));
+    }
+    // A result for a call this reader never started stays unpublished.
+    rows.push(claude_tool_result("stray", "unknown", Some(false)));
+    let r = replay_journal("claude", &rows);
+    let ends: Vec<_> = of(&r, "tool")
+        .into_iter()
+        .filter(|e| e["phase"] == "end")
+        .collect();
+    assert_eq!(ends.len(), 2);
+    assert_eq!(ends[0]["result"], "failed");
+    assert_eq!(ends[1]["result"], "success");
+}
+
+fn replay_journal(cli: &str, rows: &[Value]) -> Reader {
+    let mut r = journal(cli, true);
+    for _ in 0..2 {
+        r.poll(Cursor::new(lines(rows)), false, false);
+    }
+    assert_eq!(r.paused, None);
+    r
+}
+
+#[test]
+fn queued_prompt_joins_the_running_turn_and_the_next_root_follows_its_end() {
+    let mut rows = vec![
+        claude_prompt("input", "typed", "000000011f"),
+        claude_tool_use("t1", "call1"),
+        claude_prompt("joined", "queued", "0000000120"),
+        claude_tool_result("r1", "call1", Some(false)),
+    ];
+    let r = replay_journal("claude", &rows);
+    let starts = of(&r, "turn.started");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["turn_id"], "input");
+    let end = of(&r, "tool").pop().unwrap();
+    assert_eq!(end["inputs"], json!(["input", "joined"]));
+
+    rows.push(claude_prompt("next", "typed", "0000000121"));
+    let r = replay_journal("claude", &rows);
+    let types: Vec<_> = r.events.iter().map(|e| e["type"].clone()).collect();
+    assert_eq!(
+        types,
+        ["turn.started", "tool", "tool", "turn.ended", "turn.started"]
+    );
+    let ended = &r.events[3];
+    assert_eq!(ended["turn_id"], "input");
+    assert_eq!(ended["evidence"], "next_input");
+    assert_eq!(ended["inputs"], json!(["input", "joined"]));
+    let next = &r.events[4];
+    assert_eq!(next["turn_id"], "next");
+    assert_eq!(next["inputs"], json!(["next"]));
+    assert_eq!(next["prompt_ids"], json!(["0000000121"]));
+}
+
+#[test]
+fn opt_in_events_are_published_once_across_rescans_and_restarts() {
+    let rows = claude_tool_turn();
+    let mut r = journal("claude", true);
+    r.poll(Cursor::new(lines(&rows[..2])), false, false);
+    assert_eq!(r.events.len(), 2);
+    r.events.clear();
+    // A restart restores the checkpoint. The open supplies the features again.
+    let mut restored: Reader = serde_json::from_value(json!(r)).unwrap();
+    restored.decisions = Some(Vec::new());
+    restored.features = r.features.clone();
+    for _ in 0..2 {
+        restored.poll(Cursor::new(lines(&rows)), false, false);
+    }
+    assert_eq!(restored.events.len(), 1);
+    assert_eq!(restored.events[0]["phase"], "end");
+    assert_eq!(restored.events[0]["name"], "Bash");
+    assert!(json!(restored).get("calls").is_none());
+}
+
+#[test]
+fn features_requested_later_skip_records_read_before_the_request() {
+    let mut rows = claude_tool_turn();
+    rows.truncate(2);
+    let mut r = journal("claude", false);
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    assert!(r.events.is_empty());
+    r.features = features::Features {
+        turn_started: true,
+        tool_calls: true,
+        since: r.offset,
+    };
+    rows.push(claude_tool_result("r1", "call1", Some(false)));
+    rows.push(claude_prompt("next", "typed", "0000000121"));
+    rows.push(claude_tool_use("t2", "call2"));
+    r.poll(Cursor::new(lines(&rows)), false, false);
+    let types: Vec<_> = r.events.iter().map(|e| e["type"].clone()).collect();
+    assert_eq!(types, ["turn.ended", "turn.started", "tool"]);
+    assert_eq!(r.events[1]["turn_id"], "next");
+    assert_eq!(r.events[2]["id"], "call2");
+}
+
+fn agy_row(step: u64, mut row: Value) -> Value {
+    row["step_index"] = json!(step);
+    row["created_at"] = json!("2026-01-01T00:00:01Z");
+    row
+}
+
+#[test]
+fn agy_root_turn_and_positional_tool_results() {
+    let rows = vec![
+        agy_row(
+            0,
+            json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"[h:000000011f] private"}),
+        ),
+        agy_row(
+            1,
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"checking","thinking":"private",
+                "tool_calls":[{"name":"run_command","args":"private"},{"name":"read_file","args":"private"},{"name":"view_file","args":"private"}]}),
+        ),
+        agy_row(
+            2,
+            json!({"type":"GENERIC","source":"MODEL","status":"DONE","exit_code":1,"content":"private"}),
+        ),
+        agy_row(
+            3,
+            json!({"type":"GENERIC","source":"MODEL","status":"RUNNING","content":"private"}),
+        ),
+        agy_row(
+            4,
+            json!({"type":"GENERIC","source":"MODEL","status":"DONE","content":"private"}),
+        ),
+        // A repeated step must not start or end the same calls again.
+        agy_row(
+            1,
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"","tool_calls":[{"name":"run_command","args":"private"}]}),
+        ),
+        agy_row(
+            4,
+            json!({"type":"GENERIC","source":"MODEL","status":"DONE","content":"private"}),
+        ),
+    ];
+    let r = replay_journal("agy", &rows);
+    assert!(!json!(r.events).to_string().contains("private"));
+    let e: Vec<_> = r.events.iter().cloned().collect();
+    let shape: Vec<_> = e
+        .iter()
+        .map(|e| (e["type"].clone(), e["id"].clone(), e["phase"].clone()))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (json!("turn.started"), Value::Null, Value::Null),
+            (json!("reply"), json!("1"), json!("progress")),
+            (json!("tool"), json!("1.0"), json!("start")),
+            (json!("tool"), json!("1.1"), json!("start")),
+            (json!("tool"), json!("1.2"), json!("start")),
+            (json!("tool"), json!("1.0"), json!("end")),
+            (json!("tool"), json!("1.1"), json!("end")),
+            (json!("tool"), json!("1.2"), json!("end")),
+        ]
+    );
+    assert_eq!(e[0]["turn_id"], "0");
+    assert_eq!(e[0]["source"], "agy");
+    assert_eq!(e[0]["inputs"], json!(["0"]));
+    assert_eq!(e[0]["prompt_ids"], json!(["000000011f"]));
+    assert_eq!(e[0]["source_at_ms"], 1_767_225_601_000u64);
+    assert_eq!(e[2]["name"], "run_command");
+    assert_eq!(e[3]["name"], "read_file");
+    assert_eq!(
+        [&e[5]["result"], &e[6]["result"], &e[7]["result"]],
+        [&json!("failed"), &json!("unknown"), &json!("success")]
+    );
+    assert!(e[2..]
+        .iter()
+        .all(|e| e["turn_id"] == "0" && e["source"] == "agy"));
+    assert_eq!(
+        source_id("agy", "main", &e[5]),
+        json!(["file", "agy", "main", "tool", null, "1.0", "end"])
+    );
+    assert!(replay("agy", &rows)
+        .events
+        .iter()
+        .all(|e| e["type"] == "reply"));
+    let mut plain = journal("agy", false);
+    plain.poll(Cursor::new(lines(&rows)), false, false);
+    assert!(plain.events.iter().all(|e| e["type"] == "reply"));
+}

@@ -1,4 +1,5 @@
 //! One SQLite writer per session. Receipts outlive reclaimed payloads.
+use crate::transcript::features::Features;
 use crate::wall_clock::now_unix_ms;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
@@ -393,6 +394,10 @@ impl Store {
                 PRAGMA user_version=3; COMMIT;")?;
         }
         conn.execute_batch("CREATE TABLE IF NOT EXISTS event_times(log TEXT, seq INTEGER, source INTEGER, observed INTEGER, committed INTEGER, PRIMARY KEY(log,seq)) WITHOUT ROWID")?;
+        // Opt-in events requested by the latest open of each log. A log
+        // without a row publishes only the default events. Older writers
+        // ignore the table.
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS stream_features(log TEXT PRIMARY KEY REFERENCES streams, names TEXT NOT NULL, since INTEGER NOT NULL) WITHOUT ROWID")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let directory = File::open(root).map_err(|_| Failure("retry_storage"))?;
         let db = Self {
@@ -618,6 +623,36 @@ impl Store {
         let changed=self.conn.execute("UPDATE streams SET binding=? WHERE log=? AND binding=? AND rev=0 AND high=0 AND paused IS NULL AND fault IS NULL",params![after.to_string(),log,before.to_string()])?;
         if changed != 1 {
             return Err(Failure("binding_changed"));
+        }
+        Ok(())
+    }
+    pub fn features(&self, log: &str) -> Result<Features> {
+        self.check_file()?;
+        let row: Option<(String, u64)> = self
+            .conn
+            .query_row(
+                "SELECT names,since FROM stream_features WHERE log=?",
+                [log],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((names, since)) = row else {
+            return Ok(Features::default());
+        };
+        let names: Vec<String> =
+            serde_json::from_str(&names).map_err(|_| Failure("journal_invalid"))?;
+        Ok(Features::from_names(&names, since))
+    }
+    pub fn set_features(&self, log: &str, features: &Features) -> Result<()> {
+        self.check_file()?;
+        if features.is_empty() {
+            self.conn
+                .execute("DELETE FROM stream_features WHERE log=?", [log])?;
+        } else {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO stream_features VALUES(?,?,?)",
+                params![log, json!(features.names()).to_string(), features.since],
+            )?;
         }
         Ok(())
     }

@@ -7,9 +7,18 @@ use std::io::{BufRead, Read, Seek, SeekFrom};
 
 mod candidates;
 mod codex;
+pub(crate) mod features;
 mod settlement;
 
 pub(crate) fn source_id(cli: &str, session: &str, event: &Value) -> Value {
+    // Claude and agy publish a start and an end for the same call. A client
+    // rejects one identity with two different bodies, so the phase is part
+    // of it. Codex publishes only the end and keeps its original identity.
+    let last = if cli != "codex" && event["type"] == "tool" {
+        &event["phase"]
+    } else {
+        &event["apiBlockIndex"]
+    };
     json!([
         "file",
         cli,
@@ -18,7 +27,7 @@ pub(crate) fn source_id(cli: &str, session: &str, event: &Value) -> Value {
         (cli == "codex" || matches!(event["type"].as_str(), Some("turn.started" | "turn.ended")))
             .then_some(&event["turn_id"]),
         event["id"],
-        event["apiBlockIndex"]
+        last
     ])
 }
 #[cfg(test)]
@@ -111,6 +120,11 @@ pub(crate) struct Reader {
     last_stop: u64,
     #[serde(default)]
     continuation: settlement::Continuation,
+    // Supplied by the journal open on every load, never checkpointed.
+    #[serde(skip)]
+    pub(crate) features: features::Features,
+    #[serde(default, skip_serializing_if = "features::Calls::is_empty")]
+    calls: features::Calls,
     turn: Option<String>,
     inputs: Vec<String>,
     #[serde(default)]

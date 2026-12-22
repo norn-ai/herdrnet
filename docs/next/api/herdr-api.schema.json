@@ -2858,6 +2858,13 @@
         "JournalOpen": {
           "additionalProperties": false,
           "properties": {
+            "features": {
+              "description": "Opt-in events this reader understands, from the kind's\n`agent.events.info` `features`. Unknown names are ignored. The\nlatest open of a log decides which events later records produce.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "instance": {
               "type": "string"
             },

@@ -6,6 +6,7 @@ mod tests;
 
 type Result<T> = std::result::Result<T, Failure>;
 use crate::api::schema::{AgentIngestParams as Ingest, JournalAction};
+use crate::transcript::features::Features;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::MetadataExt;
 type Snapshot = (TranscriptOwner, std::fs::File, u64);
@@ -55,6 +56,7 @@ struct Lane {
     closed: bool,
     retiring: Option<u64>,
     rotation: Option<u64>,
+    features: Features,
 }
 impl Lane {
     fn load(db: &Store, log: &str) -> Result<Self> {
@@ -64,6 +66,7 @@ impl Lane {
         {
             return Err(Failure("journal_invalid"));
         }
+        let features = db.features(log)?;
         let mut scan = Scan::default();
         if rev != 0 {
             scan.owner = serde_json::from_value(saved["owner"].clone())
@@ -71,6 +74,9 @@ impl Lane {
             scan.reader = db.restore_reader(log, saved["reader"].clone())?;
             scan.verified_end = saved["verified_end"].as_u64();
             scan.contested = saved["contested"] == true;
+        }
+        if let Some(reader) = scan.reader.as_mut() {
+            reader.features = features.clone();
         }
         Ok(Self {
             scan,
@@ -82,7 +88,29 @@ impl Lane {
             status: Status::default(),
             observed: None,
             first_settled: None,
+            features,
         })
+    }
+    /// The latest open decides which opt-in events later records produce.
+    /// A newly requested event starts after everything read so far. Those
+    /// records already have their events committed, and adding to them
+    /// now would publish out of order.
+    fn request_features(&mut self, db: &Store, log: &str, mut next: Features) -> Result<()> {
+        if next.names() == self.features.names() {
+            return Ok(());
+        }
+        next.since = if self.features.lacks_any_of(&next) {
+            let parsed = self.scan.reader.as_ref().map_or(0, |r| r.offset);
+            self.scan.verified_end.unwrap_or(0).max(parsed)
+        } else {
+            self.features.since
+        };
+        db.set_features(log, &next)?;
+        if let Some(reader) = self.scan.reader.as_mut() {
+            reader.features = next.clone();
+        }
+        self.features = next;
+        Ok(())
     }
     fn persist(&mut self, db: &mut Store, log: &str, b: &Binding) -> Result<()> {
         let reader = self
@@ -190,6 +218,7 @@ impl Lane {
             .scan
             .reader
             .get_or_insert_with(|| Reader::new(&b.cli, &b.session, owner.since));
+        reader.features = self.features.clone();
         let before = reader.offset;
         let changed = self.scan.verified_end != Some(end) || self.scan.contested;
         reader.decisions = Some(Vec::new());

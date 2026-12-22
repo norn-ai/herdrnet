@@ -2027,3 +2027,120 @@ fn terminal_commit_withdraws_pending_requests_atomically_across_restart() {
     drop(db);
     fs::remove_dir_all(root).unwrap();
 }
+
+// A Claude text block waiting for its tool keeps the previous safe checkpoint.
+// A restart reparses the prompt; its turn.started must not be committed twice.
+#[test]
+fn stored_features_survive_restart_and_replay_once_from_a_rewound_checkpoint() {
+    use crate::transcript::features::Features;
+    let (root, mut db, log) = fixture();
+    let path = root.join("source");
+    let claude = |mut row: Value| {
+        row["sessionId"] = json!("main");
+        row["isSidechain"] = json!(false);
+        row["timestamp"] = json!("2026-01-01T00:00:00.123Z");
+        row["version"] = json!("2.1.352");
+        row["entrypoint"] = json!("cli");
+        if row["type"] == "assistant" {
+            row["madeBy"] = json!("model");
+            row["message"]["type"] = json!("message");
+            row["message"]["model"] = json!("sample");
+            row["message"]["role"] = json!("assistant");
+        } else {
+            row["message"]["role"] = json!("user");
+        }
+        row
+    };
+    let rows = [
+        claude(
+            json!({"type":"user","uuid":"input","promptSource":"typed","message":{"content":"[h:000000011f] private"}}),
+        ),
+        claude(
+            json!({"type":"assistant","uuid":"text","apiBlockIndex":0,"message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"text","text":"checking"}]}}),
+        ),
+        claude(
+            json!({"type":"assistant","uuid":"tool","apiBlockIndex":1,"message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"tool_use","id":"call1","name":"Bash","input":{"command":"private"}}]}}),
+        ),
+        claude(
+            json!({"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"call1","content":"private","is_error":false}]}}),
+        ),
+    ];
+    db.set_features(
+        &log,
+        &Features {
+            turn_started: true,
+            tool_calls: true,
+            since: 0,
+        },
+    )
+    .unwrap();
+    fs::write(&path, lines(&rows[..2])).unwrap();
+    let file = fs::File::open(&path).unwrap();
+    let owner = synthetic_owner(&file);
+    let b = binding("claude");
+    let page = |lane: &mut Lane, db: &mut Store| {
+        lane.page(
+            db,
+            &log,
+            &b,
+            (
+                owner,
+                file.try_clone().unwrap(),
+                file.metadata().unwrap().len(),
+            ),
+            true,
+            false,
+            &Sweep::new(Instant::now()),
+        )
+        .unwrap();
+    };
+    let mut lane = Lane::load(&db, &log).unwrap();
+    page(&mut lane, &mut db);
+    let first = db.read(&log, "reader", None).unwrap();
+    assert_eq!(first["last_seq"], 1, "{first}");
+    assert_eq!(first["events"][0]["event"]["type"], "turn.started");
+    assert_eq!(first["events"][0]["event"]["turn_id"], "input");
+
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(lines(&rows[2..]).as_bytes())
+        .unwrap();
+    drop(lane);
+    drop(db);
+    let mut db = Store::open(&root).unwrap();
+    let mut lane = Lane::load(&db, &log).unwrap();
+    page(&mut lane, &mut db);
+    page(&mut lane, &mut db);
+    let all = db.read(&log, "reader", None).unwrap();
+    let shape: Vec<_> = all["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["event"]["type"].clone(), e["event"]["phase"].clone()))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (json!("turn.started"), Value::Null),
+            (json!("reply"), json!("progress")),
+            (json!("tool"), json!("start")),
+            (json!("tool"), json!("end")),
+        ],
+        "{all}"
+    );
+    assert_eq!(
+        all["events"][3]["source_id"],
+        json!(["file", "claude", "main", "tool", null, "call1", "end"])
+    );
+    assert!(!fs::read(root.join("events.db"))
+        .unwrap()
+        .windows(7)
+        .any(|w| w == b"private"));
+
+    // Clearing the features is stored too. A fresh lane reads them back.
+    db.set_features(&log, &Features::default()).unwrap();
+    assert_eq!(Lane::load(&db, &log).unwrap().features, Features::default());
+    fs::remove_dir_all(root).unwrap();
+}

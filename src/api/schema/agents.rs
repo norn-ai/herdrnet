@@ -573,6 +573,11 @@ pub struct JournalOpen {
     pub session_id: Option<String>,
     pub reader: String,
     pub start: JournalStart,
+    /// Opt-in events this reader understands, from the kind's
+    /// `agent.events.info` `features`. Unknown names are ignored. The
+    /// latest open of a log decides which events later records produce.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]

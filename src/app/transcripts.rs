@@ -765,6 +765,9 @@ impl Feeds {
                     caps["background"] = json!("turn.ended.background_pending");
                     caps["end_reasons"] = json!(["completed", "cancelled", "unconfirmed"]);
                     caps["final"] = json!("turn.ended.final");
+                    // Opt-in events for agent.events.open. Without the
+                    // durable journal there is nothing to request them on.
+                    caps["features"] = json!(crate::transcript::features::supported(cli));
                     caps["cancel"] = json!(if cli == "agy" {
                         "canceled_step_and_idle"
                     } else {
@@ -864,7 +867,8 @@ impl Feeds {
                     "identity":["thread_id","turn_id","item.id"],
                     "progress":["commentary","delivery=async","final_answer before joined input"],
                     "final":"final_answer + task_complete", "complete":"task_complete",
-                    "cancel":"turn_aborted", "tools":"CommandExecution", "answerable":[]
+                    "cancel":"turn_aborted", "tools":"CommandExecution", "answerable":[],
+                    "features":[]
                 },
                 "claude":{
                     "ready":false,"format":"assistant.text", "failures":failures("claude"), "ownership":claude,
@@ -872,7 +876,7 @@ impl Feeds {
                     "public_messages":claude, "complete_paused":"status_evidence_and_transcript_drain_pending",
                     "identity":["sessionId","uuid","apiBlockIndex"],
                     "progress":claude, "final":false, "complete":false, "cancel":false,
-                    "tools":false, "answerable":[]
+                    "tools":false, "answerable":[], "features":[]
                 },
                 "agy":{
                     "ready":false,"format":"PLANNER_RESPONSE.content", "failures":failures("agy"), "ownership":agy,
@@ -881,7 +885,7 @@ impl Feeds {
                     "public_messages":agy, "complete_paused":"status_evidence_and_transcript_drain_pending",
                     "identity":["session","step_index"], "progress":agy, "final":false,
                     "complete":false, "cancel":false, "tools":false, "tool_start":false,
-                    "answerable":[]
+                    "answerable":[], "features":[]
                 }
             }
         })

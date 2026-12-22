@@ -40,6 +40,9 @@ fn anchor(file: &std::fs::File, end: u64) -> Result<Value> {
 #[derive(Clone, Copy, Default)]
 struct Status {
     idle: Option<u64>,
+    /// The agent reads working only because of background work; see
+    /// `claude_waits_on_background_work` in the worker.
+    background: bool,
     agy: crate::terminal::state::AgyProof,
 }
 
@@ -270,7 +273,7 @@ impl Lane {
                 proof = reader.confirm_agy(self.status.agy);
                 if let Some(seq) = self.status.idle.filter(|_| reader.can_settle()) {
                     if previous == Some((seq, end)) {
-                        reader.settle();
+                        reader.settle(self.status.background);
                     } else {
                         self.observed = Some((seq, end));
                     }

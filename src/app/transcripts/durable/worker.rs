@@ -1686,13 +1686,30 @@ impl Journal {
         }
     }
 }
+/// The state change sequence of an agent whose own turn is not running: it
+/// reads idle, or only background work keeps it working.
 fn journal_idle(t: &TerminalState) -> Option<u64> {
     (t.state == crate::detect::AgentState::Idle
         || (t.agy_proof.background.is_some()
             && t.state == crate::detect::AgentState::Working
             && t.fallback_state == crate::detect::AgentState::Idle
-            && t.pending_background_work_active()))
+            && t.pending_background_work_active())
+        || claude_waits_on_background_work(t))
     .then_some(t.last_agent_state_change_seq.unwrap_or_default())
+}
+
+/// Whether Claude reads working only because of background work. After its
+/// Stop, background subagents and shells keep its title busy and its
+/// screen reporting them until the last one ends, but its prompt is open:
+/// screen detection sets those signals aside for the input (see
+/// [`crate::detect::rule_reports_background_work`]), so an open input of a
+/// working Claude means its own turn is not running. Claude's official
+/// hooks never take the state from the screen; a custom hook that does
+/// hides the input, and the turn then waits for idle as before.
+fn claude_waits_on_background_work(t: &TerminalState) -> bool {
+    t.state == crate::detect::AgentState::Working
+        && t.effective_known_agent() == Some(crate::detect::Agent::Claude)
+        && t.input_open_since().is_some()
 }
 impl App {
     pub(in crate::app) fn takeover_blocks_prompt(
@@ -1886,6 +1903,7 @@ impl App {
                         session: Binding::current(t, child).map(|b| b.session),
                         status: Status {
                             idle: journal_idle(t),
+                            background: claude_waits_on_background_work(t),
                             agy: t.agy_proof,
                         },
                         held: !t.agent_requests().is_empty(),
@@ -3256,6 +3274,7 @@ exit 0"#,
                 exited: false,
                 status: Status {
                     idle: Some(1),
+                    background: false,
                     agy: {
                         let mut proof = crate::terminal::state::AgyProof::default();
                         proof.reply(u64::MAX, "Choose?");
@@ -3409,6 +3428,7 @@ exit 0"#,
                 exited: false,
                 status: Status {
                     idle: Some(1),
+                    background: false,
                     agy: {
                         let mut proof = crate::terminal::state::AgyProof::default();
                         proof.reply(u64::MAX, "Choose?");
@@ -3442,7 +3462,7 @@ exit 0"#,
         assert_eq!(successor.transfer, Some("verified"));
         panes.get_mut("pane").unwrap().status = Status {
             idle: Some(2),
-            agy: Default::default(),
+            ..Default::default()
         };
         successor.poll(&panes);
         assert_eq!(

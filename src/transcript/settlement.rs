@@ -68,6 +68,14 @@ impl Reader {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.evidence.new_ids.push((uuid.into(), None));
+        // After a Stop or a cancellation Claude starts this prompt by itself,
+        // usually when a background task ends, while its pane may still read
+        // working for other background work, so no idle sample has to have
+        // ended the turn. The prompt is new work: end the turn here, before
+        // its task leaves the outstanding ones, and let the prompt continue it.
+        if self.settlement.confirmed || self.settlement.cancelled {
+            self.close_status("next_input", false);
+        }
         let task = row["message"]["content"]
             .as_str()
             .and_then(|s| s.strip_prefix("<task-notification>"))
@@ -254,8 +262,12 @@ impl Reader {
             && (self.settlement.confirmed || self.settlement.cancelled)
     }
 
+    /// Ends the turn on a confirmed idle sample. `background` says that only
+    /// background work keeps the agent from reading idle, which is evidence
+    /// of background work like the work the turn itself started.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn settle(&mut self) {
+    pub(crate) fn settle(&mut self, background: bool) {
+        self.settlement.background |= background;
         self.close_status("status_idle", false);
     }
 

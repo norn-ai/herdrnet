@@ -1,4 +1,5 @@
 use super::*;
+use crate::events::AppEvent;
 use crate::transcript::tests::{candidate_rows, lines};
 use std::{fs, io::Write, os::unix::fs::MetadataExt};
 
@@ -1498,17 +1499,34 @@ async fn status_sampled_idle_requests_system_and_interrupts() {
         .get_mut(&id)
         .unwrap()
         .remove_agent_request(n);
+    // A system prompt after the Stop is new work: it ends the turn and
+    // continues it.
     let mut sys = r[0].clone();
     sys["promptSource"] = json!("system");
     sys["uuid"] = json!("wake");
-    l.add(&[sys]);
-    sample(&app, &mut l);
-    assert_eq!(l.events().len(), 1);
-    l.add(&[r[6].clone(), summary("r4")]);
+    l.add(&[sys.clone()]);
     sample(&app, &mut l);
     let e = l.events();
     assert_eq!(e.len(), 3);
-    assert_eq!(e[2]["event"]["final"], e[1]["source_id"]);
+    assert_eq!(e[1]["event"]["type"], "turn.ended");
+    assert_eq!(e[1]["event"]["evidence"], "next_input");
+    assert_eq!(e[1]["event"]["final"], e[0]["source_id"]);
+    assert_eq!(e[2]["event"]["continues_turn_id"], "input");
+    // Before the Stop of an answer, a system prompt drops its completion
+    // proof: the Stop linked to the answer no longer ends the turn.
+    sys["uuid"] = json!("again");
+    l.add(&[r[6].clone(), sys, summary("r4")]);
+    sample(&app, &mut l);
+    assert_eq!(l.events().len(), 4);
+    let mut answer = r[6].clone();
+    answer["uuid"] = json!("r5");
+    answer["message"]["id"] = json!("m5");
+    l.add(&[answer, summary("r5")]);
+    sample(&app, &mut l);
+    let e = l.events();
+    assert_eq!(e.len(), 6);
+    assert_eq!(e[5]["event"]["continues_turn_id"], "input");
+    assert_eq!(e[5]["event"]["final"], e[4]["source_id"]);
     for shape in ["tool", "stream", "old", "null"] {
         let mut l = Lab::new("claude");
         let mut block = if shape == "tool" {
@@ -2143,4 +2161,241 @@ fn stored_features_survive_restart_and_replay_once_from_a_rewound_checkpoint() {
     db.set_features(&log, &Features::default()).unwrap();
     assert_eq!(Lane::load(&db, &log).unwrap().features, Features::default());
     fs::remove_dir_all(root).unwrap();
+}
+
+/// What screen detection reports for a Claude pane that reads working: its
+/// own turn (input closed) or only background work behind an open prompt.
+fn claude_working_screen(pane_id: crate::layout::PaneId, input_open: bool) -> AppEvent {
+    AppEvent::StateChanged {
+        pane_id,
+        agent: Some(crate::detect::Agent::Claude),
+        state: crate::detect::AgentState::Working,
+        visible_blocker: false,
+        visible_working: false,
+        input_open,
+        process_exited: false,
+        observed_at: Instant::now(),
+    }
+}
+
+// The journal reads a stopped Claude with background work from the open
+// prompt. That signal is gone while a hook decides the state, so check that
+// none of the official Claude reports, including the state reports of its
+// removed legacy hooks, takes the decision away from the screen.
+#[tokio::test]
+async fn claude_hook_reports_leave_the_open_prompt_to_the_screen() {
+    use crate::agent_resume::AgentSessionRef;
+    use crate::detect::AgentState;
+    use crate::terminal::agent_replies::AgentReplyReport;
+    let (mut app, id, _) = crate::app::transcripts::tests::bound_app();
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    *app.state.terminals.get_mut(&id).unwrap() =
+        crate::terminal::TerminalState::new(id.clone(), "/tmp".into());
+    app.handle_internal_event(claude_working_screen(pane_id, true));
+    let opened_at = app.state.terminals[&id].input_open_since();
+    assert!(opened_at.is_some());
+    for (seq, state) in [(21, AgentState::Idle), (22, AgentState::Working)] {
+        app.handle_internal_event(AppEvent::HookStateReported {
+            pane_id,
+            source: "herdr:claude".into(),
+            agent_label: "claude".into(),
+            state,
+            message: None,
+            seq: Some(seq),
+            session_ref: AgentSessionRef::id("main"),
+        });
+    }
+    app.handle_internal_event(AppEvent::AgentSessionReported {
+        pane_id,
+        source: "herdr:claude".into(),
+        agent_label: "claude".into(),
+        seq: Some(23),
+        session_ref: AgentSessionRef::id("main"),
+        session_start_source: None,
+        background_work_pending: None,
+    });
+    let t = app.state.terminals.get_mut(&id).unwrap();
+    t.record_agent_reply(
+        AgentReplyReport {
+            source: "herdr:claude".into(),
+            agent_label: "claude".into(),
+            seq: Some(24),
+            agent_session_id: Some("main".into()),
+            text: "done".into(),
+            truncated: false,
+        },
+        &mut 0,
+    );
+    app.handle_internal_event(claude_working_screen(pane_id, true));
+    let t = &app.state.terminals[&id];
+    assert!(t.hook_authority.is_none());
+    assert_eq!(t.state, AgentState::Working);
+    assert_eq!(t.input_open_since(), opened_at);
+}
+
+// Claude stops with background subagents or shells still running: the Stop
+// is in the transcript and the prompt is open, but the title and the
+// background rules keep the pane working until the last task ends. The turn
+// is over at the Stop, so it ends then and says that background work may
+// continue it. A Claude whose own turn runs (input closed) keeps its turn.
+#[tokio::test]
+async fn status_claude_stopped_with_background_work_ends_the_turn_at_once() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    let (mut app, id, _) = crate::app::transcripts::tests::bound_app();
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    *app.state.terminals.get_mut(&id).unwrap() =
+        crate::terminal::TerminalState::new(id.clone(), "/tmp".into());
+    app.handle_internal_event(claude_working_screen(pane_id, false));
+    app.state
+        .terminals
+        .get_mut(&id)
+        .unwrap()
+        .set_agent_session_ref(
+            "herdr:claude".into(),
+            "claude".into(),
+            crate::agent_resume::AgentSessionRef::id("main"),
+            Some(20),
+        )
+        .unwrap();
+    let sample = |app: &App, l: &mut Lab| {
+        for _ in 0..2 {
+            let (signal, held) = app.sample_status_for_test(&id);
+            l.poll(signal, held).unwrap();
+        }
+    };
+    let r = candidate_rows("claude");
+    let mut l = Lab::new("claude");
+
+    // An open prompt without the Stop in the transcript is no end.
+    l.add(&r[..3]);
+    app.handle_internal_event(claude_working_screen(pane_id, true));
+    sample(&app, &mut l);
+    assert_eq!(l.events().len(), 1);
+
+    // The Stop is written while the screen still shows the turn running.
+    app.handle_internal_event(claude_working_screen(pane_id, false));
+    l.add(&[r[5].clone(), summary("r3")]);
+    sample(&app, &mut l);
+    assert_eq!(l.events().len(), 2);
+
+    // The prompt opens while background work keeps the pane working.
+    app.handle_internal_event(claude_working_screen(pane_id, true));
+    sample(&app, &mut l);
+    let e = l.events();
+    assert_eq!(e.len(), 3, "{e:?}");
+    let end = &e[2]["event"];
+    assert_eq!(end["type"], "turn.ended");
+    assert_eq!(end["turn_id"], "input");
+    assert_eq!(end["reason"], "completed");
+    assert_eq!(end["evidence"], "status_idle");
+    assert_eq!(end["background_pending"], true);
+    assert_eq!(end["final"], e[1]["source_id"]);
+}
+
+// Only Claude keeps its prompt open while background work keeps it working.
+// For other agents a working pane is never idle to the journal, whatever
+// the screen reports about the input.
+#[tokio::test]
+async fn status_open_prompt_of_other_working_agents_is_not_idle() {
+    use crate::detect::{Agent, AgentState};
+    let (mut app, id, _) = crate::app::transcripts::tests::bound_app();
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    for agent in [Agent::Codex, Agent::Antigravity] {
+        *app.state.terminals.get_mut(&id).unwrap() =
+            crate::terminal::TerminalState::new(id.clone(), "/tmp".into());
+        app.handle_internal_event(AppEvent::StateChanged {
+            pane_id,
+            agent: Some(agent),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: false,
+            input_open: true,
+            process_exited: false,
+            observed_at: Instant::now(),
+        });
+        let t = &app.state.terminals[&id];
+        assert_eq!(t.state, AgentState::Working, "{agent:?}");
+        assert!(t.input_open_since().is_some(), "{agent:?}");
+        assert_eq!(app.sample_status_for_test(&id).0.idle, None, "{agent:?}");
+    }
+}
+
+// A finished background task starts a Claude turn by itself with a system
+// prompt (a task notification). After the Stop, or after the owner
+// cancelled the turn, that is new work: the open turn ends first and the
+// notification continues it, even when no idle sample ended it before.
+#[test]
+fn status_claude_task_notification_after_a_settled_turn_continues_it() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    let r = candidate_rows("claude");
+    for settled in ["stop", "cancel"] {
+        let mut l = Lab::new("claude");
+        if settled == "stop" {
+            let mut result = r[0].clone();
+            result["uuid"] = json!("result");
+            result.as_object_mut().unwrap().remove("promptSource");
+            result["toolUseResult"] = json!({"backgroundTaskId":"bg"});
+            l.add(&[
+                r[0].clone(),
+                r[2].clone(),
+                result,
+                r[5].clone(),
+                summary("r3"),
+            ]);
+        } else {
+            let mut interrupt = r[0].clone();
+            interrupt["uuid"] = json!("interrupt");
+            interrupt.as_object_mut().unwrap().remove("promptSource");
+            interrupt["rowSource"] = json!("harness");
+            interrupt["message"]["content"] =
+                json!([{"type":"text","text":"[Request interrupted by user for tool use]"}]);
+            l.add(&[r[0].clone(), r[2].clone(), interrupt]);
+        }
+        // The screen never read idle, so no sample ended the turn.
+        l.twice(Status::default());
+        let before = l.events().len();
+        assert_eq!(before, usize::from(settled == "stop"), "{settled}");
+
+        let mut wake = r[0].clone();
+        wake["uuid"] = json!("wake");
+        wake["promptSource"] = json!("system");
+        wake["message"]["content"] = json!("<task-notification>\n<task-id>bg</task-id>");
+        l.add(&[wake, r[6].clone(), summary("r4")]);
+        l.twice(Status::default());
+        l.resume();
+        l.twice(idle(2));
+        let e = l.events();
+        let e = &e[before..];
+        assert_eq!(e.len(), 4, "{settled}: {e:?}");
+        let ended = &e[0]["event"];
+        assert_eq!(ended["type"], "turn.ended", "{settled}");
+        assert_eq!(ended["turn_id"], "input");
+        assert_eq!(ended["inputs"], json!(["input"]));
+        assert_eq!(ended["evidence"], "next_input");
+        if settled == "stop" {
+            assert_eq!(ended["reason"], "completed");
+            assert_eq!(ended["background_pending"], true);
+            assert_eq!(ended["final"], l.events()[0]["source_id"]);
+        } else {
+            assert_eq!(ended["reason"], "cancelled");
+            assert_eq!(ended["final"], Value::Null);
+        }
+        let started = &e[1]["event"];
+        assert_eq!(started["type"], "turn.started");
+        assert_eq!(started["turn_id"], "continuation:wake");
+        assert_eq!(started["continues_turn_id"], "input");
+        assert_eq!(started["inputs"], json!([]));
+        assert_eq!(e[2]["event"]["text"], "Choose?");
+        assert_eq!(e[2]["event"]["turn_id"], "continuation:wake");
+        let last = &e[3]["event"];
+        assert_eq!(last["type"], "turn.ended");
+        assert_eq!(last["turn_id"], "continuation:wake");
+        assert_eq!(last["continues_turn_id"], "input");
+        assert_eq!(last["reason"], "completed");
+        assert_eq!(last["final"], e[2]["source_id"]);
+    }
 }

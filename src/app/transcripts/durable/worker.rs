@@ -431,6 +431,11 @@ impl Active {
         if (snapshot.0.pid, snapshot.0.born) != (i.pid, i.start_ticks) {
             return Err(Failure("ownership_unverified"));
         }
+        // A pane reports its session through hooks. For agy the snapshot above
+        // already proves it: it exists only while this process holds the
+        // presence lock of the bound session, which a resumed agy holds from
+        // startup, before its hooks report anything.
+        let session_proven = p.session.is_some() || platform::owner_proves_session(&i.cli);
         if let Some(boundary) = &i.fresh {
             if !background && p.session.is_none() {
                 return Err(Failure("ownership_unverified"));
@@ -464,15 +469,8 @@ impl Active {
                     .get_or_insert(file.metadata().map_err(|_| Failure("read_failed"))?.len());
                 let before = self.lane.scan.reader.as_ref().map_or(0, |r| r.offset);
                 self.lane.status = Status::default();
-                self.lane.page(
-                    db,
-                    log,
-                    &b,
-                    (old, file, end),
-                    p.session.is_some(),
-                    false,
-                    sweep,
-                )?;
+                self.lane
+                    .page(db, log, &b, (old, file, end), session_proven, false, sweep)?;
                 if self.lane.scan.deferred
                     || self
                         .lane
@@ -511,7 +509,7 @@ impl Active {
             log,
             &self.identity.binding(),
             snapshot,
-            background || p.session.is_some() || self.lane.saved["resumed"] == true,
+            background || session_proven || self.lane.saved["resumed"] == true,
             !background && p.held,
             sweep,
         );
@@ -2771,7 +2769,11 @@ exit 0"#,
                 return;
             }
             if mode == "candidate" {
+                // agy's presence lock confirms any file present at the first
+                // sample. agy writes its transcript only with the first
+                // response, so a job stopped before then has no verified prefix.
                 p.session = None;
+                fs::remove_file(&path).unwrap();
             }
             poll(&mut s, &p);
             if mode == "old_checkpoint" {
@@ -3096,6 +3098,128 @@ exit 0"#,
             let page = reopened.db.read(&log, "reader", None).unwrap();
             assert_eq!(page["last_seq"], 4);
             assert!(page["paused"].is_null());
+        });
+    }
+
+    // A resumed agy can finish its first turn before its hooks report the
+    // conversation. The presence lock it holds from startup names the
+    // conversation, so its stream reads without waiting for the report. A
+    // conversation whose lock this process does not hold is never read, and a
+    // Claude file still waits for the pane to report its session.
+    #[test]
+    fn agy_presence_lock_confirms_the_session_before_the_pane_reports_it() {
+        platform::AgyHelp::with_foreground_agy(std::thread::current().name().unwrap(), || {
+            let home = std::env::home_dir().unwrap();
+            let pid = std::process::id();
+            let brain = home.join(".gemini/antigravity-cli/brain");
+            let mut agy_rows = candidate_rows("agy");
+            for row in &mut agy_rows {
+                row["created_at"] = json!("2099-01-01T00:00:00Z");
+            }
+            for session in ["main", "other"] {
+                let path = brain.join(format!("{session}/.system_generated/logs/transcript.jsonl"));
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, lines(&agy_rows)).unwrap();
+            }
+            // The Claude registry proves which file this process writes.
+            fs::create_dir_all(home.join(".claude/sessions")).unwrap();
+            let registry = json!({"pid":pid,"procStart":platform::journal_birth(pid).unwrap().to_string(),
+                "sessionId":"main","entrypoint":"cli","kind":"interactive","cwd":"/fixture"});
+            fs::write(
+                home.join(format!(".claude/sessions/{pid}.json")),
+                registry.to_string(),
+            )
+            .unwrap();
+            let claude = home.join(".claude/projects/-fixture/main.jsonl");
+            fs::create_dir_all(claude.parent().unwrap()).unwrap();
+            let mut claude_rows = candidate_rows("claude");
+            for row in &mut claude_rows {
+                row["timestamp"] = json!("2099-01-01T00:00:00.123Z");
+            }
+            fs::write(&claude, lines(&claude_rows)).unwrap();
+
+            let pane = |cli: &str, session: Option<&str>| {
+                Panes::from([(
+                    "pane".to_string(),
+                    Pane {
+                        child: pid,
+                        epoch: 1,
+                        imported_without_epoch: false,
+                        cli: Some(cli.into()),
+                        session: session.map(String::from),
+                        held: false,
+                        status: Status::default(),
+                        exited: false,
+                        waiting: HashMap::new(),
+                    },
+                )])
+            };
+            let open = |s: &mut Session, panes: &Panes, session: &str| {
+                let opened = s.api(
+                    Method::AgentJournalOpen(crate::api::schema::JournalOpen {
+                        target: "pane".into(),
+                        instance: session.into(),
+                        reader: "r".into(),
+                        session_id: Some(session.into()),
+                        start: JournalStart::Process,
+                        features: Vec::new(),
+                    }),
+                    panes,
+                );
+                opened.unwrap()["log_id"].as_str().unwrap().to_owned()
+            };
+
+            // Every step of the open turn is read without any report.
+            let unreported = pane("agy", None);
+            let mut s = Session::open(&home.join("journal-agy")).unwrap();
+            let log = open(&mut s, &unreported, "main");
+            let state = s.poll(&unreported);
+            let page = s.db.read(&log, "r", None).unwrap();
+            assert_eq!(page["last_seq"], 4, "{page}");
+            assert_eq!(page["events"][3]["event"]["text"], "Choose?", "{page}");
+            assert!(state["streams"][0]["paused"].is_null(), "{state}");
+            // The lock also confirms the tail of a renamed file, read from its
+            // pinned descriptor before the new name is reported.
+            let path = brain.join("main/.system_generated/logs/transcript.jsonl");
+            let mut tail = agy_rows[4].clone();
+            tail["step_index"] = json!(5);
+            tail["content"] = json!("after");
+            use std::io::Write;
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(lines(&[tail]).as_bytes())
+                .unwrap();
+            let renamed = path.with_extension("next");
+            fs::write(&renamed, lines(&agy_rows)).unwrap();
+            fs::rename(&renamed, &path).unwrap();
+            let state = s.poll(&unreported);
+            let page = s.db.read(&log, "r", None).unwrap();
+            assert_eq!(page["last_seq"], 5, "{page}");
+            assert_eq!(page["events"][4]["event"]["text"], "after", "{page}");
+            assert_eq!(state["streams"][0]["paused"], "source_changed", "{state}");
+
+            // The process holds no lock for this conversation.
+            let mut s = Session::open(&home.join("journal-other")).unwrap();
+            let log = open(&mut s, &unreported, "other");
+            let state = s.poll(&unreported);
+            assert_eq!(s.db.read(&log, "r", None).unwrap()["last_seq"], 0);
+            assert_eq!(
+                state["streams"][0]["paused"], "ownership_unverified",
+                "{state}"
+            );
+
+            // Claude's owner names a file, not the session the pane runs.
+            let mut s = Session::open(&home.join("journal-claude")).unwrap();
+            let log = open(&mut s, &pane("claude", None), "main");
+            for _ in 0..2 {
+                s.poll(&pane("claude", None));
+            }
+            assert_eq!(s.db.read(&log, "r", None).unwrap()["last_seq"], 0);
+            s.poll(&pane("claude", Some("main")));
+            let page = s.db.read(&log, "r", None).unwrap();
+            assert!(page["last_seq"].as_u64().unwrap() > 0, "{page}");
         });
     }
 
@@ -3442,7 +3566,9 @@ exit 0"#,
             .to_owned();
         s.poll(&panes);
         s.poll(&panes);
-        assert_eq!(s.db.read(&id, "adapter", None).unwrap()["last_seq"], 0);
+        // The presence lock confirms the session before the pane reports it.
+        let before_report = s.db.read(&id, "adapter", None).unwrap()["last_seq"].clone();
+        assert!(before_report.as_u64().unwrap() > 0, "{before_report}");
         panes.get_mut("pane").unwrap().session = Some("main".into());
         for _ in 0..12 {
             s.poll(&panes);

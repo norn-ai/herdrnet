@@ -1615,6 +1615,25 @@ selected one mutation per process.
 | Ignore the marker when admitting subsequent pages | `foreground_return_continues_the_same_stream` |
 | Drop the marker on the next checkpoint | `foreground_return_continues_the_same_stream` |
 
+### agy presence lock in place of the session report
+
+A resumed agy holds the presence lock of its conversation from startup, but its
+hooks can report the conversation only after the first turn has ended. Every
+agy read already requires that the foreground process hold the lock of the
+bound session, and agy never takes it for a subagent, so the lock confirms the
+session without the pane's report. W23 above now applies to Claude and Codex
+only, and the Claude case of the first test below detects it. The candidate
+fixture stops the job before agy writes its transcript, because the lock
+confirms any file present at the first sample. Each change below failed the
+named test on Linux, and the unchanged tests passed.
+
+| Change | Detecting test |
+| --- | --- |
+| Require the pane's report for agy as well | `agy_presence_lock_confirms_the_session_before_the_pane_reports_it` |
+| Accept any CLI's verified owner in place of the report | `agy_presence_lock_confirms_the_session_before_the_pane_reports_it` |
+| Require the report before draining a renamed agy file | `agy_presence_lock_confirms_the_session_before_the_pane_reports_it` |
+| Allow an unconfirmed candidate without a verified prefix to resume | `foreground_return_cannot_confirm_a_candidate_file` |
+
 ### Reply hook and exit boundary
 
 The PTY fixture waits for the writer to acknowledge the append. No periodic

@@ -949,6 +949,17 @@ pub(crate) fn transcript_ownership(cli: &str) -> bool {
     cfg!(target_os = "linux") || cfg!(target_os = "macos") && matches!(cli, "codex" | "claude")
 }
 
+/// Whether a verified transcript owner also proves that the process runs the
+/// requested session as its main conversation, so the session needs no report
+/// from the pane. agy takes the exclusive lock of `presence/<id>.lock` only for
+/// its main conversation, never for a subagent, and an agy owner is verified
+/// only while the foreground process holds the lock of that very ID. A resumed
+/// agy holds it from startup, while its hooks may not report the conversation
+/// before its first turn has ended.
+pub(crate) fn owner_proves_session(cli: &str) -> bool {
+    cli == "agy" && transcript_ownership(cli)
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[derive(Default)]
 pub(crate) struct WriterChecks {}

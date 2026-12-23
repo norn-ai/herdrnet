@@ -398,6 +398,9 @@ impl Store {
         // without a row publishes only the default events. Older writers
         // ignore the table.
         conn.execute_batch("CREATE TABLE IF NOT EXISTS stream_features(log TEXT PRIMARY KEY REFERENCES streams, names TEXT NOT NULL, since INTEGER NOT NULL) WITHOUT ROWID")?;
+        // Where a takeover began, for its log and the logs that replace it.
+        // Older writers ignore this table too.
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS stream_takeovers(log TEXT PRIMARY KEY REFERENCES streams, boundary TEXT NOT NULL) WITHOUT ROWID")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let directory = File::open(root).map_err(|_| Failure("retry_storage"))?;
         let db = Self {
@@ -655,6 +658,50 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+    pub fn takeover(&self, log: &str) -> Result<Option<super::Takeover>> {
+        self.check_file()?;
+        let row: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT boundary FROM stream_takeovers WHERE log=?",
+                [log],
+                |r| r.get(0),
+            )
+            .optional()?;
+        row.map(|row| serde_json::from_str(&row).map_err(|_| Failure("journal_invalid")))
+            .transpose()
+    }
+    pub fn set_takeover(&self, log: &str, takeover: &super::Takeover) -> Result<()> {
+        self.check_file()?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO stream_takeovers VALUES(?,?)",
+            params![log, json!(takeover).to_string()],
+        )?;
+        Ok(())
+    }
+    /// The latest takeover of this process by this reader, for a stream that
+    /// replaces the one it opened then. The conversation can be another one.
+    pub fn last_takeover(
+        &self,
+        reader: &str,
+        i: &super::worker::Identity,
+    ) -> Result<Option<super::Takeover>> {
+        let row: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT t.boundary FROM stream_takeovers t JOIN streams s ON s.log=t.log
+            JOIN readers r ON r.log=t.log WHERE r.reader=?
+            AND json_extract(s.binding,'$.child')=? AND json_extract(s.binding,'$.born')=?
+            AND json_extract(s.binding,'$.boot')=? AND json_extract(s.binding,'$.pid')=?
+            AND json_extract(s.binding,'$.start_ticks')=? AND json_extract(s.binding,'$.cli')=?
+            ORDER BY json_extract(t.boundary,'$.at_ms') DESC LIMIT 1",
+                params![reader, i.child, i.born, i.boot, i.pid, i.start_ticks, i.cli],
+                |r| r.get(0),
+            )
+            .optional()?;
+        row.map(|row| serde_json::from_str(&row).map_err(|_| Failure("journal_invalid")))
+            .transpose()
     }
     pub fn binding(&self, log: &str) -> Result<Value> {
         self.check_file()?;
@@ -924,6 +971,21 @@ impl Store {
                 )?
             {
                 event["final"] = Value::Null;
+            }
+            // So does the start of a continuation. Without it this log shows
+            // a turn like any other, and its end has nothing to refer to.
+            if event["type"] == "turn.ended" && event["continues_turn_id"].is_string() {
+                let mut start = f.key.clone();
+                start[3] = json!("turn.started");
+                if !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM receipts WHERE log=? AND source=?)",
+                    params![log, start.to_string()],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    event
+                        .as_object_mut()
+                        .map(|end| end.remove("continues_turn_id"));
+                }
             }
             let mut settled = Vec::new();
             if matches!(event["type"].as_str(), Some("turn.ended" | "exited")) {

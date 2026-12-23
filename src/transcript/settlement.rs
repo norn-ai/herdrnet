@@ -9,7 +9,7 @@ pub(super) struct Continuation {
     tasks: std::collections::BTreeMap<String, String>,
     background: bool,
     #[serde(default)]
-    agy_parent: Option<String>,
+    pub(super) agy_parent: Option<String>,
 }
 
 #[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -27,6 +27,13 @@ pub(super) struct Settlement {
     cancelled: bool,
 }
 
+impl Settlement {
+    /// The transcript proves that the turn stopped or was cancelled.
+    pub(super) fn concluded(&self) -> bool {
+        self.confirmed || self.cancelled
+    }
+}
+
 impl Reader {
     pub(super) fn status_journal(&self) -> bool {
         self.decisions.is_some() && matches!(self.cli.as_str(), "claude" | "agy")
@@ -37,11 +44,7 @@ impl Reader {
         }
         // A queued Claude prompt may join work up to the linked Stop.
         // agy has no queued flag. Only a live tool step establishes a join.
-        if self.settlement.confirmed
-            || self.settlement.cancelled
-            || !queued
-            || (self.cli == "agy" && !self.settlement.tool)
-        {
+        if self.settlement.concluded() || !queued || (self.cli == "agy" && !self.settlement.tool) {
             self.close_status("next_input", false);
         }
     }
@@ -73,7 +76,7 @@ impl Reader {
         // working for other background work, so no idle sample has to have
         // ended the turn. The prompt is new work: end the turn here, before
         // its task leaves the outstanding ones, and let the prompt continue it.
-        if self.settlement.confirmed || self.settlement.cancelled {
+        if self.settlement.concluded() {
             self.close_status("next_input", false);
         }
         let task = row["message"]["content"]
@@ -97,9 +100,10 @@ impl Reader {
         }
     }
     pub(super) fn begin_continuation(&mut self, id: &str, parent: Option<String>) {
-        if !self.status_journal() || self.turn.is_some() || self.isolating {
+        if !self.status_journal() || self.turn.is_some() {
             return;
         }
+        // An isolated reader knows no earlier turn, so it starts nothing here.
         let Some(previous) = parent.or_else(|| self.continuation.previous.clone()) else {
             return;
         };
@@ -259,7 +263,7 @@ impl Reader {
             && !self.backpressured
             && self.ready.is_empty()
             && self.gaps.is_empty()
-            && (self.settlement.confirmed || self.settlement.cancelled)
+            && self.settlement.concluded()
     }
 
     /// Ends the turn on a confirmed idle sample. `background` says that only

@@ -9,6 +9,8 @@ mod candidates;
 mod codex;
 pub(crate) mod features;
 mod settlement;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod takeover;
 
 pub(crate) fn source_id(cli: &str, session: &str, event: &Value) -> Value {
     // Claude and agy publish a start and an end for the same call. A client
@@ -136,6 +138,19 @@ pub(crate) struct Reader {
     skip_before: u64,
     exited: bool,
     stuck: bool,
+    /// Events of records before this offset are withheld (see `takeover`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    published_from: u64,
+    /// The last withheld start of a turn. Taken before the first checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    withheld_start: Option<Value>,
+    /// The turn that was running at the takeover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    taken_over: Option<String>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Reader {
@@ -167,6 +182,12 @@ impl Reader {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn awaiting_clean_input(&self) -> bool {
         self.isolating || !self.gaps.is_empty()
+    }
+
+    /// A taken over agent read idle and nothing new has started since. Every
+    /// other isolation forgets the earlier turns.
+    fn idle_since_takeover(&self) -> bool {
+        self.isolating && self.turn.is_none() && self.continuation.previous.is_some()
     }
 
     // The cursor advances only past complete records. An unchanged EOF
@@ -311,6 +332,7 @@ impl Reader {
             "codex" => self.codex(record, held)?,
             "claude" => {
                 if self.isolating
+                    && !self.idle_since_takeover()
                     && record["promptSource"] != "typed"
                     && !(self.status_journal() && record["promptSource"] == "queued")
                 {
@@ -322,7 +344,8 @@ impl Reader {
             _ => return Err("unsupported_format"),
         }
         // Only a verified task start or explicit main-session input can
-        // establish a new turn. A background continuation cannot recover it.
+        // establish a new turn. A background continuation cannot recover it,
+        // except after a takeover, which knows the turn that it continues.
         if self.turn.is_some() {
             self.isolating = false;
         }
@@ -449,7 +472,20 @@ impl Reader {
         Ok(())
     }
 
-    fn publish(&mut self, mut event: Value) {
+    fn publish(&mut self, event: Value) {
+        if event["offset"]
+            .as_u64()
+            .is_some_and(|at| at < self.published_from)
+        {
+            if event["type"] == "turn.started" {
+                self.withheld_start = Some(event);
+            }
+            return;
+        }
+        self.append(event);
+    }
+
+    fn append(&mut self, mut event: Value) {
         let Some(seq) = self.seq.checked_add(1) else {
             self.paused = Some(INVALID_SEQUENCE);
             return;

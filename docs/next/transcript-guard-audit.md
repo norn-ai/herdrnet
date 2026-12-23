@@ -313,7 +313,7 @@ The first line of a rollout records how the thread was created. Codex does not r
 
 Neither field identifies the process that writes the file now. L39, L62 and the other Linux ownership rows cover that proof: the foreground process holds the rollout named after this session open for writing, and no other process does. A01 and the durable binding cover the session ID reported by the hook. `exec`, MCP, custom and subagent sources, other thread sources and a different `id` or `session_id` still pause the stream with `unverified_thread`.
 
-A stream paused this way keeps its checkpoint at offset 0. `stream_paused_on_an_unverified_thread_continues_once_it_is_accepted` reopens such a journal after the first line becomes acceptable. The same log then publishes the turns that ended during the pause. A stream opened with `takeover` still omits the turn that was open at that point.
+A stream paused this way keeps its checkpoint at offset 0. `stream_paused_on_an_unverified_thread_continues_once_it_is_accepted` reopens such a journal after the first line becomes acceptable. The same log then publishes the turns that ended during the pause. A stream opened with `takeover` publishes nothing from before that point and follows the turn that was open then.
 
 | Case | Check removed or change made | Failing test |
 | --- | --- | --- |
@@ -1474,16 +1474,16 @@ Each pre-fix control failed with the listed behavior and passed after correction
 | IS4 | Terminate a Codex turn before dropping its isolated inputs | `codex_isolation_terminates_the_open_turn_only_once` |
 | IS5 | Restore the isolation pause when transient diagnostics have been discarded | `restored_isolation_stays_visible_without_diagnostic_history` |
 | IS6 | Compare the current pause with the caller's last pause | `journal_wait_tracks_pause_changes_without_an_event` |
-| IS7 | Advertise waiting before the first takeover tick | `takeover_signals_idle_without_publishing_the_old_turn` |
-| IS8 | Notify subscribers on a pause transition without new events | `takeover_signals_idle_without_publishing_the_old_turn` |
-| IS9 | Require a second stable idle sample | `takeover_signals_idle_without_publishing_the_old_turn` |
-| IS10 | Invalidate readiness on an outstanding request | `takeover_signals_idle_without_publishing_the_old_turn` |
-| IS11 | Include the isolated reader in the prompt guard | `takeover_signals_idle_without_publishing_the_old_turn` |
+| IS7 | Advertise waiting before the first takeover tick | `takeover_signals_idle_before_it_accepts_a_prompt` |
+| IS8 | Notify subscribers on a pause transition without new events | `takeover_signals_idle_before_it_accepts_a_prompt` |
+| IS9 | Require a second stable idle sample | `takeover_signals_idle_before_it_accepts_a_prompt` |
+| IS10 | Invalidate readiness on an outstanding request | `takeover_signals_idle_before_it_accepts_a_prompt` |
+| IS11 | Include the isolated reader in the prompt guard | `takeover_signals_idle_before_it_accepts_a_prompt` |
 | IS12 | Check takeover before submitting text to the PTY | `takeover_refuses_a_prompt_before_pty_submission` |
-| IS13 | Load the requested stream ahead of the startup scan | `takeover_signals_idle_without_publishing_the_old_turn` |
+| IS13 | Load the requested stream ahead of the startup scan | `takeover_signals_idle_before_it_accepts_a_prompt` |
 | IS14 | Recheck the terminal's current idle sequence at submission | `takeover_refuses_a_prompt_before_pty_submission` |
-| IS15 | Check the parser cursor against the verified file end | `takeover_signals_idle_without_publishing_the_old_turn` |
-| IS16 | Include the state sequence in the worker's sample pair | `takeover_signals_idle_without_publishing_the_old_turn` |
+| IS15 | Check the parser cursor against the verified file end | `takeover_signals_idle_before_it_accepts_a_prompt` |
+| IS16 | Include the state sequence in the worker's sample pair | `takeover_signals_idle_before_it_accepts_a_prompt` |
 
 On 6B, seven unmodified controls passed. All 16 single changes failed their respective tests in separate processes. IS5 was also exercised through the takeover restart fixture. The test-only switches were removed before CI.
 
@@ -1584,7 +1584,7 @@ passed both tests with the same isolated PTY fixtures.
 | Change | Detecting test |
 | --- | --- |
 | Require a foreground session report for an already bound background process | `fresh_binding_preserves_boundary_across_restart` |
-| Use the pane idle sample instead of the verified lane status for takeover | `takeover_signals_idle_without_publishing_the_old_turn` |
+| Use the pane idle sample instead of the verified lane status for takeover | `takeover_signals_idle_before_it_accepts_a_prompt` |
 
 The fresh fixture also reopens a permanent history conflict using an
 explicit session and verifies that the replacement publishes the transcript.
@@ -1653,6 +1653,44 @@ named test on Linux, and the unchanged tests passed.
 | Accept any CLI's verified owner in place of the report | `agy_presence_lock_confirms_the_session_before_the_pane_reports_it` |
 | Require the report before draining a renamed agy file | `agy_presence_lock_confirms_the_session_before_the_pane_reports_it` |
 | Allow an unconfirmed candidate without a verified prefix to resume | `foreground_return_cannot_confirm_a_candidate_file` |
+
+### Takeover of a running turn
+
+`takeover_tests` drives the journal API with the real Linux ownership checks. The test process owns the foreground of its terminal and writes the transcript of each CLI. Before the change, a control run failed 12 of the first 13 scenarios: the rest of the running turn was missing, or a replacement stream published history from before the takeover. The idle scenario passed before and after.
+
+Each change below was applied alone to a copy of the sources. The listed test then failed, and all transcript tests passed on the unchanged copy.
+
+| Change | Detecting test |
+| --- | --- |
+| Publish the records from before the takeover | `takeover_publishes_the_rest_of_the_running_turn_once` |
+| Keep the last turn of an idle agent open | `takeover_of_an_idle_agent_publishes_only_later_turns` |
+| Close a Claude turn on an open prompt without a Stop | `takeover_of_claude_with_an_open_prompt_needs_the_stop_to_end_its_turn` |
+| Ignore Claude background work at the takeover | `takeover_of_claude_with_an_open_prompt_needs_the_stop_to_end_its_turn` |
+| Forget the agy turn that left background work | `a_background_report_after_another_prompt_continues_the_turn_before_takeover` |
+| Accept any new record after an idle takeover | `takeover_of_an_idle_agent_publishes_only_later_turns` |
+| Omit the start of the running turn | `takeover_publishes_the_rest_of_the_running_turn_once` |
+| Publish the start of a turn that is over | `takeover_of_an_idle_agent_publishes_only_later_turns` |
+| Forget which turn was taken over | `takeover_publishes_the_rest_of_the_running_turn_once` |
+| Pause at an unusable older record | `unusable_records_before_takeover_do_not_stop_the_stream` |
+| Keep the issue of an older turn as the current pause | `unusable_records_before_takeover_do_not_stop_the_stream` |
+| Read all older records in one sample | `takeover_of_a_long_transcript_reads_it_in_pages` |
+| Do not record why the older bytes are missing | `takeover_of_an_idle_agent_publishes_only_later_turns` |
+| Drop self-started Claude work after an idle takeover | `takeover_with_only_background_work_left_publishes_its_report` |
+| Let any isolated Claude reader accept self-started work | `status_isolation_ends_once_before_clean_input` |
+| Ignore a Claude reply without a prompt after an idle takeover | `takeover_of_an_idle_agent_that_goes_on_publishes_what_it_writes` |
+| Read the older records again in every sample | `takeover_publishes_the_rest_of_the_running_turn_once` |
+| Read another transcript from the process start | `a_stream_that_replaces_a_takeover_skips_older_records_of_another_session` |
+| End the sample when the older records cannot be read | `stream_paused_on_an_unverified_thread_continues_once_it_is_accepted` |
+| Retire the process without reading the older records | `an_exit_before_the_older_records_are_read_still_names_the_running_turn` |
+| Apply the boundary to another transcript of the process | `a_stream_that_replaces_a_takeover_skips_older_records_of_another_session` |
+| Open a replacement without the boundary | `a_stream_that_replaces_a_takeover_does_not_reach_behind_it` |
+| Apply the boundary to other readers | `another_reader_still_reads_the_whole_process` |
+| Do not record the boundary of an older server's takeover | `a_takeover_by_an_older_server_stays_as_it_was_and_still_bounds_its_successor` |
+| Assume a running turn at an older server's takeover | `a_successor_of_an_older_takeover_does_not_reopen_an_unfinished_turn` |
+| Link an end to a start that only the replaced log has | `a_stream_replaced_during_a_background_report_ends_it_as_its_own_turn` |
+| Admit prompts while the taken over turn runs | `takeover_publishes_the_rest_of_the_running_turn_once` |
+| Refuse permission hooks while waiting for idle | `takeover_at_a_permission_request_publishes_the_turn_after_the_answer` |
+| Require idle to verify continuity after an interrupted handoff | `an_interrupted_handoff_confirms_the_stream_while_the_taken_over_turn_runs` |
 
 ### Reply hook and exit boundary
 

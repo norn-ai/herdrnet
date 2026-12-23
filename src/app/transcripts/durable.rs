@@ -46,6 +46,39 @@ struct Status {
     agy: crate::terminal::state::AgyProof,
 }
 
+/// Where a takeover began. It is stored next to the log, so it outlives the
+/// log's own reader and also bounds the streams that replace this one.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Takeover {
+    device: u64,
+    inode: u64,
+    /// Length of the transcript at that time.
+    end: u64,
+    at_ms: i64,
+    /// The agent's own turn was not running.
+    idle: bool,
+    /// Work that it had left in the background still ran.
+    background: bool,
+}
+
+impl Takeover {
+    fn new(owner: TranscriptOwner, end: u64, status: Status) -> Self {
+        Self {
+            device: owner.device,
+            inode: owner.inode,
+            end,
+            at_ms: crate::wall_clock::now_unix_ms(),
+            idle: status.idle.is_some(),
+            background: status.background || status.agy.background.is_some(),
+        }
+    }
+    /// The first whole second after the takeover, for a transcript that it
+    /// did not measure.
+    fn since(&self) -> u64 {
+        u64::try_from(self.at_ms).unwrap_or_default() / 1000 + 1
+    }
+}
+
 #[derive(Default)]
 struct Lane {
     first_settled: Option<u64>,
@@ -60,6 +93,10 @@ struct Lane {
     retiring: Option<u64>,
     rotation: Option<u64>,
     features: Features,
+    takeover: Option<Takeover>,
+    /// Goes through the records from before the takeover, over several
+    /// samples if there are many. It is never stored.
+    replay: Option<Reader>,
 }
 impl Lane {
     fn load(db: &Store, log: &str) -> Result<Self> {
@@ -92,6 +129,8 @@ impl Lane {
             observed: None,
             first_settled: None,
             features,
+            takeover: db.takeover(log)?,
+            replay: None,
         })
     }
     /// The latest open decides which opt-in events later records produce.
@@ -212,6 +251,17 @@ impl Lane {
             }
             return Ok(());
         }
+        // The replay ends with a reader that stands at the takeover. Store it
+        // even if the transcript has not grown since.
+        let before = self.scan.reader.as_ref().map_or(0, |r| r.offset);
+        match self.read_before_takeover(b, owner, &file) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(e @ Failure("read_failed")) => return Err(e),
+            // The stream's own reader stops at the same record and reports it,
+            // while its verified length keeps up with the transcript.
+            Err(_) => {}
+        }
         // A pending settlement needs a fresh writer check on the next
         // sample, even within the ordinary two-second conflict interval.
         if previous.is_some() {
@@ -222,9 +272,10 @@ impl Lane {
             .reader
             .get_or_insert_with(|| Reader::new(&b.cli, &b.session, owner.since));
         reader.features = self.features.clone();
-        let before = reader.offset;
         let changed = self.scan.verified_end != Some(end) || self.scan.contested;
-        reader.decisions = Some(Vec::new());
+        if reader.offset == before {
+            reader.decisions = Some(Vec::new());
+        }
         // A growing log needs a fresh writer check even within the same
         // conflict sweep. A process may exit before the next sweep.
         // Keep partial records deferred until their newline or the next sweep.
@@ -363,13 +414,63 @@ mod worker;
 pub(super) use worker::Journal;
 
 impl Lane {
+    /// Reads the records from before a takeover, one scan budget per sample.
+    /// The checkpoint keeps the boundary until all of them are read, so a
+    /// restart begins again. Returns whether the stream itself can go on.
+    fn read_before_takeover(
+        &mut self,
+        b: &Binding,
+        owner: TranscriptOwner,
+        file: &std::fs::File,
+    ) -> Result<bool> {
+        let Some(takeover) = self.takeover else {
+            return Ok(true);
+        };
+        if (self.scan.reader.as_ref()).is_some_and(|r| !r.at_takeover(takeover.end)) {
+            return Ok(true);
+        }
+        if (takeover.device, takeover.inode) != (owner.device, owner.inode) {
+            // A replacement can read another conversation of this process.
+            let since = owner.since.max(takeover.since());
+            self.scan.reader = Some(Reader::new(&b.cli, &b.session, since));
+            return Ok(true);
+        }
+        let features = &self.features;
+        let replay = self.replay.get_or_insert_with(|| {
+            let mut reader = Reader::before_takeover(&b.cli, &b.session, owner.since);
+            reader.features = features.clone();
+            reader
+        });
+        if !replay
+            .read_before_takeover(file, takeover.end)
+            .map_err(Failure)?
+        {
+            return Ok(false);
+        }
+        if let Some(mut reader) = self.replay.take() {
+            reader.take_over(takeover.idle, takeover.background);
+            self.scan.reader = Some(reader);
+        }
+        Ok(true)
+    }
+    /// The boundary of a takeover that a server opened without storing one.
+    /// Its reader still names the interval that it skipped. What the agent
+    /// was doing is unknown, and this stream never followed its turn.
+    fn unrecorded_takeover(&self) -> Option<Takeover> {
+        let (owner, reader) = (self.scan.owner?, self.scan.reader.as_ref()?);
+        let end = reader.skipped_through();
+        Some(Takeover {
+            idle: true,
+            ..Takeover::new(owner, end, Status::default())
+        })
+    }
     fn takeover(
         &mut self,
         db: &mut Store,
         log: &str,
         b: &Binding,
-        pid: u32,
-        born: u64,
+        (pid, born): (u32, u64),
+        status: Status,
     ) -> Result<()> {
         let writers = platform::WriterChecks::default();
         let (owner, file, end) =
@@ -380,6 +481,11 @@ impl Lane {
         self.scan
             .check_writer(b, owner, &writers)
             .map_err(Failure)?;
+        let takeover = Takeover::new(owner, end, status);
+        db.set_takeover(log, &takeover)?;
+        self.takeover = Some(takeover);
+        // The first checkpoint skips every older record. That is what a
+        // server that does not follow the running turn makes of it.
         let mut reader = Reader::new(&b.cli, &b.session, owner.since);
         reader.resume_after_conflict(0, end);
         self.scan.owner = Some(owner);
@@ -389,6 +495,14 @@ impl Lane {
         self.persist(db, log, b)
     }
     fn retire(&mut self, db: &mut Store, log: &str, b: &Binding, sweep: &Sweep) -> Result<()> {
+        if let (Some(file), Some(owner)) = (self.scan.file.as_ref(), self.scan.owner) {
+            // The agent can exit before the records from before a takeover are
+            // read. If they cannot be read, exclude the turn that was running.
+            let file = file.try_clone().map_err(|_| Failure("read_failed"))?;
+            if self.read_before_takeover(b, owner, &file) == Ok(false) {
+                return Ok(());
+            }
+        }
         if let (Some(file), Some(owner), Some(reader)) =
             (&self.scan.file, self.scan.owner, &mut self.scan.reader)
         {

@@ -249,7 +249,7 @@ impl Active {
                 .scan
                 .reader
                 .as_ref()
-                .is_some_and(Reader::awaiting_clean_input)
+                .is_some_and(|r| r.awaiting_clean_input() || r.finishing_taken_over_turn())
     }
 
     // A Claude hook can itself be blocking creation of the first record.
@@ -518,8 +518,9 @@ impl Active {
         {
             return result;
         }
-        // Do not clear parser isolation. Only the next native input can do
-        // that. Allow submission after two complete, stable idle samples.
+        // Neither end the running turn nor clear parser isolation here. Only
+        // the transcript and a settlement can do that. Allow submission after
+        // two complete, stable idle samples.
         let scan = &self.lane.scan;
         if let Some(seq) = self.lane.status.idle.filter(|_| {
             !p.held
@@ -678,7 +679,13 @@ impl Session {
         if !self.active.contains_key(log) {
             let identity: Identity =
                 serde_json::from_value(value).map_err(|_| Failure("journal_invalid"))?;
-            let lane = Lane::load(&self.db, log)?;
+            let mut lane = Lane::load(&self.db, log)?;
+            if identity.start == JournalStart::Takeover && lane.takeover.is_none() {
+                lane.takeover = lane.unrecorded_takeover();
+                if let Some(takeover) = &lane.takeover {
+                    self.db.set_takeover(log, takeover)?;
+                }
+            }
             let error = self.db.fault(log)?;
             let mut active = Active {
                 identity,
@@ -731,10 +738,17 @@ impl Session {
                         &mut self.db,
                         &log,
                         &identity.binding(),
-                        identity.pid,
-                        identity.start_ticks,
+                        (identity.pid, identity.start_ticks),
+                        pane.status,
                     )?;
                     active.reported = Some("waiting_for_idle");
+                } else if active.lane.takeover.is_none() && identity.fresh.is_none() {
+                    // This stream replaces one that began at a takeover. What
+                    // that takeover excluded stays excluded.
+                    if let Some(takeover) = self.db.last_takeover(&p.reader, &identity)? {
+                        self.db.set_takeover(&log, &takeover)?;
+                        active.lane.takeover = Some(takeover);
+                    }
                 }
                 result["version"] = json!(1);
                 Ok(result)
@@ -910,11 +924,12 @@ impl Session {
         }) else {
             return Err(Failure("pending_ownership"));
         };
+        // A stream that waits for idle after a takeover has passed all checks
+        // of its last sample. Its turn can still ask for permission.
+        let failed = a.error.is_some_and(|e| e != "waiting_for_idle");
         let needs_proof = a.pending_ownership()
             || (a.identity.cli == "claude"
-                && (a.error.is_some()
-                    || a.lane.scan.owner.is_none()
-                    || a.reported == Some("not_sampled")));
+                && (failed || a.lane.scan.owner.is_none() || a.reported == Some("not_sampled")));
         if needs_proof && !a.verified_startup_hook() {
             return Err(Failure("pending_ownership"));
         }
@@ -1037,7 +1052,9 @@ impl Session {
                     && a.lane.scan.verified_end.is_some()
                     && a.lane.scan.file.is_some()
                     && (result.is_ok()
-                        || matches!(result,Err(Failure(reason)) if recovery(reason)=="next_turn")
+                        || matches!(result,Err(Failure(reason)) if recovery(reason)=="next_turn"
+                            // A takeover waits for idle after a complete scan.
+                            || reason == "waiting_for_idle")
                         || (initial
                             && a.lane.scan.verified_end == Some(0)
                             && matches!(result, Err(Failure("awaiting_records")))
@@ -1935,6 +1952,8 @@ impl App {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+mod takeover_tests;
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::transcript::tests::{candidate_rows, lines};
@@ -2246,9 +2265,9 @@ exit 0"#,
     }
 
     #[test]
-    fn takeover_signals_idle_without_publishing_the_old_turn() {
+    fn takeover_signals_idle_before_it_accepts_a_prompt() {
         platform::AgyHelp::with_foreground_agy(
-            "app::transcripts::durable::worker::tests::takeover_signals_idle_without_publishing_the_old_turn",
+            "app::transcripts::durable::worker::tests::takeover_signals_idle_before_it_accepts_a_prompt",
             exercise_takeover);
     }
     fn exercise_takeover() {
@@ -2331,7 +2350,11 @@ exit 0"#,
         assert!(awake());
         let page = read(&mut s);
         assert_eq!(page["paused"], Value::Null);
-        assert_eq!(page["events"], json!([]));
+        // Without a verified Stop the turn has no end yet. Its idle pane
+        // accepts input all the same.
+        let replies = page["events"].as_array().unwrap();
+        assert_eq!(replies.len(), 4, "{page}");
+        assert!(replies.iter().all(|e| e["event"]["turn_id"] == "0"));
         assert_eq!(s.takeovers()[&std::process::id()], Some(2));
         let wake = crate::api::journal_wait::watch(&log);
         panes.get_mut("pane").unwrap().held = true;
@@ -2342,7 +2365,7 @@ exit 0"#,
         s.poll(&panes);
         s.poll(&panes);
         assert!(read(&mut s)["paused"].is_null());
-        // An incomplete old reply or a changed terminal sequence invalidates idle.
+        // An incomplete reply or a changed terminal sequence invalidates idle.
         let mut old = rows[4].clone();
         old["step_index"] = json!(5);
         let old_line = lines(&[old.clone()]);
@@ -2367,8 +2390,12 @@ exit 0"#,
         fs::write(&path, lines(&rows)).unwrap();
         s.poll(&panes);
         let page = read(&mut s);
-        assert_eq!(page["events"].as_array().unwrap().len(), 1, "{page}");
-        assert_eq!(page["events"][0]["event"]["inputs"], json!(["6"]));
+        let events = page["events"].as_array().unwrap();
+        assert_eq!(events.len(), 7, "{page}");
+        assert_eq!(events[5]["event"]["type"], "turn.ended");
+        assert_eq!(events[5]["event"]["turn_id"], "0");
+        assert_eq!(events[5]["event"]["reason"], "unconfirmed");
+        assert_eq!(events[6]["event"]["inputs"], json!(["6"]));
         assert!(s.takeovers().is_empty());
     }
 
@@ -3736,7 +3763,13 @@ exit 0"#,
         let mut takeover = Lane::default();
         let b = original.binding();
         assert_eq!(
-            takeover.takeover(&mut s.db, &id, &b, 0, original.start_ticks),
+            takeover.takeover(
+                &mut s.db,
+                &id,
+                &b,
+                (0, original.start_ticks),
+                Status::default()
+            ),
             Err(Failure("ownership_unverified"))
         );
         let new_log =
@@ -3750,7 +3783,13 @@ exit 0"#,
                 .unwrap()
                 .to_string();
         takeover
-            .takeover(&mut s.db, &new_log, &b, original.pid, original.start_ticks)
+            .takeover(
+                &mut s.db,
+                &new_log,
+                &b,
+                (original.pid, original.start_ticks),
+                Status::default(),
+            )
             .unwrap();
         let snap =
             platform::owned_transcript(b.child, &b.cli, &b.session, &Default::default()).unwrap();
@@ -4127,16 +4166,13 @@ test "$line" = /exit"#,
                 json!([e["turn_id"], e["type"], e["phase"], e["text"], e["reason"]])
             })
             .collect();
-        let mut expected = vec![
+        // The first turn ran when the takeover began, and answered after it.
+        let expected = [
             json!(["one", "reply", "final", "first", null]),
             json!(["one", "turn.ended", null, null, "completed"]),
             json!(["two", "reply", "final", "second", null]),
             json!(["two", "turn.ended", null, null, "completed"]),
         ];
-        if takeover {
-            // A takeover never publishes the turn that was open when it began.
-            expected.drain(..2);
-        }
         assert_eq!(published, expected, "{page}");
         drop(pair.master);
         let _ = child.kill();

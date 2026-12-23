@@ -128,7 +128,11 @@ impl Reader {
         let old_input = historical && row["type"] == "user" && row.get("promptSource").is_none();
         let input = row["type"] == "user"
             && matches!(row["promptSource"].as_str(), Some("typed" | "queued"));
-        if !input && !old_input && (self.turn.is_none() || row["type"] != "assistant") {
+        // The pane of a taken over agent can read idle too early. What the
+        // model writes next continues the turn that seemed to be over.
+        let resumes = self.idle_since_takeover();
+        if !input && !old_input && ((self.turn.is_none() && !resumes) || row["type"] != "assistant")
+        {
             return Ok(());
         }
         if [
@@ -199,6 +203,9 @@ impl Reader {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.decisions.is_some() {
             self.evidence.new_ids.push((uuid.into(), Some(index)));
+        }
+        if resumes {
+            self.begin_continuation(uuid, None);
         }
         self.claude_output(row);
         if block["type"] == "tool_use" {

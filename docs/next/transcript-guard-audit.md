@@ -309,13 +309,19 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 
 ## Codex user thread and public messages
 
+The first line of a rollout records how the thread was created. Codex does not rewrite it when another process continues the thread. A thread created through a shared app server has the source `vscode` and the originator of that client. Resuming it in a standalone TUI keeps both values. Forking it there writes the source `cli` but copies the originator. Both are the user's main thread, so X03 accepts `cli` and `vscode`. X05 originally required the originator `codex-tui`. That check is gone, and the row now guards against its return. X44 was added with the change.
+
+Neither field identifies the process that writes the file now. L39, L62 and the other Linux ownership rows cover that proof: the foreground process holds the rollout named after this session open for writing, and no other process does. A01 and the durable binding cover the session ID reported by the hook. `exec`, MCP, custom and subagent sources, other thread sources and a different `id` or `session_id` still pause the stream with `unverified_thread`.
+
+A stream paused this way keeps its checkpoint at offset 0. `stream_paused_on_an_unverified_thread_continues_once_it_is_accepted` reopens such a journal after the first line becomes acceptable. The same log then publishes the turns that ended during the pause. A stream opened with `takeover` still omits the turn that was open at that point.
+
 | Case | Check removed or change made | Failing test |
 | --- | --- | --- |
 | X01 | Metadata ID | `codex_requires_main_thread_completed_public_items` |
 | X02 | Metadata session ID | `codex_requires_main_thread_completed_public_items` |
-| X03 | CLI source | `codex_requires_main_thread_completed_public_items` |
+| X03 | `cli` or `vscode` source | `codex_requires_main_thread_completed_public_items` |
 | X04 | User thread source | `codex_requires_main_thread_completed_public_items` |
-| X05 | TUI originator | `codex_requires_main_thread_completed_public_items` |
+| X05 | Require the TUI originator again | `codex_reads_user_threads_first_created_by_an_app_server` |
 | X06 | Require verified metadata before records | `codex_requires_main_thread_completed_public_items` |
 | X07 | Require event envelope | `codex_requires_main_thread_completed_public_items` |
 | X08 | Reject pre-process turns | `codex_requires_main_thread_completed_public_items` |
@@ -354,6 +360,7 @@ A skipped internal block must leave the reader usable. The tests check pause rea
 | X41 | Copy raw command into tool event | `codex_requires_main_thread_completed_public_items` |
 | X42 | Copy raw message into reply event | `diagnostics_and_public_events_never_copy_untrusted_sibling_fields` |
 | X43 | Omit display limit when releasing pending progress | `pending_progress_obeys_display_limit_on_every_release_path` |
+| X44 | Reject the `vscode` source again | `codex_reads_user_threads_first_created_by_an_app_server` |
 
 ## Shared reader boundaries and diagnostics
 

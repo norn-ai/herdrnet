@@ -203,7 +203,7 @@ fn codex_requires_main_thread_completed_public_items() {
     let mut rows = codex();
     rows.push(message("one", "a", "commentary", "public"));
     assert_eq!(replay("codex", &rows).events[0]["text"], "public");
-    for key in ["id", "session_id", "source", "thread_source", "originator"] {
+    for key in ["id", "session_id", "source", "thread_source"] {
         let mut bad = rows.clone();
         bad[0]["payload"][key] = json!("other");
         check("codex", &bad, Some("unverified_thread"));
@@ -270,6 +270,48 @@ fn codex_requires_main_thread_completed_public_items() {
     unbound.pop();
     unbound.push(event(json!({"type":"turn_aborted","turn_id":"one"})));
     check("codex", &unbound, Some("missing_input"));
+}
+
+// A shared app server creates threads with another source and originator than
+// the TUI. The user can fork or resume such a thread in the terminal.
+#[test]
+fn codex_reads_user_threads_first_created_by_an_app_server() {
+    let mut rows = codex();
+    rows.push(message("one", "a", "final_answer", "public"));
+    rows.push(complete("one", "public"));
+    let thread = |source: &str| {
+        let mut rows = rows.clone();
+        rows[0]["payload"]["source"] = json!(source);
+        rows[0]["payload"]["originator"] = json!("Codex Desktop");
+        rows
+    };
+    for (case, source) in [("fork", "cli"), ("resume", "vscode")] {
+        let rows = thread(source);
+        let r = replay("codex", &rows);
+        assert_eq!(r.paused, None, "{case}");
+        assert_eq!(r.offset, lines(&rows).len() as u64, "{case}");
+        assert_eq!(r.events.len(), 2, "{case}");
+        assert_eq!(r.events[0]["phase"], "final", "{case}");
+        assert_eq!(r.events[0]["text"], "public", "{case}");
+        assert_eq!(r.events[1]["type"], "turn.ended", "{case}");
+        assert_eq!(r.events[1]["reason"], "completed", "{case}");
+
+        for (key, value) in [
+            ("source", json!("exec")),
+            ("source", json!("mcp")),
+            ("source", json!({"custom":"vscode"})),
+            ("source", json!({"subagent":"review"})),
+            ("source", Value::Null),
+            ("thread_source", json!("subagent")),
+            ("thread_source", Value::Null),
+            ("id", json!("child")),
+            ("session_id", json!("parent")),
+        ] {
+            let mut bad = rows.clone();
+            bad[0]["payload"][key] = value;
+            check("codex", &bad, Some("unverified_thread"));
+        }
+    }
 }
 
 #[test]

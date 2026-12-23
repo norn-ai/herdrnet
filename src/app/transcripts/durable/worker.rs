@@ -3994,6 +3994,155 @@ test "$line" = /exit"#,
         }
     }
 
+    // A version that rejects the first line of a rollout stops at offset 0, and
+    // that line never changes. A later version that accepts it must continue
+    // the same stream from there, with the turns that ended during the pause.
+    #[test]
+    fn stream_paused_on_an_unverified_thread_continues_once_it_is_accepted() {
+        let Some(home) = crate::app::transcripts::tests::isolated_home() else {
+            return;
+        };
+        for start in [JournalStart::Process, JournalStart::Takeover] {
+            accepted_thread(&home, start);
+        }
+    }
+    fn accepted_thread(home: &std::path::Path, start: JournalStart) {
+        use crate::transcript::tests::{complete, start as turn};
+        use std::{io::Write, os::unix::fs::FileExt};
+        let takeover = start == JournalStart::Takeover;
+        let session = if takeover { "taken" } else { "kept" };
+        let text = |rows: &[Value]| lines(rows).replace("main", session);
+        let mut rows = codex();
+        rows[0]["payload"]["source"] = json!("vscode");
+        rows[0]["payload"]["originator"] = json!("Codex Desktop");
+        rows[1]["payload"]["started_at"] = json!(4102444800_u64);
+        let accepted = text(&rows[..1]);
+        // The checkpoint does not record which field was rejected, so an
+        // unknown source of the same length stands for the earlier version.
+        let rejected = accepted.replace("vscode", "reject");
+        assert_eq!(accepted.len(), rejected.len());
+
+        let dir = home.join(".codex/sessions/2099/01/01");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("rollout-fixture-{session}.jsonl"));
+        fs::write(&path, rejected + &text(&rows[1..])).unwrap();
+        let length = || path.metadata().unwrap().len();
+        // Only the shell keeps the rollout open while the worker reads it.
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .unwrap();
+        let mut cmd = portable_pty::CommandBuilder::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "exec 3>>\"$1\"; echo ready; read -r line",
+            "fixture",
+            path.to_str().unwrap(),
+        ]);
+        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        let mut ready = String::new();
+        BufReader::new(pair.master.try_clone_reader().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let panes = Panes::from([(
+            "pane".into(),
+            Pane {
+                child: child.process_id().unwrap(),
+                epoch: 1,
+                imported_without_epoch: false,
+                cli: Some("codex".into()),
+                session: Some(session.into()),
+                held: false,
+                status: Status::default(),
+                exited: false,
+                waiting: HashMap::new(),
+            },
+        )]);
+
+        let root = home.join(format!("journal-{session}"));
+        let mut s = Session::open(&root).unwrap();
+        let opened = s.api(
+            Method::AgentJournalOpen(JournalOpen {
+                target: "pane".into(),
+                instance: "instance".into(),
+                reader: "reader".into(),
+                session_id: Some(session.into()),
+                start,
+                features: Vec::new(),
+            }),
+            &panes,
+        );
+        let log = opened.unwrap()["log_id"].as_str().unwrap().to_owned();
+        s.poll(&panes);
+        let mut second = turn("two");
+        second[0]["payload"]["started_at"] = json!(4102444801_u64);
+        second.push(message("two", "b", "final_answer", "second"));
+        second.push(complete("two", "second"));
+        let first = vec![
+            message("one", "a", "final_answer", "first"),
+            complete("one", "first"),
+        ];
+        for rows in [first, second] {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(text(&rows).as_bytes())
+                .unwrap();
+            // Sample again at once, so the checkpoint covers the whole file.
+            s.round = Instant::now() - CONFLICT_INTERVAL;
+            s.active.get_mut(&log).unwrap().retry = None;
+            let state = s.poll(&panes);
+            assert_eq!(state["streams"][0]["paused"], "unverified_thread");
+            assert_eq!(state["streams"][0]["position"], 0, "{state}");
+        }
+        assert_eq!(s.db.read(&log, "reader", None).unwrap()["last_seq"], 0);
+        assert_eq!(
+            s.db.checkpoint(&log).unwrap().1["verified_end"],
+            length(),
+            "{session}"
+        );
+        drop(s);
+
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all_at(accepted.as_bytes(), 0)
+            .unwrap();
+        let mut s = Session::open(&root).unwrap();
+        let state = s.poll(&panes);
+        assert!(state["streams"][0]["paused"].is_null(), "{state}");
+        assert_eq!(state["streams"][0]["log_id"], log, "{state}");
+        assert_eq!(state["streams"][0]["continuity_verified"], true, "{state}");
+        assert_eq!(state["streams"][0]["position"], length(), "{state}");
+        let page = s.db.read(&log, "reader", None).unwrap();
+        let published: Vec<_> = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                let e = &e["event"];
+                json!([e["turn_id"], e["type"], e["phase"], e["text"], e["reason"]])
+            })
+            .collect();
+        let mut expected = vec![
+            json!(["one", "reply", "final", "first", null]),
+            json!(["one", "turn.ended", null, null, "completed"]),
+            json!(["two", "reply", "final", "second", null]),
+            json!(["two", "turn.ended", null, null, "completed"]),
+        ];
+        if takeover {
+            // A takeover never publishes the turn that was open when it began.
+            expected.drain(..2);
+        }
+        assert_eq!(published, expected, "{page}");
+        drop(pair.master);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     #[test]
     fn journal_cost_with_one_and_fifteen_owned_rollouts() {
         let Some(path) = std::env::var_os("HERDR_JOURNAL_FIXTURE") else {

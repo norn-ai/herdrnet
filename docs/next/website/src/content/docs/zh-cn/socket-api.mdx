@@ -806,7 +806,7 @@ Claude 和 Codex 读取新记录后会再次检查写者，通过后才发布。
 
 实时缓存中，交互式 Claude 和 agy 的回复均为进展。状态结算仅用于已登记的持久日志。文本提问不会生成远程请求。首次识别会话时，`agent.replies` 只保留集成来源和原生会话 ID 都相符的回复，丢弃缺少 ID 的回复。之后切换会话会清空对话。
 
-Linux 要求 pane 的 Agent 种类与 hook 一致。Codex 将 hook 的会话 ID 与线程元数据核对。Claude 核对交互会话登记中的前台 PID、进程启动时钟和会话 ID，并核对记录中的会话 ID。agy 要求前台进程持有会话锁文件的可写描述符和排他锁。其记录行没有会话 ID，需核对记录路径中的 ID。`excluded_launch_modes` 列出无法对应单个本地交互会话的 agy 模式。任一参数或参数值与子命令同名时，即使位于 `--` 之后，也会暂停读取并报告 `agy_launch_excluded`。程序更新后从本机 `agy --help` 刷新子命令列表，获取失败时暂停读取并报告 `agy_help_unavailable`。支持 `--flag value` 和 `--flag=value`。
+Linux 要求 pane 的 Agent 种类与 hook 一致。Codex 将 hook 的会话 ID 与线程元数据核对，并接受在 TUI 里或通过共享 app-server 创建的用户线程（`source` 为 `cli` 或 `vscode`），因此在别的客户端里开始的线程可以在终端里 fork 或 resume。`exec`、子智能体等其他来源报告 `unverified_thread`。Claude 核对交互会话登记中的前台 PID、进程启动时钟和会话 ID，并核对记录中的会话 ID。agy 要求前台进程持有会话锁文件的可写描述符和排他锁。其记录行没有会话 ID，需核对记录路径中的 ID。`excluded_launch_modes` 列出无法对应单个本地交互会话的 agy 模式。任一参数或参数值与子命令同名时，即使位于 `--` 之后，也会暂停读取并报告 `agy_launch_excluded`。程序更新后从本机 `agy --help` 刷新子命令列表，获取失败时暂停读取并报告 `agy_help_unavailable`。支持 `--flag value` 和 `--flag=value`。
 
 正常情况下每 250 毫秒校验一次归属。Claude 和 Codex 每两秒检查一次并发写者，通过后才读取新记录。首次绑定、归属恢复和退出补读时也会检查。agy 每轮检查排他锁。仅在两次检查之间出现的并发写者可能无法发现。
 

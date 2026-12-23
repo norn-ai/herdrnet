@@ -23,11 +23,22 @@ impl Reader {
     pub(super) fn codex(&mut self, row: &Value, held: bool) -> Check {
         let p = &row["payload"];
         if row["type"] == "session_meta" {
+            // This line records how the thread was created. Codex does not
+            // rewrite it when another process continues the thread. A thread
+            // started in the TUI has the source `cli`, and one started
+            // through a shared app server has the source `vscode`. Resuming
+            // the second kind in the terminal appends to the same file, so
+            // the user's main thread can carry either source. `exec` and
+            // subagents have sources of their own and stay excluded.
+            // The originator names the client that created the first thread,
+            // and forks inherit it. It says nothing about the current process
+            // and is not checked. The caller has already proved that process:
+            // the pane's foreground process holds this file open for writing,
+            // no other process does, and its hook reported this session ID.
             if p["id"] != self.session
                 || p["session_id"] != self.session
-                || p["source"] != "cli"
+                || !matches!(p["source"].as_str(), Some("cli" | "vscode"))
                 || p["thread_source"] != "user"
-                || p["originator"] != "codex-tui"
             {
                 return Err("unverified_thread");
             }

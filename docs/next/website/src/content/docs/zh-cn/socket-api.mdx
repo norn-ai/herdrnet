@@ -647,7 +647,7 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 长等待时，把上页非空的暂停原因放入 `params.wait_while_paused`，与 `wait_ms` 一起传入，例如 `{"log_id":"L","reader":"r","after_seq":0,"wait_ms":25000,"wait_while_paused":"waiting_for_idle"}`。上页为 `null` 时省略该参数。`result.stream.paused` 改变（包括恢复为 `null`）、有事件、有缺口、出错或超时都会返回。请求到达时状态已不同则立即返回。空页不推进游标。`agent.events.info` 通过 `wait_while_paused=true` 声明支持。
 
-`start="takeover"` 后，若 `paused="waiting_for_idle"`，等待未退出、无缺口的流返回 `paused=null` 再交输入。两次空闲采样的终端状态与已验证文件末尾须一致，且没有待答请求和半行。接管前写入的内容仍不发布。接管时正在运行的轮会在 `waiting_for_idle` 期间继续发布之后的回复、工具事件和 `turn.ended`，因此不要等暂停解除才处理事件。若请求了 `turn.started`，它最先出现。最后一条回复早于接管时 `final` 为 `null`。空闲时接管后，Agent 自行继续的工作会开启续写轮。过早调用 `agent.prompt`（包括通过 `agent.control`）可能返回 `error.code="agent_busy"`，不会写入终端，重试前请重新读取。这只用于接管，不表示其他轮次也空闲。新进程尚未识别会话、尚无读取器就退出时，`source_id=["exit",""]`。
+`start="takeover"` 后，若 `paused="waiting_for_idle"`，等待未退出、无缺口的流返回 `paused=null` 再交输入。两次空闲采样的终端状态、文件长度和已解析长度须一致，且没有待答请求。只有这一个条件能解除暂停：`turn.ended`、续写轮开始、在终端里输入都不能。上一轮有无法识别的记录也不会延长暂停。接管前写入的内容仍不发布。接管时正在运行的轮会在 `waiting_for_idle` 期间继续发布之后的回复、工具事件和 `turn.ended`，因此不要等暂停解除才处理事件。若请求了 `turn.started`，它最先出现。最后一条回复早于接管时 `final` 为 `null`。空闲时接管后，Agent 自行继续的工作会开启续写轮。过早调用 `agent.prompt`（包括通过 `agent.control`）可能返回 `error.code="agent_busy"`，不会写入终端，重试前请重新读取。暂停解除后的第一轮开始时，这个限制就结束，不表示其他轮次也空闲。在此之前替换它的流继续等待。新进程尚未识别会话、尚无读取器就退出时，`source_id=["exit",""]`。
 
 当 `control` 为 `agent.control` 时，本地调用传入预期 `terminal_id`、`operation` 和原操作的 `params`。支持 `agent.prompt`（仅 target 和 text）、`agent.answer`、`agent.send_keys`、`pane.close` 和 `pane.set_remote_answers`（开启或关闭）。终端缺失或不匹配时返回 `instance_mismatch`，不执行操作。此条件能识别终端替换，无法识别同一终端内的前台进程更替。无条件调用仍用原方法。
 
@@ -663,7 +663,7 @@ workspace 的 get/list 响应会公开生成的 `tokens` 映射,空间侧边栏�
 
 回退第一轮前保存日志库 ID、流 ID 和读者确认位置。切回时直接使用能重新核验缺失对话代次的版本，等待持久化能力恢复并核对日志身份。写锁竞争期间 `journal_id` 可能仅为预期值。能核实进程、原生会话、唯一匹配的数据库代次和文件连续性时，重开原实例，从上次确认位置续读。降级期间写入且仍保留的文件记录可以补采，从未入队的 hook 事实无法重建。
 
-本地调用 `agent.events.close`，传 `params={"log_id":"L","instance":"I"}`。成功时返回 `result.stream={"log_id":"L","instance":"I","closed":true}`。主动关闭尚未结束的流会追加一次未完整补读的 `exited`（`reason="detached"`、`gap_from_byte`）。重复关闭或关闭已退出的流不会追加事件。保留读者、游标和正常回放期限。除 `unknown_log`、`instance_mismatch` 外，还可能遇到日志校验、写锁和存储错误。以相同实例和绑定重开会返回已关闭的旧流。恢复时先核对缺口并关掉旧流，再用新实例、`start=process` 和原生 `session_id` 开流。挂起或因 `invalid_record` 等未持久化的 `new_binding` 原因暂停的流也可能导致 `instance_conflict`。接管会跳过现有字节。如果同一读者此前接管过这个进程，新流同样不发布最近一次接管之前的内容。
+本地调用 `agent.events.close`，传 `params={"log_id":"L","instance":"I"}`。成功时返回 `result.stream={"log_id":"L","instance":"I","closed":true}`。主动关闭尚未结束的流会追加一次未完整补读的 `exited`（`reason="detached"`、`gap_from_byte`）。重复关闭或关闭已退出的流不会追加事件。保留读者、游标和正常回放期限。除 `unknown_log`、`instance_mismatch` 外，还可能遇到日志校验、写锁和存储错误。以相同实例和绑定重开会返回已关闭的旧流。恢复时先核对缺口并关掉旧流，再用新实例、`start=process` 和原生 `session_id` 开流。挂起或因 `invalid_record` 等未持久化的 `new_binding` 原因暂停的流也可能导致 `instance_conflict`。接管会跳过现有字节。如果同一读者此前接管过这个进程，新流同样不发布最近一次接管之前的内容。如果那个位置之前的内容已经变了，新流从文件当前的末尾开始。
 
 替代流不会重新发布旧流已发布的回复，回收事件后仍保留回执。`turn.ended.final` 只引用本流已发布的回复。若回复仅在旧流中发布，替代流返回 `final=null`。agy 上一轮的后台汇报可能早于新一轮 Stop 的采样。此时后续无工具调用的汇报作为进展发布，不会替换当前轮的回答。
 

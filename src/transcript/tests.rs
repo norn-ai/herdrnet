@@ -2028,3 +2028,65 @@ fn agy_root_turn_and_positional_tool_results() {
     plain.poll(Cursor::new(lines(&rows)), false, false);
     assert!(plain.events.iter().all(|e| e["type"] == "reply"));
 }
+
+// One thread reads all streams. Reading older records must advance or fail.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn older_records_of_a_shortened_file_are_an_error() {
+    use std::io::Write;
+    for cli in ["claude", "agy", "codex"] {
+        let row = match cli {
+            "claude" => json!({"type":"system"}),
+            "agy" => json!({"type":"SYSTEM_MESSAGE"}),
+            _ => json!({"type":"session_meta","payload":{"id":"main","session_id":"main",
+                "source":"cli","thread_source":"user"}}),
+        };
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(lines(&[row]).as_bytes()).unwrap();
+        let end = file.metadata().unwrap().len();
+        let mut reader = Reader::before_takeover(cli, "main", 0);
+        assert_eq!(reader.read_before_takeover(&file, end), Ok(true), "{cli}");
+        // To the scan alone the rest looks like a line that is being written.
+        let longer = reader.read_before_takeover(&file, end + 1);
+        assert_eq!(longer, Err("file_truncated"), "{cli}");
+        file.set_len(0).unwrap();
+        let mut reader = reader.clone();
+        reader.paused = None;
+        let cut = reader.read_before_takeover(&file, end);
+        assert_eq!(cut, Err("file_truncated"), "{cli}");
+    }
+}
+
+/// A file that gets shorter after its length was taken.
+struct Shortened(Cursor<Vec<u8>>);
+impl std::io::Read for Shortened {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+impl std::io::BufRead for Shortened {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.0.fill_buf()
+    }
+    fn consume(&mut self, n: usize) {
+        self.0.consume(n)
+    }
+}
+impl std::io::Seek for Shortened {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let at = self.0.seek(to)?;
+        Ok(match to {
+            std::io::SeekFrom::End(0) => at + 100,
+            _ => at,
+        })
+    }
+}
+
+#[test]
+fn a_file_shortened_inside_an_oversized_line_is_an_error() {
+    let mut reader = Reader::new("claude", "main", 0);
+    reader.discarding = true;
+    reader.poll(Shortened(Cursor::new(b"rest".to_vec())), false, false);
+    assert_eq!(reader.paused, Some("file_truncated"));
+    assert_eq!(reader.offset, 4);
+}

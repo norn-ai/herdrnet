@@ -46,36 +46,77 @@ struct Status {
     agy: crate::terminal::state::AgyProof,
 }
 
+/// Whether a takeover still keeps prompts from the agent. Only the pane can
+/// lift it: the transcript ends turns and starts others while the agent works.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Guard {
+    /// The pane has not read idle in two samples since the takeover.
+    #[default]
+    Waiting,
+    /// It has. The prompt is open for as long as the pane stays idle.
+    Idle,
+    /// A turn began after that, or the stream failed. Nothing is left to guard.
+    Over,
+}
+
 /// Where a takeover began. It is stored next to the log, so it outlives the
 /// log's own reader and also bounds the streams that replace this one.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Takeover {
-    device: u64,
-    inode: u64,
+    session: String,
     /// Length of the transcript at that time.
     end: u64,
+    /// Digest of the bytes just before `end`. An older server stored none.
+    anchor: Value,
     at_ms: i64,
     /// The agent's own turn was not running.
     idle: bool,
     /// Work that it had left in the background still ran.
     background: bool,
+    guard: Guard,
 }
 
 impl Takeover {
-    fn new(owner: TranscriptOwner, end: u64, status: Status) -> Self {
-        Self {
-            device: owner.device,
-            inode: owner.inode,
-            end,
-            at_ms: crate::wall_clock::now_unix_ms(),
+    fn new(b: &Binding, file: &std::fs::File, end: u64, status: Status) -> Result<Self> {
+        Ok(Self {
+            anchor: anchor(file, end)?,
             idle: status.idle.is_some(),
             background: status.background || status.agy.background.is_some(),
+            ..Self::unverified(b, end)
+        })
+    }
+    /// The takeover of an older server. What the agent was doing is unknown,
+    /// and that stream never followed its turn.
+    fn unverified(b: &Binding, end: u64) -> Self {
+        Self {
+            session: b.session.clone(),
+            end,
+            anchor: Value::Null,
+            at_ms: crate::wall_clock::now_unix_ms(),
+            idle: true,
+            background: false,
+            guard: Guard::default(),
         }
+    }
+    /// Whether the file still has the bytes before `end`, so that the takeover
+    /// is where it was. A copy of the transcript qualifies too.
+    fn holds(&self, file: &std::fs::File) -> Result<bool> {
+        let length = file.metadata().map_err(|_| Failure("read_failed"))?.len();
+        Ok(length >= self.end && self.anchor == anchor(file, self.end)?)
     }
     /// The first whole second after the takeover, for a transcript that it
     /// did not measure.
     fn since(&self) -> u64 {
         u64::try_from(self.at_ms).unwrap_or_default() / 1000 + 1
+    }
+    /// The reader of the first checkpoint. It skips every older record, which
+    /// is what a server that does not follow the running turn makes of it, and
+    /// what stays if the older records cannot be read.
+    fn reader(&self, b: &Binding, owner: TranscriptOwner) -> Reader {
+        let mut reader = Reader::new(&b.cli, &b.session, owner.since);
+        reader.resume_after_conflict(0, self.end);
+        reader
     }
 }
 
@@ -236,11 +277,8 @@ impl Lane {
         if self.scan.verified_end.is_some_and(|n| end < n) || end > meta.len() {
             return Err(Failure("file_truncated"));
         }
-        if let Some(pos) = self.saved["parsed"].as_u64() {
-            if self.saved["anchor"] != anchor(&file, pos)? {
-                return Err(Failure("source_changed"));
-            }
-        }
+        self.verify_parsed(&file)?;
+        self.complete_takeover(db, log, &file)?;
         if !confirmed {
             if self.rev == 0 {
                 let state = json!({"owner":owner,"reader":null,"pending":0,"candidate_end":end});
@@ -254,13 +292,8 @@ impl Lane {
         // The replay ends with a reader that stands at the takeover. Store it
         // even if the transcript has not grown since.
         let before = self.scan.reader.as_ref().map_or(0, |r| r.offset);
-        match self.read_before_takeover(b, owner, &file) {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
-            Err(e @ Failure("read_failed")) => return Err(e),
-            // The stream's own reader stops at the same record and reports it,
-            // while its verified length keeps up with the transcript.
-            Err(_) => {}
+        if !self.read_before_takeover(db, log, b, (owner, &file, end))? {
+            return Ok(());
         }
         // A pending settlement needs a fresh writer check on the next
         // sample, even within the ordinary two-second conflict interval.
@@ -414,54 +447,99 @@ mod worker;
 pub(super) use worker::Journal;
 
 impl Lane {
+    /// The bytes before the stored position are the ones that were parsed.
+    fn verify_parsed(&self, file: &std::fs::File) -> Result<()> {
+        match self.saved["parsed"].as_u64() {
+            Some(at) if self.saved["anchor"] != anchor(file, at)? => Err(Failure("source_changed")),
+            _ => Ok(()),
+        }
+    }
+    /// Adds the digest that an older server did not store. Only the stream
+    /// that it opened can do that: it has just found its file unchanged.
+    fn complete_takeover(&mut self, db: &Store, log: &str, file: &std::fs::File) -> Result<()> {
+        let verified = self.scan.verified_end;
+        match &mut self.takeover {
+            Some(takeover) if takeover.anchor.is_null() && verified >= Some(takeover.end) => {
+                takeover.anchor = anchor(file, takeover.end)?;
+                db.set_takeover(log, takeover)
+            }
+            _ => Ok(()),
+        }
+    }
     /// Reads the records from before a takeover, one scan budget per sample.
     /// The checkpoint keeps the boundary until all of them are read, so a
     /// restart begins again. Returns whether the stream itself can go on.
     fn read_before_takeover(
         &mut self,
+        db: &Store,
+        log: &str,
         b: &Binding,
-        owner: TranscriptOwner,
-        file: &std::fs::File,
+        (owner, file, end): (TranscriptOwner, &std::fs::File, u64),
     ) -> Result<bool> {
-        let Some(takeover) = self.takeover else {
+        let Some(mut takeover) = self.takeover.clone() else {
             return Ok(true);
         };
         if (self.scan.reader.as_ref()).is_some_and(|r| !r.at_takeover(takeover.end)) {
             return Ok(true);
         }
-        if (takeover.device, takeover.inode) != (owner.device, owner.inode) {
+        if takeover.session != b.session {
             // A replacement can read another conversation of this process.
             let since = owner.since.max(takeover.since());
             self.scan.reader = Some(Reader::new(&b.cli, &b.session, since));
             return Ok(true);
         }
-        let features = &self.features;
-        let replay = self.replay.get_or_insert_with(|| {
+        if !takeover.holds(file)? {
+            // The older records may now stand anywhere in the file. A stream
+            // that has sampled it fails, as after any such change. A new one
+            // takes over once more where the file ends now.
+            self.replay = None;
+            if self.scan.verified_end.is_some() {
+                return Err(Failure("source_changed"));
+            }
+            takeover = Takeover {
+                guard: takeover.guard,
+                ..Takeover::new(b, file, end, self.status)?
+            };
+            db.set_takeover(log, &takeover)?;
+            self.takeover = Some(takeover.clone());
+            self.scan.reader = None;
+        }
+        self.scan
+            .reader
+            .get_or_insert_with(|| takeover.reader(b, owner));
+        let mut reader = self.replay.take().unwrap_or_else(|| {
             let mut reader = Reader::before_takeover(&b.cli, &b.session, owner.since);
-            reader.features = features.clone();
+            reader.features = self.features.clone();
             reader
         });
-        if !replay
-            .read_before_takeover(file, takeover.end)
-            .map_err(Failure)?
-        {
-            return Ok(false);
+        match reader.read_before_takeover(file, takeover.end) {
+            Ok(true) => {
+                reader.take_over(takeover.idle, takeover.background);
+                self.scan.reader = Some(reader);
+                Ok(true)
+            }
+            Ok(false) => {
+                self.replay = Some(reader);
+                Ok(false)
+            }
+            Err(reason @ ("read_failed" | "file_truncated")) => Err(Failure(reason)),
+            // The rollout does not identify its thread. The stream's own reader
+            // stops at the same line and reports it, still at the takeover.
+            Err(_) => Ok(true),
         }
-        if let Some(mut reader) = self.replay.take() {
-            reader.take_over(takeover.idle, takeover.background);
-            self.scan.reader = Some(reader);
-        }
-        Ok(true)
     }
     /// The boundary of a takeover that a server opened without storing one.
-    /// Its reader still names the interval that it skipped. What the agent
-    /// was doing is unknown, and this stream never followed its turn.
-    fn unrecorded_takeover(&self) -> Option<Takeover> {
-        let (owner, reader) = (self.scan.owner?, self.scan.reader.as_ref()?);
-        let end = reader.skipped_through();
+    /// Its reader still names the interval that it skipped.
+    fn unrecorded_takeover(&self, b: &Binding) -> Option<Takeover> {
+        let reader = self.scan.reader.as_ref()?;
+        let guard = if reader.left_takeover() {
+            Guard::Over
+        } else {
+            Guard::Waiting
+        };
         Some(Takeover {
-            idle: true,
-            ..Takeover::new(owner, end, Status::default())
+            guard,
+            ..Takeover::unverified(b, reader.skipped_through())
         })
     }
     fn takeover(
@@ -481,98 +559,89 @@ impl Lane {
         self.scan
             .check_writer(b, owner, &writers)
             .map_err(Failure)?;
-        let takeover = Takeover::new(owner, end, status);
+        let takeover = Takeover::new(b, &file, end, status)?;
         db.set_takeover(log, &takeover)?;
+        self.scan.reader = Some(takeover.reader(b, owner));
         self.takeover = Some(takeover);
-        // The first checkpoint skips every older record. That is what a
-        // server that does not follow the running turn makes of it.
-        let mut reader = Reader::new(&b.cli, &b.session, owner.since);
-        reader.resume_after_conflict(0, end);
         self.scan.owner = Some(owner);
         self.scan.file = Some(file);
         self.scan.verified_end = Some(end);
-        self.scan.reader = Some(reader);
         self.persist(db, log, b)
     }
     fn retire(&mut self, db: &mut Store, log: &str, b: &Binding, sweep: &Sweep) -> Result<()> {
-        if let (Some(file), Some(owner)) = (self.scan.file.as_ref(), self.scan.owner) {
-            // The agent can exit before the records from before a takeover are
-            // read. If they cannot be read, exclude the turn that was running.
-            let file = file.try_clone().map_err(|_| Failure("read_failed"))?;
-            if self.read_before_takeover(b, owner, &file) == Ok(false) {
-                return Ok(());
-            }
-        }
-        if let (Some(file), Some(owner), Some(reader)) =
-            (&self.scan.file, self.scan.owner, &mut self.scan.reader)
+        let (Some(file), Some(owner)) = (self.scan.file.as_ref(), self.scan.owner) else {
+            return self.close_unread(db, log, b, "ownership_unverified");
+        };
+        let file = &file.try_clone().map_err(|_| Failure("read_failed"))?;
+        let current = file.metadata().map_err(|_| Failure("read_failed"))?.len();
+        let end = *self.retiring.get_or_insert(current);
+        if current < end
+            || self
+                .scan
+                .verified_end
+                .is_some_and(|verified| verified > end)
         {
-            let current = file.metadata().map_err(|_| Failure("read_failed"))?.len();
-            let end = *self.retiring.get_or_insert(current);
-            if current < end
-                || self
-                    .scan
-                    .verified_end
-                    .is_some_and(|verified| verified > end)
-            {
-                return Err(Failure("file_truncated"));
-            }
-            if let Some(pos) = self.saved["parsed"].as_u64() {
-                if self.saved["anchor"] != anchor(file, pos)? {
-                    return Err(Failure("source_changed"));
-                }
-            }
-            let conflict =
-                self.scan.contested || sweep.writers.verify(&b.cli, &b.session, owner).is_err();
-            // A resumed writer can append and exit between polls. Neither
-            // the pinned inode nor an empty writer index proves ownership
-            // beyond the last length sampled with the original process alive.
-            let limit = self.scan.verified_end.unwrap_or(0);
-            let growth = current > limit;
-            let before = reader.offset;
-            let mut candidate = reader.clone();
-            candidate.decisions = Some(Vec::new());
-            candidate.poll_snapshot(file, limit, false, false);
-            if !conflict && self.scan.verified_end != Some(end) && Scan::recheck(b, owner).is_err()
-            {
-                self.scan.contested = true;
-                return Err(Failure("writer_conflict"));
-            }
-            *reader = candidate;
-            self.scan.verified_end = Some(limit);
-            if reader.events.len() > MAX_EVENTS - 3
-                || (reader.offset < limit && reader.offset > before)
-            {
-                return self.persist(db, log, b);
-            }
-            // A shutdown record may follow registry removal. Probe a copy;
-            // neither the cursor nor any unowned event can reach the journal.
-            let excluded = growth && (reader.offset != limit || !reader.silent_tail(file, current));
-            let reason = reader.paused.or_else(|| {
-                if reader.offset != limit {
-                    Some("incomplete_exit")
-                } else if excluded {
-                    Some("ownership_unverified")
-                } else if !reader.format_verified && !reader.idle_claude_history() {
-                    Some("missing_metadata")
-                } else {
-                    None
-                }
-            });
-            reader.release_verified_prefix();
-            reader.exit_journal(reason);
-            if let Some(e) = reader.events.back_mut() {
-                if conflict {
-                    e["writer_issue"] = json!("writer_conflict");
-                }
-                if excluded {
-                    e["tail_excluded"] = json!(true);
-                    e["gap_from_byte"] = json!(reader.offset.min(limit));
-                }
-            }
-            self.closed = true;
+            return Err(Failure("file_truncated"));
+        }
+        self.verify_parsed(file)?;
+        // The agent can exit before the records from before a takeover are
+        // read. Only they name the turn that was running.
+        if !self.read_before_takeover(db, log, b, (owner, file, end))? {
+            return Ok(());
+        }
+        let Some(reader) = &mut self.scan.reader else {
+            return self.close_unread(db, log, b, "ownership_unverified");
+        };
+        let conflict =
+            self.scan.contested || sweep.writers.verify(&b.cli, &b.session, owner).is_err();
+        // A resumed writer can append and exit between polls. Neither
+        // the pinned inode nor an empty writer index proves ownership
+        // beyond the last length sampled with the original process alive.
+        let limit = self.scan.verified_end.unwrap_or(0);
+        let growth = current > limit;
+        let before = reader.offset;
+        let mut candidate = reader.clone();
+        candidate.decisions = Some(Vec::new());
+        candidate.poll_snapshot(file, limit, false, false);
+        if !conflict && self.scan.verified_end != Some(end) && Scan::recheck(b, owner).is_err() {
+            self.scan.contested = true;
+            return Err(Failure("writer_conflict"));
+        }
+        *reader = candidate;
+        self.scan.verified_end = Some(limit);
+        if reader.events.len() > MAX_EVENTS - 3 || (reader.offset < limit && reader.offset > before)
+        {
             return self.persist(db, log, b);
         }
-        self.close_unread(db, log, b, "ownership_unverified")
+        // A shutdown record may follow registry removal. Probe a copy;
+        // neither the cursor nor any unowned event can reach the journal.
+        let excluded = growth && (reader.offset != limit || !reader.silent_tail(file, current));
+        // Nothing is missing if no turn has begun since the takeover.
+        let paused = reader.paused.filter(|_| !reader.resting());
+        let reason = paused.or_else(|| {
+            if reader.offset != limit {
+                Some("incomplete_exit")
+            } else if excluded {
+                Some("ownership_unverified")
+            } else if !reader.format_verified && !reader.idle_claude_history() {
+                Some("missing_metadata")
+            } else {
+                None
+            }
+        });
+        reader.release_verified_prefix();
+        reader.exit_journal(reason);
+        if let Some(e) = reader.events.back_mut() {
+            if conflict {
+                e["writer_issue"] = json!("writer_conflict");
+            }
+            if excluded {
+                e["tail_excluded"] = json!(true);
+                e["gap_from_byte"] = json!(reader.offset.min(limit));
+            }
+        }
+        self.closed = true;
+        self.persist(db, log, b)
     }
     fn close_unread(
         &mut self,

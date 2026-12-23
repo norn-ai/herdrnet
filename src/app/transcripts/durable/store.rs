@@ -680,23 +680,26 @@ impl Store {
         )?;
         Ok(())
     }
-    /// The latest takeover of this process by this reader, for a stream that
-    /// replaces the one it opened then. The conversation can be another one.
+    /// The latest takeover of this process by a reader of `log`, for a stream
+    /// that replaces the one opened then. Each replacement has a copy, and the
+    /// last one knows best whether that takeover still guards the prompt. The
+    /// conversation can be another one.
     pub fn last_takeover(
         &self,
-        reader: &str,
+        log: &str,
         i: &super::worker::Identity,
     ) -> Result<Option<super::Takeover>> {
         let row: Option<String> = self
             .conn
             .query_row(
                 "SELECT t.boundary FROM stream_takeovers t JOIN streams s ON s.log=t.log
-            JOIN readers r ON r.log=t.log WHERE r.reader=?
+            WHERE EXISTS(SELECT 1 FROM readers a JOIN readers b ON a.reader=b.reader
+             WHERE a.log=t.log AND b.log=?)
             AND json_extract(s.binding,'$.child')=? AND json_extract(s.binding,'$.born')=?
             AND json_extract(s.binding,'$.boot')=? AND json_extract(s.binding,'$.pid')=?
             AND json_extract(s.binding,'$.start_ticks')=? AND json_extract(s.binding,'$.cli')=?
-            ORDER BY json_extract(t.boundary,'$.at_ms') DESC LIMIT 1",
-                params![reader, i.child, i.born, i.boot, i.pid, i.start_ticks, i.cli],
+            ORDER BY json_extract(t.boundary,'$.at_ms') DESC, s.rowid DESC LIMIT 1",
+                params![log, i.child, i.born, i.boot, i.pid, i.start_ticks, i.cli],
                 |r| r.get(0),
             )
             .optional()?;

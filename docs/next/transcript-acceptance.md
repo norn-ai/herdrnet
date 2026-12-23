@@ -505,13 +505,45 @@ A takeover used to exclude the turn that was running until its end. The stream b
 
 The pane tells whether a Claude or agy turn is over. An open Claude prompt beside background work also needs the linked Stop or a cancellation in the transcript, as in a settlement. Codex records the end of its turns. For agy the transcript does not show where a turn stopped with background work, so a takeover during a later report attributes the rest of the report to the original turn.
 
-An end whose last reply was written before the takeover has `final=null`. A record that was incomplete at the boundary is published once it is complete. An older record that the parser rejects gives up the turn that contains it and does not pause the stream. A rollout without accepted metadata still pauses.
+A Stop or a cancellation in the transcript ends the turn even if the pane still reads working. Nothing of that turn is published then.
 
-The stream reports `waiting_for_idle` and refuses early prompts while the turn runs, as before. Events arrive during that pause. Permission requests are recorded too.
+An end whose last reply was written before the takeover has `final=null`. A record that was incomplete at the boundary is published once it is complete.
 
-The boundary is stored next to the log in `stream_takeovers` and bounds the streams that replace it. Before this change a replacement opened with `start=process` published the history from before the takeover, for all three CLIs. Now a replacement by the same reader for the same process begins behind the latest takeover. In another transcript of that process it skips turns that began up to the second of the takeover. Other readers still receive the whole process. If a replaced log already published the start of a continuation, the end in the new log carries no `continues_turn_id`.
+### The prompt after a takeover
 
-Older servers ignore the table and the added checkpoint fields. After a rollback, a turn that is being followed continues without the prompt guard, and a stream whose older records were not read yet excludes the turn as it used to. A takeover opened by an older server stays as it was after an upgrade. Its boundary is recorded for the streams that replace it. Whether the agent was idle is not known for it, so a replacement treats a Claude or agy turn as over and publishes the rest of it as a continuation.
+Only the pane opens the prompt. The stream reports `waiting_for_idle`, and `agent.prompt` returns `agent_busy`, until the pane has read idle in two samples in a row with the same state change, file length and parsed length. The end of the turn in the transcript, a Codex `task_complete`, the start of a continuation, or a prompt that the owner types in the terminal do not open it. The first implementation derived the guard from the parser state, so each of these opened it early. The guard is now a state of its own: `waiting`, `idle` after the two samples, and `over` once a turn has begun after that. It is stored with the boundary, survives a restart and a handoff, and passes to the stream that replaces this one in the same conversation.
+
+Nothing but the pane is needed either. The reason for a pause does not matter if its `recovery` is `next_turn`. An unknown record in the running turn or in a later one used to keep a taken over agent closed until the owner typed in the terminal. The same holds for a last line that nobody finishes, for an agent that returned to the foreground without a new session report, and for a session that is reported only with the next prompt. A temporary failure does not count as a sample. A failed stream keeps its `new_binding` reason and refuses prompts until the pane has read idle twice, then refuses none.
+
+In the `idle` state a stream reports `paused=null` whatever its last turn contained, and closes the prompt again while the pane works. In the `over` state it is like a stream from the process start: a later `next_turn` pause is visible and does not close the prompt. Events arrive while the prompt is closed, and permission requests are recorded.
+
+### Older records
+
+The older records are read in one scan per sample without a loop of its own. A scan goes past every record that it cannot use, including one of 16 MiB or more, and gives up the turn that contains it. The errors that remain are those of the file (`read_failed`, `file_truncated`) and of a rollout whose first line does not identify the thread. None of them is passed over: they end the sample. The earlier version treated `file_truncated` as an unusable record. A transcript that was cut while its older records were read, with the process gone, then kept the worker thread, which serves all streams, in an endless loop.
+
+While a stream that no longer guards the prompt reads older records, it reports `not_sampled`.
+
+### Streams that replace a takeover
+
+The boundary is stored next to the log in `stream_takeovers`: session, length, a digest of up to 4 KiB before that length, and the guard. A replacement by the same reader for the same process begins there. It takes the boundary over when its registration is loaded, so a server that stops after the registration does not lose it. Other readers still receive the whole process.
+
+The boundary counts only while the digest matches. A copy of the transcript with the same bytes qualifies. After any other change the older records can stand anywhere, for example behind the old length in the same inode. A replacement that has not sampled the file yet then takes over once more at the current end, with the pane as it is now, and stores that boundary. It can miss replies written before it was opened. A stream that has sampled the file reports `source_changed` or `file_truncated`, as after any such change, and is replaced.
+
+A replacement whose older records cannot be read never falls back to the start of the file. Its first checkpoint skips them, as the one of a takeover does. A rollout whose first line is rejected pauses there. If a later version accepts the line, the stream continues behind the takeover.
+
+In another conversation of the process the boundary does not apply. The stream skips turns that began up to the second of the takeover, and does not guard the prompt: the running turn is not part of that conversation, and its transcript may exist only after the next prompt.
+
+An idle agent has nothing to wait for but the pane. A replacement therefore reports `paused=null` instead of `waiting_for_clean_turn` and records permission requests of background work. If the agent exits then, the exit is complete.
+
+If a replaced log already published the start of a continuation, the end in the new log carries no `continues_turn_id`.
+
+If the transcript is replaced while its older records are read, the stream first reads the old file to its end. A taken over agent whose last record was unknown reports `source_changed` too. A stream from the process start still waits for a next turn in the old file in that case. This version does not change that.
+
+### Other versions
+
+Older servers ignore the table and the added checkpoint fields. After a rollback, a turn that is being followed continues without the prompt guard, and a stream whose older records were not read yet excludes the turn as it used to. An older server can publish a Codex reply that was written just before the takeover once its `task_complete` arrives.
+
+A takeover opened by an older server keeps excluding the turn that ran then. After an upgrade its boundary and digest are recorded for the streams that replace it, and its prompt follows the rules above. Whether the agent was idle is not known for it, so a replacement treats a Claude or agy turn as over and publishes the rest of it as a continuation.
 
 The `takeover_tests` run each case through the journal API with the real ownership checks, for every CLI that it applies to.
 

@@ -230,8 +230,11 @@ struct Active {
     waiting_since: Option<Instant>,
     suspended: bool,
     reported: Option<&'static str>,
-    takeover_idle: Option<(u64, u64)>,
+    takeover_idle: Option<IdleSample>,
 }
+/// One look at an idle pane after a takeover: the state change of the pane and
+/// how far the transcript was written and read. The next look has to agree.
+type IdleSample = (u64, (u64, u64));
 impl Active {
     fn pending_ownership(&self) -> bool {
         self.identity.session.is_empty()
@@ -240,16 +243,110 @@ impl Active {
                     || self.reported == Some("not_sampled")
                     || self.error.is_some())
     }
+    /// Whether a prompt still has to wait for the pane after a takeover. The
+    /// streams that replace the one opened then take over this duty as well.
     fn guarding_takeover(&self) -> bool {
-        self.identity.start == JournalStart::Takeover
-            && !self.lane.closed
-            && self.lane.rev > 0
-            && self
-                .lane
-                .scan
-                .reader
+        let lane = &self.lane;
+        !lane.closed
+            && (lane.rev > 0 || self.identity.start == JournalStart::Process)
+            && lane
+                .takeover
                 .as_ref()
-                .is_some_and(|r| r.awaiting_clean_input() || r.finishing_taken_over_turn())
+                .is_some_and(|t| t.guard != Guard::Over)
+    }
+    /// Whether the transcript is read, or waits for the session report that
+    /// the next prompt brings. Returning to the foreground repeats no report,
+    /// and an agy process proves its session itself.
+    fn reads_transcript(&self, p: &Pane) -> bool {
+        p.session.is_some()
+            || platform::owner_proves_session(&self.identity.cli)
+            || self.lane.saved["resumed"] == true
+    }
+    /// How far the transcript was written and read, unless more of it can be
+    /// read at once. An unfinished line stays unread for as long as it takes.
+    fn transcript_position(&self) -> Option<(u64, u64)> {
+        let scan = &self.lane.scan;
+        let Some(file) = &scan.file else {
+            // The first prompt creates the transcript.
+            return scan.owner.is_none().then_some((0, 0));
+        };
+        let (end, reader) = (scan.verified_end?, scan.reader.as_ref()?);
+        let current = file.metadata().is_ok_and(|m| m.len() == end);
+        (current && self.lane.replay.is_none()).then_some((end, reader.offset))
+    }
+    /// After a takeover a prompt has to wait until the pane has read idle in
+    /// two samples in a row. This does not depend on what the transcript says
+    /// or on why the stream is paused, as long as a next turn is possible: the
+    /// transcript can end a turn or begin one while the agent works, and an
+    /// idle agent must accept a prompt whatever its last turn contained.
+    fn guard_prompt(
+        &mut self,
+        db: &Store,
+        log: &str,
+        pane: Option<&Pane>,
+        result: Result<()>,
+    ) -> Result<()> {
+        let previous = self.takeover_idle.take();
+        let reader = self.lane.scan.reader.as_ref();
+        if !self.guarding_takeover() {
+            return match result {
+                // Nothing was lost and nothing runs, so this is no pause.
+                Err(Failure("waiting_for_clean_turn")) if reader.is_some_and(Reader::resting) => {
+                    Ok(())
+                }
+                Ok(()) if self.lane.replay.is_some() => Err(Failure("not_sampled")),
+                result => result,
+            };
+        }
+        let failure = result.as_ref().err().map(|e| self.page_recovery(e.0));
+        if failure == Some("retry") {
+            return result;
+        }
+        // A failed stream reads nothing any more. Its reason stays visible,
+        // but it must not keep the pane from a prompt for good.
+        let failed = failure.is_some_and(|recovery| recovery != "next_turn");
+        self.takeover_idle = pane.filter(|p| !p.held && !p.exited).and_then(|p| {
+            if failed || !self.reads_transcript(p) {
+                Some((p.status.idle?, (0, 0)))
+            } else {
+                Some((self.lane.status.idle?, self.transcript_position()?))
+            }
+        });
+        let idle = self.takeover_idle.is_some() && self.takeover_idle == previous;
+        let begun = reader.is_some_and(Reader::left_takeover);
+        let Some(takeover) = self.lane.takeover.as_mut() else {
+            return result;
+        };
+        let guard = match takeover.guard {
+            Guard::Waiting if !idle => Guard::Waiting,
+            _ if failed || begun => Guard::Over,
+            _ => Guard::Idle,
+        };
+        if guard != takeover.guard {
+            let next = Takeover {
+                guard,
+                ..takeover.clone()
+            };
+            db.set_takeover(log, &next)?;
+            *takeover = next;
+        }
+        if failed || guard == Guard::Over {
+            result
+        } else if idle {
+            Ok(())
+        } else {
+            Err(Failure("waiting_for_idle"))
+        }
+    }
+    fn sample(
+        &mut self,
+        db: &mut Store,
+        log: &str,
+        pane: Option<&Pane>,
+        sweep: &Sweep,
+    ) -> Result<()> {
+        let result = self.step(db, log, pane, sweep);
+        self.guard_prompt(db, log, pane, result)
     }
 
     // A Claude hook can itself be blocking creation of the first record.
@@ -338,7 +435,6 @@ impl Active {
         pane: Option<&Pane>,
         sweep: &Sweep,
     ) -> Result<()> {
-        let previous_idle = self.takeover_idle.take();
         let i = &self.identity;
         let b = i.binding();
         if self.lane.closed {
@@ -415,6 +511,11 @@ impl Active {
         } else if !i.matches(p) {
             return Err(Failure("ownership_unverified"));
         }
+        self.lane.status = if background {
+            Status::default()
+        } else {
+            p.status
+        };
         let snapshot = if background {
             platform::resumed_transcript(
                 b.child,
@@ -468,10 +569,20 @@ impl Active {
                     .rotation
                     .get_or_insert(file.metadata().map_err(|_| Failure("read_failed"))?.len());
                 let before = self.lane.scan.reader.as_ref().map_or(0, |r| r.offset);
-                self.lane.status = Status::default();
-                self.lane
-                    .page(db, log, &b, (old, file, end), session_proven, false, sweep)?;
+                let status = std::mem::take(&mut self.lane.status);
+                let drained =
+                    self.lane
+                        .page(db, log, &b, (old, file, end), session_proven, false, sweep);
+                self.lane.status = status;
+                // The old file brings no next turn. A taken over agent would wait
+                // for one in vain.
+                if let Err(e) = drained {
+                    if self.lane.takeover.is_none() || recovery(e.0) != "next_turn" {
+                        return Err(e);
+                    }
+                }
                 if self.lane.scan.deferred
+                    || self.lane.replay.is_some()
                     || self
                         .lane
                         .scan
@@ -495,53 +606,18 @@ impl Active {
             }
             self.suspended = false;
         }
-        self.lane.status = if background {
-            Status::default()
-        } else {
-            p.status
-        };
-        let end = snapshot.2;
-        if previous_idle.is_some() && self.reported.is_some() {
+        if self.takeover_idle.is_some() && self.reported.is_some() {
             self.lane.scan.checked_round = None;
         }
-        let result = self.lane.page(
+        self.lane.page(
             db,
             log,
             &self.identity.binding(),
             snapshot,
-            background || session_proven || self.lane.saved["resumed"] == true,
+            background || self.reads_transcript(p),
             !background && p.held,
             sweep,
-        );
-        if !self.guarding_takeover()
-            || !matches!(result, Err(Failure("waiting_for_clean_turn")) | Ok(()))
-        {
-            return result;
-        }
-        // Neither end the running turn nor clear parser isolation here. Only
-        // the transcript and a settlement can do that. Allow submission after
-        // two complete, stable idle samples.
-        let scan = &self.lane.scan;
-        if let Some(seq) = self.lane.status.idle.filter(|_| {
-            !p.held
-                && p.session.is_some()
-                && !scan.contested
-                && scan.verified_end == Some(end)
-                && scan
-                    .reader
-                    .as_ref()
-                    .is_some_and(|r| r.offset == end && !r.backpressured)
-                && scan
-                    .file
-                    .as_ref()
-                    .is_some_and(|f| f.metadata().is_ok_and(|m| m.len() == end))
-        }) {
-            self.takeover_idle = Some((seq, end));
-            if self.takeover_idle == previous_idle {
-                return Ok(());
-            }
-        }
-        Err(Failure("waiting_for_idle"))
+        )
     }
 }
 type Takeovers = HashMap<u32, Option<u64>>;
@@ -582,9 +658,7 @@ struct Session {
 impl Session {
     fn takeovers(&self) -> Takeovers {
         let mut gates = Takeovers::new();
-        for a in self.active.values().filter(|a| {
-            a.guarding_takeover() && a.error.is_none_or(|e| recovery(e) != "new_binding")
-        }) {
+        for a in self.active.values().filter(|a| a.guarding_takeover()) {
             let idle = a
                 .takeover_idle
                 .filter(|_| a.reported.is_none())
@@ -675,13 +749,30 @@ impl Session {
         self.next = next;
         Ok(())
     }
+    /// The takeover that a new stream has to respect because it replaces the
+    /// one opened then. What was excluded stays excluded, and the running turn
+    /// still has to end before a prompt. In another conversation of the same
+    /// process there is no such turn.
+    fn replaced_takeover(&self, log: &str, identity: &Identity) -> Result<Option<Takeover>> {
+        let mut takeover = self.db.last_takeover(log, identity)?;
+        if let Some(other) = takeover.as_mut().filter(|t| t.session != identity.session) {
+            other.guard = Guard::Over;
+        }
+        Ok(takeover)
+    }
     fn load(&mut self, log: &str, value: Value) -> Result<()> {
         if !self.active.contains_key(log) {
             let identity: Identity =
                 serde_json::from_value(value).map_err(|_| Failure("journal_invalid"))?;
             let mut lane = Lane::load(&self.db, log)?;
-            if identity.start == JournalStart::Takeover && lane.takeover.is_none() {
-                lane.takeover = lane.unrecorded_takeover();
+            if lane.takeover.is_none() {
+                lane.takeover = if identity.start == JournalStart::Takeover {
+                    lane.unrecorded_takeover(&identity.binding())
+                } else if lane.rev == 0 && identity.fresh.is_none() {
+                    self.replaced_takeover(log, &identity)?
+                } else {
+                    None
+                };
                 if let Some(takeover) = &lane.takeover {
                     self.db.set_takeover(log, takeover)?;
                 }
@@ -742,13 +833,6 @@ impl Session {
                         pane.status,
                     )?;
                     active.reported = Some("waiting_for_idle");
-                } else if active.lane.takeover.is_none() && identity.fresh.is_none() {
-                    // This stream replaces one that began at a takeover. What
-                    // that takeover excluded stays excluded.
-                    if let Some(takeover) = self.db.last_takeover(&p.reader, &identity)? {
-                        self.db.set_takeover(&log, &takeover)?;
-                        active.lane.takeover = Some(takeover);
-                    }
                 }
                 result["version"] = json!(1);
                 Ok(result)
@@ -1028,7 +1112,7 @@ impl Session {
                     // page() persists even an empty snapshot. Check the revision
                     // after any reload, before this scan creates the checkpoint.
                     initial = a.lane.rev == 0;
-                    a.step(&mut self.db, log, pane, &sweep)
+                    a.sample(&mut self.db, log, pane, &sweep)
                 })();
                 // An initial process binding has no previous file boundary to
                 // recover. Its first input may be what creates the file.
@@ -1071,6 +1155,7 @@ impl Session {
                             | "awaiting_metadata"
                             | "waiting_for_idle"
                             | "waiting_for_clean_turn"
+                            | "not_sampled"
                             | "agent_suspended"
                     ) {
                         a.retry = Some(now + CONFLICT_INTERVAL);
@@ -1084,6 +1169,11 @@ impl Session {
                         }
                     }
                 }
+            }
+            if let Some(reason) = a.error.filter(|_| permanent) {
+                // The stream is not sampled any more, but its pane still is.
+                let pane = panes.values().find(|p| p.child == a.identity.child);
+                let _ = a.guard_prompt(&self.db, log, pane, Err(Failure(reason)));
             }
             if a.error == Some("binding_changed") && !a.lane.closed {
                 if let Err(e) =
@@ -2365,15 +2455,16 @@ exit 0"#,
         s.poll(&panes);
         s.poll(&panes);
         assert!(read(&mut s)["paused"].is_null());
-        // An incomplete reply or a changed terminal sequence invalidates idle.
+        // New bytes and a changed terminal sequence invalidate idle. A line
+        // that nobody finishes does not keep the prompt closed.
         let mut old = rows[4].clone();
         old["step_index"] = json!(5);
         let old_line = lines(&[old.clone()]);
         fs::write(&path, format!("{}{}", lines(&rows), old_line.trim_end())).unwrap();
-        for _ in 0..2 {
-            s.poll(&panes);
-            assert_eq!(read(&mut s)["paused"], "waiting_for_idle");
-        }
+        s.poll(&panes);
+        assert_eq!(read(&mut s)["paused"], "waiting_for_idle");
+        s.poll(&panes);
+        assert!(read(&mut s)["paused"].is_null());
         rows.push(old);
         fs::write(&path, lines(&rows)).unwrap();
         s.poll(&panes);
@@ -4060,11 +4151,13 @@ test "$line" = /exit"#,
         // unknown source of the same length stands for the earlier version.
         let rejected = accepted.replace("vscode", "reject");
         assert_eq!(accepted.len(), rejected.len());
+        // A takeover checks the 4 KiB before it, which must not change either.
+        let padding = json!({"type":"response_item","payload":{"private":"x".repeat(4096)}});
 
         let dir = home.join(".codex/sessions/2099/01/01");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("rollout-fixture-{session}.jsonl"));
-        fs::write(&path, rejected + &text(&rows[1..])).unwrap();
+        fs::write(&path, rejected + &text(&[padding]) + &text(&rows[1..])).unwrap();
         let length = || path.metadata().unwrap().len();
         // Only the shell keeps the rollout open while the worker reads it.
         let pair = portable_pty::native_pty_system()
@@ -4152,7 +4245,9 @@ test "$line" = /exit"#,
             .unwrap();
         let mut s = Session::open(&root).unwrap();
         let state = s.poll(&panes);
-        assert!(state["streams"][0]["paused"].is_null(), "{state}");
+        // The pane of this test never reads idle, which a takeover waits for.
+        let paused = takeover.then_some("waiting_for_idle");
+        assert_eq!(state["streams"][0]["paused"], json!(paused), "{state}");
         assert_eq!(state["streams"][0]["log_id"], log, "{state}");
         assert_eq!(state["streams"][0]["continuity_verified"], true, "{state}");
         assert_eq!(state["streams"][0]["position"], length(), "{state}");

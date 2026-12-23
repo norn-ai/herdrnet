@@ -147,10 +147,27 @@ pub(crate) struct Reader {
     /// The turn that was running at the takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     taken_over: Option<String>,
+    /// The current isolation waits for the first turn after a takeover.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    resting: bool,
+    /// The cursor stands inside a line that is no record for this reader.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    discarding: bool,
 }
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
+}
+
+fn parse_record(line: &[u8]) -> Result<Value, &'static str> {
+    let record: Value = serde_json::from_slice(line).map_err(|_| "invalid_record")?;
+    if !record.is_object() {
+        return Err("invalid_record");
+    }
+    if record["type"].as_str().is_none_or(str::is_empty) {
+        return Err("missing_record_type");
+    }
+    Ok(record)
 }
 
 impl Reader {
@@ -312,6 +329,7 @@ impl Reader {
             );
         }
         self.isolating = true;
+        self.resting = false;
         self.pending = None;
         self.end = None;
         self.evidence.before_tool.clear();
@@ -349,6 +367,20 @@ impl Reader {
         if self.turn.is_some() {
             self.isolating = false;
         }
+        Ok(())
+    }
+
+    /// Goes past a record that would end a stream, because a reply could be
+    /// hidden in it. Before a takeover nothing is published, so there it only
+    /// gives up the turn that contains it. The first line of a rollout has to
+    /// be accepted all the same: it tells whose thread this is.
+    fn pass_over(&mut self, n: u64, reason: &'static str) -> Check {
+        let identified = self.cli != "codex" || self.format_verified;
+        if !self.reads_before_takeover() || !identified {
+            return Err(reason);
+        }
+        self.isolate_turn("waiting_for_clean_turn");
+        self.advance_record(n, reason);
         Ok(())
     }
 
@@ -410,6 +442,14 @@ impl Reader {
                 .take(MAX_LINE.min(len - self.offset))
                 .read_until(b'\n', &mut buf)
                 .map_err(|_| "read_failed")?;
+            if self.discarding {
+                if n == 0 {
+                    return Err("file_truncated");
+                }
+                self.discarding = buf.last() != Some(&b'\n');
+                self.advance_record(n as u64, "oversized_record");
+                continue;
+            }
             // A line straddling the boundary belongs to the gap in full.
             while self.gaps.front().is_some_and(|&(limit, _)| {
                 self.offset + n as u64 > limit || buf.last() != Some(&b'\n')
@@ -419,7 +459,9 @@ impl Reader {
                 }
             }
             if n as u64 >= MAX_LINE {
-                return Err("oversized_record");
+                self.pass_over(n as u64, "oversized_record")?;
+                self.discarding = buf.last() != Some(&b'\n');
+                continue;
             }
             if buf.last() != Some(&b'\n') {
                 return Ok(());
@@ -428,13 +470,13 @@ impl Reader {
                 self.advance_record(n as u64, "disputed");
                 continue;
             }
-            let record: Value = serde_json::from_slice(&buf).map_err(|_| "invalid_record")?;
-            if !record.is_object() {
-                return Err("invalid_record");
-            }
-            if record["type"].as_str().is_none_or(str::is_empty) {
-                return Err("missing_record_type");
-            }
+            let record = match parse_record(&buf) {
+                Ok(record) => record,
+                Err(reason) => {
+                    self.pass_over(n as u64, reason)?;
+                    continue;
+                }
+            };
             // Leave the new start unread until a held, verified end can
             // be published. Waiting is not a malformed turn.
             if self.end.is_some()
@@ -448,7 +490,8 @@ impl Reader {
             let mut classification = "control_or_excluded";
             if let Err(reason) = self.consume(&record, waiting || background) {
                 if recovery(reason) != "next_turn" {
-                    return Err(reason);
+                    self.pass_over(n as u64, reason)?;
+                    continue;
                 }
                 self.isolate_turn(reason);
                 classification = reason;

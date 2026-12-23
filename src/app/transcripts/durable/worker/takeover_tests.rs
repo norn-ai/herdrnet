@@ -2192,6 +2192,55 @@ fn a_transcript_replaced_after_an_idle_takeover_is_reported() {
     });
 }
 
+// The same for a stream from the process start. Its prompt is open all the
+// time, so what follows in the new file must reach the consumer.
+#[test]
+fn a_transcript_replaced_after_an_unknown_reply_loses_no_later_reply() {
+    play(&ALL, |agent| {
+        for (read, copied) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut a = Agent::new(agent.cli);
+            let case = format!("{} read={read} copied={copied}", a.cli);
+            a.log = a.open("process", JournalStart::Process, &[]);
+            a.prompt();
+            a.answer("first");
+            a.idle();
+            a.polls();
+            a.prompt();
+            a.answer("second");
+            a.prompt();
+            a.write_unknown_reply();
+            a.idle();
+            if read {
+                a.polls();
+            }
+
+            // Another file takes its name, and the agent goes on in there.
+            let old = fs::read_to_string(&a.path).unwrap();
+            let kept = match (copied, a.cli) {
+                (true, _) => old,
+                (false, "codex") => old.split_inclusive('\n').next().unwrap().into(),
+                (false, _) => String::new(),
+            };
+            let next = a.path.with_extension("next");
+            fs::write(&next, kept).unwrap();
+            fs::rename(&next, &a.path).unwrap();
+            a.file = Agent::append(&a.path);
+            a.prompt();
+            a.answer("third");
+            a.idle();
+            a.polls();
+            assert_eq!(a.paused(), Some("source_changed"), "{case}");
+            assert_eq!(a.replies(), ["first", "second"], "{case}");
+
+            a.log = a.replace();
+            a.polls();
+            assert_eq!(a.replies(), ["third"], "{case}");
+            a.assert_answers_the_next_prompt(&case);
+            assert_eq!(a.replies(), ["third", "the next answer"], "{case}");
+        }
+    });
+}
+
 // Servers before this one kept such a stream closed until the owner typed in
 // the terminal. After an upgrade the pane opens it.
 #[test]

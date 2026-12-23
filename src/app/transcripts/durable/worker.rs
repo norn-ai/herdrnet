@@ -574,10 +574,10 @@ impl Active {
                     self.lane
                         .page(db, log, &b, (old, file, end), session_proven, false, sweep);
                 self.lane.status = status;
-                // The old file brings no next turn. A taken over agent would wait
-                // for one in vain.
+                // Such a pause ends with the next turn, and the old file gets
+                // none. The new one has it, which only another stream reads.
                 if let Err(e) = drained {
-                    if self.lane.takeover.is_none() || recovery(e.0) != "next_turn" {
+                    if recovery(e.0) != "next_turn" {
                         return Err(e);
                     }
                 }

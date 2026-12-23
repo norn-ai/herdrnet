@@ -537,7 +537,7 @@ An idle agent has nothing to wait for but the pane. A replacement therefore repo
 
 If a replaced log already published the start of a continuation, the end in the new log carries no `continues_turn_id`.
 
-If the transcript is replaced while its older records are read, the stream first reads the old file to its end. A taken over agent whose last record was unknown reports `source_changed` too. A stream from the process start still waits for a next turn in the old file in that case. This version does not change that.
+If the transcript is replaced while its older records are read, the stream first reads the old file to its end. Any stream then reports `source_changed`, even if the last turn in the old file contained an unknown record. A stream from the process start used to keep that pause and wait for a next turn, which only the new file could bring. Its prompt was open, and every later reply was missing until the server restarted.
 
 ### Other versions
 

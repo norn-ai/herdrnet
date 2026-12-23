@@ -1757,6 +1757,7 @@ Where a replacement stream begins:
 | Renew the digest in every sample | `a_transcript_rewritten_while_its_older_records_are_read_fails_the_stream` |
 | Know the boundary only from the opening call | `a_replacement_that_was_only_registered_keeps_the_boundary` |
 | Wait for a next turn in a transcript that was replaced | `a_transcript_replaced_after_an_idle_takeover_is_reported` |
+| Wait for it in a stream without a takeover only | `a_transcript_replaced_after_an_unknown_reply_loses_no_later_reply` |
 | Report a replaced transcript before its older records are read | `a_transcript_replaced_while_its_older_records_are_read_is_drained` |
 | Link an end to a start that only the replaced log has | `a_stream_replaced_during_a_background_report_ends_it_as_its_own_turn` |
 

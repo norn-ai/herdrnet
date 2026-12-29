@@ -16,7 +16,19 @@ concurrency:
 jobs:
   check:
     if: github.repository == 'norn-ai/herdrnet'
-    uses: ./.github/workflows/ci.yml
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      # The commit was tested when it was pushed to master. Running the same
+      # tests again would only wait for another macOS runner.
+      - name: Require a successful CI run of this commit on master
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=master&event=push&status=success" --jq .total_count)
+          test "$passed" -gt 0 || { echo "CI has not passed for $GITHUB_SHA on master" >&2; exit 1; }
 
   build:
     needs: check

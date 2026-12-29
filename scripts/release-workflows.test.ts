@@ -115,8 +115,7 @@ test("only tested pushes to the fork release branch can publish", () => {
   expect(workflow.permissions).toEqual({ contents: "read" });
   const { check, build, publish } = workflow.jobs;
   expect(check.if).toBe("github.repository == 'norn-ai/herdrnet'");
-  expect(check.uses).toBe("./.github/workflows/ci.yml");
-  expect(load("ci").on.workflow_call).toBeDefined();
+  expect(check.permissions).toEqual({ actions: "read" });
   expect(build.needs).toBe("check");
   expect(build.strategy.matrix.include.map((entry: any) => entry.target)).toEqual([
     "x86_64-unknown-linux-gnu", "aarch64-apple-darwin",
@@ -126,6 +125,24 @@ test("only tested pushes to the fork release branch can publish", () => {
   for (const step of [...build.steps, ...publish.steps]) {
     if (step.uses) expect(step.uses).toMatch(/@[0-9a-f]{40}$/);
   }
+});
+
+test.skipIf(process.platform === "win32")("a release needs a successful CI run of the same commit on master", () => {
+  const step = load("fork-release").jobs.check.steps.at(-1).run;
+  const sha = "abc123456789".repeat(3) + "abcd";
+  const run = (passed: string) => spawnSync("bash", ["-c", `
+    set -eu
+    gh() { printf '%s\\n' "$@" >&2; echo "$PASSED"; }
+    ${step}`], {
+    encoding: "utf8",
+    env: { GITHUB_SHA: sha, GITHUB_REPOSITORY: "example/test", PASSED: passed },
+  });
+  expect(run("0").status).not.toBe(0);
+  const passed = run("1");
+  expect(passed.status).toBe(0);
+  expect(passed.stderr).toContain(
+    `repos/example/test/actions/workflows/ci.yml/runs?head_sha=${sha}&branch=master&event=push&status=success\n`,
+  );
 });
 
 test.skipIf(process.platform === "win32")("a release never reuses an existing tag", () => {

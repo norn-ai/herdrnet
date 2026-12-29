@@ -129,7 +129,7 @@ struct Lane {
     status: Status,
     // This observation is intentionally local to the current writer. An
     // imported status sequence can never confirm a pre-handoff observation.
-    observed: Option<(u64, u64)>,
+    observed: Option<(u64, u64, Instant)>,
     scan: Scan,
     rev: u64,
     saved: Value,
@@ -366,10 +366,17 @@ impl Lane {
             {
                 proof = reader.confirm_agy(self.status.agy);
                 if let Some(seq) = self.status.idle.filter(|_| reader.can_settle()) {
-                    if previous == Some((seq, end)) {
-                        reader.settle(self.status.background);
-                    } else {
-                        self.observed = Some((seq, end));
+                    // A retry can briefly leave Claude's input open. Require
+                    // stable idle at the same verified tail only for its errors.
+                    match previous {
+                        Some((state, tail, since)) if (state, tail) == (seq, end) => {
+                            if reader.claude_failed() && since.elapsed() < Duration::from_secs(2) {
+                                self.observed = previous;
+                            } else {
+                                reader.settle(self.status.background);
+                            }
+                        }
+                        _ => self.observed = Some((seq, end, Instant::now())),
                     }
                 }
             }

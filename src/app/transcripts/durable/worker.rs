@@ -2200,7 +2200,8 @@ exit 0"#,
                         pid as i32
                     );
                     assert!(libc::WIFSTOPPED(status));
-                    s.active.get_mut(&log).unwrap().lane.observed = Some((7, meta.len()));
+                    s.active.get_mut(&log).unwrap().lane.observed =
+                        Some((7, meta.len(), Instant::now()));
                     let stopped = Pane {
                         status: Status::default(),
                         child,

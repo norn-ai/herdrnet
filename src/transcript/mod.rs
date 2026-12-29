@@ -184,6 +184,7 @@ fn parse_record(line: &[u8]) -> Result<Value, &'static str> {
 
 impl Reader {
     fn begin_turn(&mut self, id: String) {
+        self.continuation.claude_error_at = None;
         self.error_since = None;
         self.agy_step_index = None;
         self.turn = Some(id);
@@ -419,7 +420,7 @@ impl Reader {
             // the next complete record in the file until both slots exist.
             let slots = if self.end.is_some()
                 || (self.status_journal()
-                    && self.cli == "agy"
+                    && (self.cli == "agy" || self.continuation.claude_error_at.is_some())
                     && self.turn.is_none()
                     && self.continuation.previous.is_some())
                 || (self.decisions.is_some()

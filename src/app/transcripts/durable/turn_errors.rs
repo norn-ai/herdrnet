@@ -14,13 +14,6 @@ fn claude_error() -> Value {
         "content":[{"type":"text","text":"Quota exhausted"}]}})
 }
 
-fn error_stop() -> Value {
-    let mut stop = summary("failed");
-    stop["timestamp"] = json!("2026-01-01T00:00:03Z");
-    stop["uuid"] = json!("stop-error");
-    stop
-}
-
 fn retry() -> Value {
     json!({"type":"system","subtype":"api_error","sessionId":"main","isSidechain":false,
         "retryInMs":500,"retryAttempt":1,"uuid":"retry","timestamp":"2026-01-01T00:00:02.500Z"})
@@ -111,7 +104,7 @@ fn codex_keeps_a_final_reply_after_a_network_retry() {
 }
 
 #[test]
-fn claude_exhausted_retries_need_a_linked_stop_and_survive_restart() {
+fn claude_exhausted_retries_without_a_stop_survive_restart() {
     if crate::app::transcripts::tests::isolated_home().is_none() {
         return;
     }
@@ -119,25 +112,173 @@ fn claude_exhausted_retries_need_a_linked_stop_and_survive_restart() {
     let r = candidate_rows("claude");
     let mut partial = r[5].clone();
     partial["message"]["stop_reason"] = Value::Null;
-    partial["parentUuid"] = json!("input");
     let mut failure = claude_error();
     failure["parentUuid"] = json!("r3");
-    l.add(&[
-        r[0].clone(),
-        partial,
-        json!({"type":"system","subtype":"api_error","retryAttempt":3,"retryInMs":500}),
-        failure,
-        summary("wrong"),
-    ]);
+    let mut attempt = retry();
+    attempt["timestamp"] = json!("2026-01-01T00:00:01Z");
+    l.add(&[r[0].clone(), partial, attempt, failure]);
     l.twice(idle(1));
     assert!(l.events().is_empty());
     l.resume();
-    l.add(&[error_stop()]);
-    l.twice(idle(2));
-    check_replay(
-        &mut l,
-        json!({"message":"Quota exhausted","category":"rate_limit"}),
+    expect_quota(&mut l);
+}
+
+#[test]
+fn claude_turn_duration_without_a_stop_keeps_the_error() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    let mut l = Lab::new("claude");
+    l.add(&[candidate_rows("claude")[0].clone(), claude_error()]);
+    l.poll(idle(4), false).unwrap();
+    l.lane.observed.as_mut().unwrap().2 -= Duration::from_secs(2);
+    let duration = json!({"type":"system","subtype":"turn_duration","durationMs":1879,"sessionId":"main",
+        "isSidechain":false,"uuid":"duration","parentUuid":"failed","timestamp":"2026-01-01T00:00:02.005Z"});
+    l.add(&[duration]);
+    // The file grew. An idle observation at the previous end cannot confirm this one.
+    l.twice(idle(4));
+    assert!(l.events().is_empty());
+    expect_quota(&mut l);
+}
+
+#[test]
+fn claude_next_input_commits_the_error_before_the_new_turn() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    for source in ["typed", "queued"] {
+        let mut l = Lab::new("claude");
+        request_turn_starts(&mut l);
+        let mut next = candidate_rows("claude")[0].clone();
+        next["uuid"] = json!("next");
+        next["promptSource"] = json!(source);
+        next["timestamp"] = json!("2026-01-01T00:00:04Z");
+        l.add(&[candidate_rows("claude")[0].clone(), claude_error(), next]);
+        l.poll(Status::default(), false).unwrap();
+        let e = l.events();
+        assert_eq!(e.len(), 3);
+        assert_eq!(e[1]["event"]["reason"], "completed");
+        assert_eq!(e[1]["event"]["error"]["message"], "Quota exhausted");
+        assert_eq!(e[1]["event"]["inputs"], json!(["input"]));
+        assert_eq!(e[2]["event"]["inputs"], json!(["next"]));
+        l.resume();
+        l.twice(idle(2));
+        assert_eq!(e, l.events());
+    }
+}
+
+fn recovered_answer() -> Value {
+    let mut reply = candidate_rows("claude")[6].clone();
+    reply["timestamp"] = json!("2026-01-01T00:00:05Z");
+    reply
+}
+
+#[test]
+fn claude_model_output_after_settled_error_starts_one_continuation() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    for tool_first in [false, true] {
+        let mut l = Lab::new("claude");
+        let rows = candidate_rows("claude");
+        l.add(&[rows[0].clone(), claude_error()]);
+        expect_quota(&mut l);
+        l.add(&[rows[5].clone(), summary("r3"), claude_error()]);
+        l.twice(idle(6));
+        assert_eq!(l.events().len(), 1);
+        if tool_first {
+            let mut tool = rows[2].clone();
+            tool["timestamp"] = json!("2026-01-01T00:00:04Z");
+            l.add(&[tool]);
+            l.poll(Status::default(), false).unwrap();
+            l.resume();
+        }
+        l.add(&[recovered_answer(), summary("r4")]);
+        l.twice(idle(7));
+        let e = l.events();
+        assert_eq!(e.len(), 4);
+        assert_eq!(e[1]["event"]["type"], "turn.started");
+        assert_eq!(e[1]["event"]["continues_turn_id"], "input");
+        assert_eq!(e[2]["event"]["text"], "Choose?");
+        assert_eq!(e[3]["event"]["inputs"], json!([]));
+        assert_eq!(e[3]["event"]["final"], e[2]["source_id"]);
+        assert_eq!(e[3]["event"]["turn_id"], e[1]["event"]["turn_id"]);
+        l.resume();
+        l.add(&[recovered_answer(), summary("r4")]);
+        l.twice(idle(8));
+        assert_eq!(l.events(), e);
+    }
+}
+
+#[tokio::test]
+async fn claude_retry_screen_breaks_the_idle_window_and_recovery_wins() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    use crate::detect::{Agent, AgentState};
+    let (mut app, id, _) = crate::app::transcripts::tests::bound_app();
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    *app.state.terminals.get_mut(&id).unwrap() =
+        crate::terminal::TerminalState::new(id.clone(), "/tmp".into());
+    let mut l = Lab::new("claude");
+    l.add(&[candidate_rows("claude")[0].clone(), claude_error()]);
+    // A busy title alone can leave the prompt open and count as idle.
+    app.handle_internal_event(claude_working_screen(pane_id, true));
+    let (background, held) = app.sample_status_for_test(&id);
+    assert!(background.idle.is_some() && background.background);
+    l.poll(background, held).unwrap();
+    l.poll(background, held).unwrap();
+    assert!(l.lane.observed.is_some());
+    assert!(l.events().is_empty());
+    let retrying = crate::detect::detect_agent_with_osc(
+        Some(Agent::Claude),
+        "✻ Retrying… (2s · 1 token)\n⏵ esc to interrupt",
+        "⠋ Working",
+        "",
     );
+    assert_eq!(retrying.state, AgentState::Working);
+    assert!(!retrying.input_open);
+    app.handle_internal_event(claude_working_screen(pane_id, retrying.input_open));
+    let (working, held) = app.sample_status_for_test(&id);
+    assert!(working.idle.is_none());
+    for _ in 0..3 {
+        l.poll(working, held).unwrap();
+    }
+    assert!(l.lane.observed.is_none());
+    l.twice(idle(2));
+    assert!(l.events().is_empty());
+    l.add(&[recovered_answer(), summary("r4")]);
+    l.twice(idle(3));
+    let e = l.events();
+    assert_eq!(e.len(), 2);
+    assert_eq!(e[1]["event"]["final"], e[0]["source_id"]);
+    assert!(e[1]["event"].get("error").is_none());
+}
+
+#[test]
+fn claude_newer_tool_or_result_invalidates_an_unsettled_error() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    for result in [false, true] {
+        let mut l = Lab::new("claude");
+        let r = candidate_rows("claude");
+        let mut tool = if result {
+            json!({"type":"user","uuid":"result","sessionId":"main","entrypoint":"cli",
+                "isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call1","content":"done"}]}})
+        } else {
+            r[2].clone()
+        };
+        tool["timestamp"] = json!("2026-01-01T00:00:04Z");
+        l.add(&[r[0].clone(), claude_error(), tool]);
+        l.twice(idle(1));
+        assert!(l.lane.observed.is_none());
+        assert!(l.events().is_empty());
+        l.add(&[recovered_answer(), summary("r4")]);
+        l.twice(idle(2));
+        let e = l.events();
+        assert_eq!(e[1]["event"]["final"], e[0]["source_id"]);
+    }
 }
 
 #[test]
@@ -183,9 +324,6 @@ fn interruption_wins_in_both_orders_with_or_without_a_restart() {
                     l.resume();
                 }
                 l.add(&[b]);
-                if cli == "claude" {
-                    l.add(&[error_stop()]);
-                }
                 l.twice(idle(1));
                 let events = l.events();
                 assert_eq!(events.len(), 1, "{cli} {first} {split}");
@@ -296,48 +434,30 @@ async fn agy_model_error_requires_a_stop_even_after_progress() {
 }
 
 #[test]
-fn retry_success_and_unconfirmed_input_never_publish_an_error() {
-    if crate::app::transcripts::tests::isolated_home().is_none() {
-        return;
-    }
-    for cli in ["claude", "agy"] {
-        for recovered in [true, false] {
-            let mut l = Lab::new(cli);
-            let rows = candidate_rows(cli);
-            let error = if cli == "claude" {
-                claude_error()
-            } else {
-                agy_error()
-            };
-            l.add(&[rows[0].clone(), error]);
-            l.twice(idle(1));
-            assert!(l.events().is_empty());
-            l.resume();
-            if recovered {
-                let mut reply = rows.last().unwrap().clone();
-                if cli == "agy" {
-                    reply["step_index"] = json!(6);
-                }
-                l.add(&[reply]);
-                if cli == "claude" {
-                    l.add(&[summary("r4")]);
-                }
-            } else {
-                let mut next = rows[0].clone();
-                next["uuid"] = json!("next");
-                next["step_index"] = json!(6);
-                l.add(&[next]);
-            }
-            l.twice(stopped("Choose?"));
-            let events = l.events();
-            let end = &events.last().unwrap()["event"];
-            assert_eq!(end["type"], "turn.ended");
-            assert!(end.get("error").is_none());
-            if recovered {
-                assert_eq!(end["final"], events[0]["source_id"]);
-            } else {
-                assert_eq!(end["reason"], "unconfirmed");
-            }
+fn agy_retry_success_and_unconfirmed_input_never_publish_an_error() {
+    for recovered in [true, false] {
+        let mut l = Lab::new("agy");
+        let rows = candidate_rows("agy");
+        l.add(&[rows[0].clone(), agy_error()]);
+        l.twice(idle(1));
+        assert!(l.events().is_empty());
+        l.resume();
+        let mut next = if recovered {
+            rows[4].clone()
+        } else {
+            rows[0].clone()
+        };
+        next["step_index"] = json!(6);
+        l.add(&[next]);
+        l.twice(stopped("Choose?"));
+        let events = l.events();
+        let end = &events.last().unwrap()["event"];
+        assert_eq!(end["type"], "turn.ended");
+        assert!(end.get("error").is_none());
+        if recovered {
+            assert_eq!(end["final"], events[0]["source_id"]);
+        } else {
+            assert_eq!(end["reason"], "unconfirmed");
         }
     }
 }
@@ -357,13 +477,12 @@ fn a_reparsed_codex_completion_cannot_change_its_receipt() {
 }
 
 #[test]
-fn claude_does_not_publish_metadata_or_a_prevented_or_retried_error() {
+fn claude_does_not_publish_metadata_or_a_retried_error() {
     if crate::app::transcripts::tests::isolated_home().is_none() {
         return;
     }
     for mode in [
         "retry",
-        "prevented",
         "isMeta",
         "isAbortedMidStream",
         "isCompactSummary",
@@ -371,9 +490,7 @@ fn claude_does_not_publish_metadata_or_a_prevented_or_retried_error() {
     ] {
         let mut l = Lab::new("claude");
         let mut error = claude_error();
-        let mut stop = error_stop();
         match mode {
-            "prevented" => stop["preventedContinuation"] = json!(true),
             "retry" => (),
             flag => error[flag] = json!(true),
         }
@@ -381,8 +498,8 @@ fn claude_does_not_publish_metadata_or_a_prevented_or_retried_error() {
         if mode == "retry" {
             l.add(&[retry()]);
         }
-        l.add(&[stop]);
         l.twice(idle(1));
+        assert!(l.lane.observed.is_none());
         assert!(l.events().is_empty(), "{mode}");
     }
 }
@@ -433,8 +550,7 @@ fn redaction_covers_quoted_values_in_the_claude_checkpoint() {
     let checkpoint = l.db.checkpoint(&l.log).unwrap().1;
     assert!(!checkpoint.to_string().contains("private"));
     l.resume();
-    l.add(&[error_stop()]);
-    l.twice(idle(2));
+    settle_failure(&mut l);
     let events = l.events();
     assert!(!events[0].to_string().contains("private"));
     assert!(events[0]["event"]["error"]["message"]
@@ -444,38 +560,38 @@ fn redaction_covers_quoted_values_in_the_claude_checkpoint() {
 }
 
 #[test]
-fn claude_requires_a_current_time_for_errors_retries_and_error_stops() {
+fn claude_requires_a_current_time_for_errors_and_retries() {
     if crate::app::transcripts::tests::isolated_home().is_none() {
         return;
     }
     for stamp in [Value::Null, json!("invalid"), json!("2026-01-01T00:00:00Z")] {
-        for kind in ["error", "stop", "retry"] {
+        for kind in ["error", "retry"] {
             let mut l = Lab::new("claude");
-            let mut rows = [claude_error(), retry(), error_stop()];
-            rows[match kind {
-                "error" => 0,
-                "retry" => 1,
-                _ => 2,
-            }]["timestamp"] = stamp.clone();
+            let mut rows = [claude_error(), retry()];
+            rows[usize::from(kind == "retry")]["timestamp"] = stamp.clone();
             l.add(&candidate_rows("claude")[..1]);
-            l.resume();
-            l.add(&rows[..1]);
             if kind == "retry" {
-                l.add(&rows[1..2]);
+                l.add(&rows);
+                expect_quota(&mut l);
+            } else {
+                l.add(&rows[..1]);
+                l.twice(idle(1));
+                assert!(l.lane.observed.is_none());
+                assert!(l.events().is_empty());
             }
-            l.add(&rows[2..]);
-            l.twice(idle(1));
-            assert_eq!(
-                l.events().len(),
-                usize::from(kind == "retry"),
-                "{stamp} {kind}"
-            );
         }
     }
 }
 
+fn settle_failure(l: &mut Lab) {
+    l.poll(idle(4), false).unwrap();
+    // Advance only the writer's monotonic idle observation.
+    l.lane.observed.as_mut().unwrap().2 -= Duration::from_secs(2);
+    l.poll(idle(4), false).unwrap();
+}
+
 fn expect_quota(l: &mut Lab) {
-    l.twice(idle(4));
+    settle_failure(l);
     check_replay(
         l,
         json!({"message":"Quota exhausted","category":"rate_limit"}),
@@ -496,7 +612,7 @@ fn claude_prompt_attachment_does_not_change_error_ownership() {
     ]);
     l.twice(idle(1));
     l.resume();
-    l.add(&[claude_error(), error_stop()]);
+    l.add(&[claude_error()]);
     expect_quota(&mut l);
 }
 
@@ -515,7 +631,6 @@ fn claude_compaction_with_only_a_logical_parent_preserves_the_error() {
         "isSidechain":false,"uuid":"compact","parentUuid":null,"logicalParentUuid":"input",
         "timestamp":"2026-01-01T00:00:01Z"}),
         error,
-        error_stop(),
     ]);
     expect_quota(&mut l);
 }
@@ -539,7 +654,7 @@ fn claude_previous_retry_cannot_clear_a_confirmed_second_error() {
         next["timestamp"] = json!("2026-01-01T00:00:01Z");
         let mut error = claude_error();
         error["parentUuid"] = json!("next");
-        l.add(&[next, error, error_stop()]);
+        l.add(&[next, error]);
         l.poll(Status::default(), false).unwrap();
         l.resume();
         if duplicate {
@@ -555,18 +670,12 @@ fn claude_confirmed_error_rejects_older_and_simultaneous_output() {
     if crate::app::transcripts::tests::isolated_home().is_none() {
         return;
     }
-    for time in ["2026-01-01T00:00:01Z", "2026-01-01T00:00:03Z"] {
+    for time in ["2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z"] {
         let mut l = Lab::new("claude");
         let r = candidate_rows("claude");
         let mut late = r[5].clone();
         late["timestamp"] = json!(time);
-        l.add(&[
-            r[0].clone(),
-            claude_error(),
-            error_stop(),
-            late,
-            summary("r3"),
-        ]);
+        l.add(&[r[0].clone(), claude_error(), late, summary("r3")]);
         expect_quota(&mut l);
     }
 }
@@ -618,7 +727,7 @@ async fn agy_error_step_is_sufficient_without_a_timestamp() {
 }
 
 #[test]
-fn claude_confirmed_answer_survives_older_error_and_repeated_stop() {
+fn claude_confirmed_answer_survives_older_error_and_simultaneous_tool() {
     if crate::app::transcripts::tests::isolated_home().is_none() {
         return;
     }
@@ -634,7 +743,7 @@ fn claude_confirmed_answer_survives_older_error_and_repeated_stop() {
     l.resume();
     let mut tool = r[2].clone();
     tool["timestamp"] = json!("2026-01-01T00:00:04Z");
-    l.add(&[error, error_stop(), error_stop(), tool]);
+    l.add(&[error, tool]);
     l.twice(idle(3));
     let events = l.events();
     assert_eq!(events[1]["event"]["final"], events[0]["source_id"]);
@@ -784,7 +893,7 @@ fn a_late_error_cannot_erase_newer_text_waiting_for_stop() {
         l.resume();
         l.add(&[err]);
         if cli == "claude" {
-            l.add(&[error_stop(), summary("r4")]);
+            l.add(&[summary("r4")]);
         }
         l.twice(stopped("Choose?"));
         let events = l.events();
@@ -816,30 +925,21 @@ async fn agy_confirmed_error_rejects_a_backdated_planner_response() {
 }
 
 #[test]
-fn claude_replayed_error_and_stop_ids_cannot_change_a_later_turn() {
+fn claude_replayed_error_id_cannot_change_a_later_turn() {
     if crate::app::transcripts::tests::isolated_home().is_none() {
         return;
     }
-    for replay_error in [false, true] {
-        let mut l = Lab::new("claude");
-        let r = candidate_rows("claude");
-        l.add(&[r[0].clone(), claude_error(), error_stop()]);
-        expect_quota(&mut l);
-        let mut input = r[0].clone();
-        input["uuid"] = json!("next");
-        input["timestamp"] = json!("2026-01-01T00:00:04Z");
-        let mut err = claude_error();
-        let mut stop = error_stop();
-        err["timestamp"] = json!("2026-01-01T00:00:05Z");
-        stop["timestamp"] = json!("2026-01-01T00:00:06Z");
-        if replay_error {
-            stop["uuid"] = json!("next-stop");
-        } else {
-            err["uuid"] = json!("next-error");
-            stop["parentUuid"] = json!("next-error");
-        }
-        l.add(&[input, err, stop]);
-        l.twice(idle(2));
-        assert_eq!(l.events().len(), 1);
-    }
+    let mut l = Lab::new("claude");
+    let r = candidate_rows("claude");
+    l.add(&[r[0].clone(), claude_error()]);
+    expect_quota(&mut l);
+    let mut input = r[0].clone();
+    input["uuid"] = json!("next");
+    input["timestamp"] = json!("2026-01-01T00:00:04Z");
+    let mut err = claude_error();
+    err["timestamp"] = json!("2026-01-01T00:00:05Z");
+    l.add(&[input, err]);
+    l.twice(idle(2));
+    assert!(l.lane.observed.is_none());
+    assert_eq!(l.events().len(), 1);
 }

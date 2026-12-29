@@ -10,6 +10,8 @@ pub(super) struct Continuation {
     background: bool,
     #[serde(default)]
     pub(super) agy_parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) claude_error_at: Option<u64>,
 }
 
 #[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -137,9 +139,9 @@ impl Reader {
         };
     }
     pub(super) fn claude_error(&mut self, row: &Value, at: Option<u64>) {
-        let Some(uuid) = self.accept_claude_record(row, at) else {
+        if !self.accept_claude_record(row, at) {
             return;
-        };
+        }
         let Some(error) = errors::claude(row) else {
             return;
         };
@@ -147,41 +149,40 @@ impl Reader {
         self.error_since = at;
         self.evidence.before_tool.clear();
         self.settlement.claude_error_message = row["message"]["id"].as_str().map(str::to_owned);
-        self.claude_end(uuid, None);
+        // Claude can stop on the synthetic message without any Stop hook.
+        // Newer work can still supersede it until the journal settles.
         self.settlement.error = Some(error);
+        self.settlement.confirmed = true;
     }
 
-    // Attachments and compaction can change the parent chain. Use the
-    // same time and UUID checks for failures, retries and their Stops.
-    fn accept_claude_record<'a>(&mut self, row: &'a Value, at: Option<u64>) -> Option<&'a str> {
-        let id = required(&row["uuid"]).ok()?;
-        let (time, start) = at.zip(self.error_since)?;
-        (self.status_journal()
+    pub(crate) fn claude_failed(&self) -> bool {
+        self.cli == "claude" && self.settlement.error.is_some()
+    }
+
+    fn accept_claude_record(&mut self, row: &Value, at: Option<u64>) -> bool {
+        self.status_journal()
             && self.turn.is_some()
             && self.offset >= self.published_from
             && !self.settlement.cancelled
-            && time >= start
-            && (!self.settlement.confirmed || time > start)
-            && self.remember(id))
-        .then_some(id)
+            && at
+                .zip(self.error_since)
+                .is_some_and(|(t, start)| t >= start && (!self.settlement.confirmed || t > start))
+            && required(&row["uuid"]).is_ok_and(|id| self.remember(id))
+    }
+
+    pub(super) fn claude_retry(&mut self, row: &Value, at: Option<u64>) {
+        if self.accept_claude_record(row, at) && self.settlement.error.is_some() {
+            self.reset_claude_error();
+            self.error_since = at;
+        }
     }
 
     pub(super) fn claude_stop(&mut self, row: &Value, at: Option<u64>) {
         if row["isSidechain"] != false || row["sessionId"] != self.session {
             return;
         }
-        let retry = row["type"] == "system" && row["subtype"] == "api_error";
-        if self.turn_errors
-            && (retry || self.settlement.error.is_some())
-            && self.accept_claude_record(row, at).is_none()
-        {
-            return;
-        }
-        if retry {
-            if self.settlement.error.is_some() {
-                self.reset_claude_error();
-                self.error_since = at;
-            }
+        if self.turn_errors && row["type"] == "system" && row["subtype"] == "api_error" {
+            self.claude_retry(row, at);
             return;
         }
         if self.offset >= self.turn_errors_from
@@ -390,6 +391,9 @@ impl Reader {
             "offset":self.offset,"final":if reason=="completed"{self.settlement.candidate.take()}else{None}});
         if reason == "completed" && event["final"].is_null() {
             if let Some(error) = self.settlement.error.take() {
+                if self.cli == "claude" {
+                    self.continuation.claude_error_at = self.error_since;
+                }
                 event["error"] = error;
             }
         }

@@ -19,6 +19,7 @@ mkdir -p "$HERDR_CONFLICT_TEST_HOME/.claude/sessions"
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$HOME/.cache/zig}"
 export HOME="$HERDR_CONFLICT_TEST_HOME"
+# Run the whole module, including upgrades with a pending agy background Stop or tool result.
 args=(turn_error_upgrade:: -- --ignored)
 CARGO_TARGET_DIR="$PWD/target/turn-error-old" HERDR_UPGRADE_WRITE=1 cargo test --locked --bin herdr --manifest-path "$lab/old/Cargo.toml" "${args[@]}"
 cargo test --locked --bin herdr "${args[@]}"

@@ -138,6 +138,13 @@ impl Reader {
                     self.background_task(row);
                 }
                 self.claude_interrupted(row);
+                if self.claude_failed()
+                    && msg["content"]
+                        .as_array()
+                        .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result"))
+                {
+                    self.claude_retry(row, at);
+                }
                 self.claude_tool_results(&msg["content"], at);
             }
         }
@@ -149,9 +156,13 @@ impl Reader {
         let old_input = historical && row["type"] == "user" && row.get("promptSource").is_none();
         let input = row["type"] == "user"
             && matches!(row["promptSource"].as_str(), Some("typed" | "queued"));
-        // The pane of a taken over agent can read idle too early. What the
-        // model writes next continues the turn that seemed to be over.
-        let resumes = self.idle_since_takeover();
+        // Both a takeover and a committed error can precede more output.
+        // A late duplicate from before the error cannot start a continuation.
+        let resumes = self.idle_since_takeover()
+            || self
+                .continuation
+                .claude_error_at
+                .is_some_and(|error| at.is_some_and(|t| t > error));
         if !input && !old_input && ((self.turn.is_none() && !resumes) || row["type"] != "assistant")
         {
             return Ok(());
@@ -226,6 +237,7 @@ impl Reader {
         }
         if resumes {
             self.begin_continuation(uuid, None);
+            self.error_since = at;
         }
         self.claude_output(row);
         if block["type"] == "tool_use" {
@@ -304,9 +316,8 @@ impl Reader {
         if self.offset >= self.turn_errors_from
             && (error || self.settlement.concluded())
             && (error && self.settlement.cancelled
-                || step
-                    .zip(self.agy_step_index)
-                    .is_none_or(|(n, last)| n <= last)
+                // A pre-upgrade checkpoint has no previous step to compare.
+                || step.is_none_or(|n| self.agy_step_index.is_some_and(|last| n <= last))
                 || at.zip(self.error_since).is_some_and(|(t, start)| t < start))
         {
             return Ok(());

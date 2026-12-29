@@ -108,3 +108,47 @@ describe("fork validation", () => {
     expect(jobs.check.strategy.matrix.os).toContain('["ubuntu-latest","macos-latest"]');
   });
 });
+
+test("only tested pushes to the fork release branch can publish", () => {
+  const workflow = load("fork-release");
+  expect(workflow.on).toEqual({ push: { branches: ["main"] } });
+  expect(workflow.permissions).toEqual({ contents: "read" });
+  const { check, build, publish } = workflow.jobs;
+  expect(check.if).toBe("github.repository == 'norn-ai/herdrnet'");
+  expect(check.uses).toBe("./.github/workflows/ci.yml");
+  expect(load("ci").on.workflow_call).toBeDefined();
+  expect(build.needs).toBe("check");
+  expect(build.strategy.matrix.include.map((entry: any) => entry.target)).toEqual([
+    "x86_64-unknown-linux-gnu", "aarch64-apple-darwin",
+  ]);
+  expect(publish.needs).toBe("build");
+  expect(publish.permissions).toEqual({ contents: "write" });
+  for (const step of [...build.steps, ...publish.steps]) {
+    if (step.uses) expect(step.uses).toMatch(/@[0-9a-f]{40}$/);
+  }
+});
+
+test.skipIf(process.platform === "win32")("a release never reuses an existing tag", () => {
+  const publish = load("fork-release").jobs.publish.steps.at(-1).run;
+  const sha = "abc123456789".repeat(3) + "abcd";
+  const script = `
+    set -eu
+    gh() {
+      if [[ "$1" == api ]]; then echo "$MATCHES"; return; fi
+      printf '%s\\n' "$@"
+    }
+    ${publish}`;
+  const run = (matches: string) => spawnSync("bash", ["-c", script], {
+    encoding: "utf8",
+    env: { GITHUB_SHA: sha, GITHUB_REPOSITORY: "example/test", MATCHES: matches },
+  });
+  const existing = run("1");
+  expect(existing.status).not.toBe(0);
+  expect(existing.stdout).not.toContain("create");
+  const fresh = run("0");
+  expect(fresh.status).toBe(0);
+  expect(fresh.stdout).toContain(`create\nherdr-abc123456789\n--target\n${sha}\n`);
+  for (const name of ["herdr-linux-x86_64", "herdr-macos-aarch64", "release.json"]) {
+    expect(fresh.stdout).toContain(`dist/${name}\ndist/${name}.sha256\n`);
+  }
+});

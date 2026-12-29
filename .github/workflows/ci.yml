@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call: {}
   pull_request:
     types: [opened, synchronize, reopened]
   push:
@@ -131,6 +132,12 @@ jobs:
           key: ci-incremental-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN_VERSION }}-${{ env.CARGO_PROFILE_DEV_DEBUG }}-${{ env.CARGO_PROFILE_TEST_DEBUG }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml', 'build.rs') }}-${{ github.sha }}
           restore-keys: |
             ci-incremental-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN_VERSION }}-${{ env.CARGO_PROFILE_DEV_DEBUG }}-${{ env.CARGO_PROFILE_TEST_DEBUG }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml', 'build.rs') }}-
+
+      - name: Validate fork release inputs
+        if: runner.os == 'Linux' && github.repository == 'norn-ai/herdrnet'
+        run: |
+          python3 -m unittest scripts.test_fork_release
+          python3 scripts/agent_detection_manifest_check.py --require-published
 
       - name: Run Linux lint
         if: runner.os == 'Linux'

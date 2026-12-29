@@ -478,6 +478,9 @@ pub struct PaneReportAgentSessionParams {
     /// work remains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_work_pending: Option<bool>,
+    /// Final transcript step observed by an Antigravity CLI ERROR Stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_step: Option<u64>,
 }
 
 /// Final assistant reply reported by an agent integration hook.

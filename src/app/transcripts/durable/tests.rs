@@ -1653,7 +1653,10 @@ async fn status_sampled_agy_stop_survives_manifest_for_same_session() {
             crate::agent_resume::AgentSessionRef::id("main"),
             Some(seq),
             None,
-            Some(pending),
+            crate::events::SessionStop {
+                background_work_pending: Some(pending),
+                error_step: None,
+            },
         )
         .unwrap();
         if !pending {
@@ -2235,7 +2238,7 @@ async fn claude_hook_reports_leave_the_open_prompt_to_the_screen() {
         seq: Some(23),
         session_ref: AgentSessionRef::id("main"),
         session_start_source: None,
-        background_work_pending: None,
+        stop: Default::default(),
     });
     let t = app.state.terminals.get_mut(&id).unwrap();
     t.record_agent_reply(
@@ -2583,3 +2586,6 @@ fn restored_unpublished_boundary_is_published_without_prompt_ids() {
 
 #[path = "turn_errors.rs"]
 mod turn_errors;
+
+#[path = "turn_error_upgrade.rs"]
+mod turn_error_upgrade;

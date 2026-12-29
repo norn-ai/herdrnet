@@ -63,7 +63,7 @@ fn codex_refusal_after_progress_survives_a_held_completion_and_restart() {
 fn codex_redacts_and_bounds_the_error_before_persistence() {
     let mut l = Lab::new("codex");
     l.add(&codex());
-    let prefix = "Authorization: Bearer private, token=private https://u:private@example.org ";
+    let prefix = "Authorization: Bearer private, token=private https://u:private@example.org\n";
     l.add(&[codex_error(
         &format!("{prefix}{}", "😀".repeat(600)),
         json!({"http_connection_failed":{"http_status_code":503}}),
@@ -78,7 +78,7 @@ fn codex_redacts_and_bounds_the_error_before_persistence() {
     assert_eq!(error["category"], "http_connection_failed");
     assert!(!events[0].to_string().contains("private"));
     let text = error["message"].as_str().unwrap();
-    assert_eq!(text.chars().count(), 500);
+    assert!(text.chars().count() <= 500);
     assert!(text.ends_with("😀…"));
 }
 
@@ -126,7 +126,108 @@ fn claude_exhausted_retries_need_a_linked_stop_and_survive_restart() {
 }
 
 #[test]
-fn agy_unavailable_model_needs_a_matching_fresh_stop_after_restart() {
+fn interruption_wins_in_both_orders_with_or_without_a_restart() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    for cli in ["claude", "agy"] {
+        for first in [true, false] {
+            for split in [false, true] {
+                let mut l = Lab::new(cli);
+                let r = candidate_rows(cli);
+                l.add(&r[..1]);
+                let (cancel, error) = if cli == "claude" {
+                    let mut partial = r[5].clone();
+                    partial["message"]["stop_reason"] = Value::Null;
+                    l.add(&[partial]);
+                    let mut cancel = r[0].clone();
+                    cancel.as_object_mut().unwrap().remove("promptSource");
+                    cancel["uuid"] = json!("interrupted");
+                    cancel["interruptedMessageId"] = json!("m3");
+                    cancel["message"]["content"] = json!("[Request interrupted by user]");
+                    (cancel, claude_error())
+                } else {
+                    (
+                        json!({"source":"MODEL","type":"GENERIC","status":"CANCELED","step_index":if first{4}else{6}}),
+                        agy_error(),
+                    )
+                };
+                let [a, b] = if first {
+                    [cancel, error]
+                } else {
+                    [error, cancel]
+                };
+                l.add(&[a]);
+                if split {
+                    l.poll(Status::default(), false).unwrap();
+                    l.resume();
+                }
+                l.add(&[b]);
+                if cli == "claude" {
+                    l.add(&[summary("failed")]);
+                }
+                l.twice(idle(1));
+                let events = l.events();
+                assert_eq!(events.len(), 1, "{cli} {first} {split}");
+                assert_eq!(
+                    events[0]["event"]["reason"], "cancelled",
+                    "{cli} {first} {split}"
+                );
+                assert!(events[0]["event"].get("error").is_none());
+            }
+        }
+    }
+}
+
+fn hook_stop(l: &Lab) -> Status {
+    use crate::{
+        detect::{Agent, AgentState},
+        terminal::TerminalState,
+    };
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixListener,
+        process::{Command, Stdio},
+    };
+    let (mut app, id, target) = crate::app::transcripts::tests::bound_app();
+    let t = app.state.terminals.get_mut(&id).unwrap();
+    *t = TerminalState::new(id.clone(), "/tmp".into());
+    t.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+    let socket = l.root.join("hook.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "src/integration/assets/antigravity_cli/herdr-agent-state.sh",
+            "reply",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HERDR_ENV", "1")
+        .env("HERDR_SOCKET_PATH", socket)
+        .env("HERDR_PANE_ID", target)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(),"{}",json!({"conversationId":"main","transcriptPath":l.root.join("transcript"),"fullyIdle":true,"terminationReason":"ERROR"})).unwrap();
+    assert!(child.wait().unwrap().success());
+    listener.set_nonblocking(true).unwrap();
+    let (mut conn, _) = listener.accept().unwrap();
+    let mut request = String::new();
+    conn.read_to_string(&mut request).unwrap();
+    assert!(listener.accept().is_err());
+    assert!(!request.contains("Model unavailable"));
+    assert!(request.contains("pane.report_agent_session"));
+    let reply = app.handle_api_request(serde_json::from_str(&request).unwrap());
+    assert!(!reply.contains("\"error\""), "{reply}");
+    app.sample_status_for_test(&id).0
+}
+
+#[tokio::test]
+async fn agy_unavailable_model_needs_a_matching_fresh_stop_after_restart() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
     let mut l = Lab::new("agy");
     l.add(&candidate_rows("agy")[..1]);
     l.add(&[agy_error()]);
@@ -134,15 +235,29 @@ fn agy_unavailable_model_needs_a_matching_fresh_stop_after_restart() {
     l.twice(stopped("unrelated"));
     assert!(l.events().is_empty());
     l.resume();
-    l.twice(stopped("Model unavailable"));
+    let status = hook_stop(&l);
+    let mut wrong_step = status;
+    wrong_step.agy.error.as_mut().unwrap().1 += 1;
+    l.twice(wrong_step);
+    let mut stale = status;
+    stale.agy.error.as_mut().unwrap().0 = 1;
+    l.twice(stale);
+    let mut legacy = status;
+    legacy.agy.error = None;
+    l.twice(legacy);
+    assert!(l.events().is_empty());
+    l.twice(status);
     check_replay(
         &mut l,
         json!({"message":"Model unavailable","category":"503"}),
     );
 }
 
-#[test]
-fn agy_model_error_requires_a_stop_even_after_progress() {
+#[tokio::test]
+async fn agy_model_error_requires_a_stop_even_after_progress() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
     for kind in ["GENERIC", "PLANNER_RESPONSE"] {
         let mut l = Lab::new("agy");
         l.add(&candidate_rows("agy")[..2]);
@@ -152,7 +267,7 @@ fn agy_model_error_requires_a_stop_even_after_progress() {
         ]);
         l.twice(idle(1));
         assert_eq!(l.events().len(), 1);
-        l.twice(stopped("Retries exhausted"));
+        l.twice(hook_stop(&l));
         check_replay(
             &mut l,
             json!({"message":"Retries exhausted","category":"unknown"}),
@@ -208,14 +323,14 @@ fn retry_success_and_unconfirmed_input_never_publish_an_error() {
 }
 
 #[test]
-fn a_reparsed_codex_completion_keeps_its_pre_upgrade_receipt() {
+fn a_reparsed_codex_completion_cannot_change_its_receipt() {
     let mut l = Lab::new("codex");
     let mut end = json!({"type":"turn.ended","reason":"completed","evidence":"task_complete","inputs":["one"],"turn_id":"one","final":null});
     let key = crate::transcript::source_id("codex", "main", &end);
     let mut append = |event: &Value| l.db.append(&l.log, &Fact::new(key.clone(), event.clone()));
     assert_eq!(append(&end), Ok(1));
     end["error"] = json!({"message":"Request refused","category":"denied"});
-    assert_eq!(append(&end), Ok(1));
+    assert_eq!(append(&end), Err(Failure("source_conflict")));
     end["inputs"] = json!(["other"]);
     assert_eq!(append(&end), Err(Failure("source_conflict")));
     assert!(l.events()[0]["event"].get("error").is_none());
@@ -259,6 +374,7 @@ fn claude_does_not_publish_metadata_or_a_prevented_or_retried_error() {
 fn agy_never_settles_an_error_on_a_stale_or_background_stop() {
     let mut l = Lab::new("agy");
     l.add(&[candidate_rows("agy")[0].clone(), agy_error()]);
+    l.twice(stopped("Model unavailable"));
     let mut stale = stopped("Model unavailable");
     stale.agy.stop.as_mut().unwrap().0 = 1;
     l.twice(stale);
@@ -269,7 +385,7 @@ fn agy_never_settles_an_error_on_a_stale_or_background_stop() {
 }
 
 #[test]
-fn a_rewound_claude_error_preserves_a_pre_upgrade_unconfirmed_end() {
+fn a_rewound_claude_error_cannot_replace_an_unconfirmed_end() {
     let mut l = Lab::new("claude");
     // Earlier readers skipped the synthetic message. They settled this input
     // as unconfirmed when the next prompt arrived before a safe checkpoint.
@@ -280,7 +396,7 @@ fn a_rewound_claude_error_preserves_a_pre_upgrade_unconfirmed_end() {
     assert_eq!(append(&end), Ok(1));
     end["error"] = json!({"message":"Quota exhausted","category":"rate_limit"});
     end["reason"] = json!("completed");
-    assert_eq!(append(&end), Ok(1));
+    assert_eq!(append(&end), Err(Failure("source_conflict")));
     let events = l.events();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["event"]["reason"], "unconfirmed");

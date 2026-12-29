@@ -347,6 +347,8 @@ Install the Antigravity CLI hook:
 herdr integration install antigravity-cli
 ```
 
+On Linux and macOS, integration v6 identifies the final transcript step on an ERROR Stop. It sends no reply text. To enable error reporting, run `herdr integration install antigravity-cli` on each machine after upgrading Herdr. Start a new CLI session to load the hooks. With an older hook the journal cannot confirm an upstream error.
+
 Herdr uses `~/.gemini/config/` by default, or `ANTIGRAVITY_CLI_CONFIG_DIR` when set. This is the directory Antigravity CLI reads global customizations from, and it must already exist. Install writes `hooks/herdr-agent-state.sh` (or `herdr-agent-state.ps1` on Windows) and adds a Herdr-owned `herdr` block to `hooks.json`. Antigravity CLI keys `hooks.json` by hook name, so install rewrites only that block and leaves other named hooks untouched. Uninstall removes the `herdr` block and deletes the hook script.
 
 The integration reports the pane's current conversation, each turn's final reply, and its tool calls, but not agent state. Herdr keeps deriving working, idle, and blocked from what Antigravity CLI draws on screen.

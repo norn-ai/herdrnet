@@ -3,7 +3,7 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=antigravity_cli
-# HERDR_INTEGRATION_VERSION=5
+# HERDR_INTEGRATION_VERSION=6
 
 # `session` runs on PreInvocation and reports the Antigravity conversation so
 # Herdr can resume the pane. `reply` runs on Stop and reports the conversation
@@ -217,6 +217,15 @@ session_params = {
 }
 if action == "reply":
     session_params["background_work_pending"] = waiting_background
+    # ERROR has no reply. Identify its transcript step without sending the
+    # diagnostic through the reply API. The journal verifies the record.
+    if payload.get("terminationReason") == "ERROR" and payload.get("fullyIdle") is not False:
+        try:
+            step = last_record(transcript_path).get("step_index")
+            if type(step) is int and 0 <= step < 2**64:
+                session_params["error_step"] = step
+        except (OSError, ValueError, AttributeError):
+            pass
 send("pane.report_agent_session", session_params, 0.5)
 
 # Errors, other early stops, and intermediate stops while finite background

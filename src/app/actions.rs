@@ -1679,7 +1679,7 @@ impl AppState {
                 seq,
                 session_ref,
                 session_start_source,
-                background_work_pending,
+                stop,
             } => self
                 .update_terminal_state(pane_id, |terminal| {
                     terminal.set_agent_session_ref_with_background_work(
@@ -1688,7 +1688,7 @@ impl AppState {
                         session_ref,
                         seq,
                         session_start_source,
-                        background_work_pending,
+                        stop,
                     )
                 })
                 .into_iter()
@@ -3628,7 +3628,7 @@ mod tests {
                 seq: Some(seq),
                 session_ref: crate::agent_resume::AgentSessionRef::id(session),
                 session_start_source: Some(reason.into()),
-                background_work_pending: None,
+                stop: Default::default(),
             });
             if seq == 1 {
                 for state in [AgentState::Working, AgentState::Idle] {
@@ -3770,7 +3770,7 @@ mod tests {
                     seq: Some(2),
                     session_ref: crate::agent_resume::AgentSessionRef::id("main"),
                     session_start_source: Some("resume".into()),
-                    background_work_pending: None,
+                    stop: Default::default(),
                 });
                 assert_eq!(
                     latest_reply_seq(&app, 0, pane_id),
@@ -3837,7 +3837,7 @@ mod tests {
             seq: Some(1),
             session_ref: crate::agent_resume::AgentSessionRef::id("main"),
             session_start_source: Some("startup".into()),
-            background_work_pending: None,
+            stop: Default::default(),
         });
         let report = |id: &str| crate::terminal::agent_replies::AgentReplyReport {
             source: "herdr:claude".into(),
@@ -3869,7 +3869,7 @@ mod tests {
                 seq: Some(seq),
                 session_ref: crate::agent_resume::AgentSessionRef::id(session),
                 session_start_source: Some(source.into()),
-                background_work_pending: None,
+                stop: Default::default(),
             });
         };
         report_session(&mut app, 1, "old-session", "startup");
@@ -3910,7 +3910,7 @@ mod tests {
                 seq: Some(seq),
                 session_ref: crate::agent_resume::AgentSessionRef::id(session),
                 session_start_source: Some("startup".into()),
-                background_work_pending: None,
+                stop: Default::default(),
             });
         };
         let reply = |app: &mut AppState, seq: u64, session: &str| {
@@ -4044,7 +4044,7 @@ mod tests {
                 seq: Some(seq),
                 session_ref: crate::agent_resume::AgentSessionRef::id(session),
                 session_start_source: Some(source.into()),
-                background_work_pending: None,
+                stop: Default::default(),
             });
         };
         report_session(&mut app, 1, "old-session", "startup");
@@ -4247,7 +4247,7 @@ mod tests {
                 seq: Some(seq),
                 session_ref: crate::agent_resume::AgentSessionRef::id(session),
                 session_start_source: Some(source.into()),
-                background_work_pending: None,
+                stop: Default::default(),
             });
         };
         report_session(&mut app, 1, "old-session", "startup");
@@ -4380,7 +4380,7 @@ mod tests {
                 seq: Some(seq),
                 session_ref: crate::agent_resume::AgentSessionRef::id(session),
                 session_start_source: Some(source.into()),
-                background_work_pending: None,
+                stop: Default::default(),
             });
             assert!(remote_answers(&app, 0, pane_id), "{source}");
         }

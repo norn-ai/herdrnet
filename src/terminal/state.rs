@@ -139,13 +139,15 @@ struct PendingBackgroundWork {
     observed_idle: bool,
 }
 
-/// Only digests and the official hook sequence cross the handoff.
+/// Only digests, step indices and official hook sequences cross the handoff.
 #[derive(Clone, Copy, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AgyProof {
     pub(crate) stop: Option<(u64, [u8; 32])>,
     pub(crate) clipped: Option<[u8; 32]>,
     pub(crate) background: Option<u64>,
     idle_report: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<(u64, u64)>,
 }
 impl AgyProof {
     pub(crate) fn reply(&mut self, seq: u64, text: &str) {
@@ -1575,7 +1577,7 @@ impl TerminalState {
             session_ref,
             seq,
             session_start_source,
-            None,
+            Default::default(),
         )
     }
 
@@ -1586,9 +1588,15 @@ impl TerminalState {
         session_ref: Option<crate::agent_resume::AgentSessionRef>,
         seq: Option<u64>,
         session_start_source: Option<String>,
-        background_work_pending: Option<bool>,
+        stop: crate::events::SessionStop,
     ) -> Option<TerminalStateMutation> {
         let session_ref = session_ref?;
+        let background_work_pending = stop.background_work_pending;
+        let error_step = stop.error_step.filter(|_| {
+            source == "herdr:antigravity_cli"
+                && agent_label == "agy"
+                && background_work_pending == Some(false)
+        });
         let known_agent = crate::detect::parse_agent_label(&agent_label);
         let process_present = known_agent.is_some()
             && self.detected_agent == known_agent
@@ -1808,7 +1816,9 @@ impl TerminalState {
         // The official agy Stop sends session N and only sends reply N+1
         // for NO_TOOL_CALL without pending background work.
         self.agy_proof = AgyProof {
-            idle_report: seq.filter(|_| background_work_pending == Some(false)),
+            idle_report: seq
+                .filter(|_| background_work_pending == Some(false) && error_step.is_none()),
+            error: seq.zip(error_step),
             background: seq.filter(|_| background_work_pending == Some(true)),
             ..Default::default()
         };
@@ -2754,7 +2764,10 @@ mod tests {
                 Some(crate::agent_resume::AgentSessionRef::id("main").unwrap()),
                 Some(10),
                 None,
-                pending,
+                crate::events::SessionStop {
+                    background_work_pending: pending,
+                    error_step: None,
+                },
             )
             .unwrap();
             let mut report = agent_reply(source, "agy", seq, "sample");

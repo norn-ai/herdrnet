@@ -5,18 +5,47 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 fn diagnostic(text: &str, category: Option<&str>) -> Option<Value> {
-    static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r#"(?i)((?:api[_-]?key|token|secret|password|authorization)["']?\s*[:=]\s*)"#,
-            r#"(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:(?:bearer|basic)\s+)?[^\s,;"']+)"#,
-            r"|(\b[a-z][a-z0-9+.-]*://[^\s/@:]+:)[^\s/@]+@",
-        ))
-        .expect("valid credential pattern")
-    });
-    let text = text.trim();
-    if text.is_empty() {
+    const LIMIT: usize = 500;
+    // Never scan an unbounded diagnostic. A quoted value, header or URL
+    // authority can end at this artificial boundary, before its delimiter.
+    let end = text
+        .char_indices()
+        .nth(LIMIT)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let truncated = end < text.len();
+    let text = &text[..end];
+    if text.trim().is_empty() {
         return None;
     }
+    static URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+"#).expect("valid URL pattern")
+    });
+    static HOME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)([/\\](?:home|users)[/\\])[^/\\\r\n"']+"#).expect("valid home pattern")
+    });
+    // Mask the entire line for a credential-like header. Cookie lists,
+    // quoted values and arbitrary authorization schemes can contain spaces.
+    static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"(?i)([\w.-]*(?:cookie|auth|key|token|secret|passw(?:or)?d|signature|credential|session|csrf|jwt|bearer)"#,
+            r#"[\w.-]*["']?[ \t]*[:=][ \t]*|\b(?:bearer|basic)[ \t]+)[^\r\n]*"#,
+        )).expect("valid credential pattern")
+    });
+    let urls = URL.replace_all(text, |c: &regex::Captures<'_>| {
+        let url = c.get(0).unwrap();
+        let (scheme, rest) = url.as_str().split_once("://").unwrap();
+        let base = rest.split(['?', '#']).next().unwrap();
+        let (authority, path) = base.split_at(base.find('/').unwrap_or(base.len()));
+        let host = if truncated && url.end() == text.len() && authority == rest {
+            "[redacted]"
+        } else {
+            authority.rsplit('@').next().unwrap()
+        };
+        format!("{scheme}://{host}{path}")
+    });
+    let homes = HOME.replace_all(&urls, "${1}[redacted]");
+    let clean = CREDENTIAL.replace_all(&homes, "${1}[redacted]");
     let category = category
         .filter(|s| {
             !s.is_empty()
@@ -25,17 +54,12 @@ fn diagnostic(text: &str, category: Option<&str>) -> Option<Value> {
                     .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
         })
         .unwrap_or("unknown");
-    let clean = CREDENTIAL.replace_all(text, |c: &regex::Captures<'_>| {
-        if let Some(prefix) = c.get(1) {
-            format!("{}[redacted]", prefix.as_str())
-        } else {
-            format!("{}[redacted]@", &c[2])
+    let mut chars = clean.trim().chars();
+    let mut message: String = chars.by_ref().take(LIMIT).collect();
+    if truncated || chars.next().is_some() {
+        if message.chars().count() == LIMIT {
+            message.pop();
         }
-    });
-    let mut chars = clean.chars();
-    let mut message: String = chars.by_ref().take(500).collect();
-    if chars.next().is_some() {
-        message.pop();
         message.push('…');
     }
     Some(json!({"message":message,"category":category}))
@@ -72,7 +96,7 @@ pub(super) fn claude(row: &Value) -> Option<Value> {
     diagnostic(block["text"].as_str()?, row["error"].as_str())
 }
 
-pub(super) fn agy(row: &Value) -> Option<(&str, Value)> {
+pub(super) fn agy(row: &Value) -> Option<Value> {
     match (
         row["source"].as_str()?,
         row["type"].as_str()?,
@@ -84,5 +108,68 @@ pub(super) fn agy(row: &Value) -> Option<(&str, Value)> {
     }
     let text = row["error"].as_str()?;
     let code = row["error_code"].as_i64().map(|code| code.to_string());
-    Some((text, diagnostic(text, code.as_deref())?))
+    diagnostic(text, code.as_deref())
+}
+
+#[cfg(test)]
+mod turn_errors {
+    use super::*;
+    #[test]
+    fn keep_public_parts_of_paths_and_drop_complete_queries() {
+        for (source, expected) in [
+            ("/home/hidden/project", "/home/[redacted]/project"),
+            ("Cookie: session=hidden", "Cookie: [redacted]"),
+            (
+                "https://example.org/api?filter=(hidden)&id=hidden",
+                "https://example.org/api",
+            ),
+            (
+                "https://example.org/api?key=hidden#hidden",
+                "https://example.org/api",
+            ),
+        ] {
+            assert_eq!(diagnostic(source, None).unwrap()["message"], expected);
+        }
+    }
+    #[test]
+    fn remove_headers_queries_and_home_names() {
+        for line in [
+            "Cookie: sid=hidden; second=hidden",
+            "Set-Cookie: sid=hidden; Secure",
+            "X-Session-Credential: hidden",
+            "X-Auth-Signature: hidden",
+            "X-Access-Key-Id: hidden",
+            "/data/home/hidden/log",
+            "/Users/hidden/file",
+            r"C:\Users\hidden\logs",
+            "https://hidden:pw@example.org/path?anything=hidden&other=hidden#hidden",
+        ] {
+            let message = diagnostic(line, None).unwrap();
+            assert!(!message.to_string().contains("hidden"), "{line}");
+            if line.starts_with("https") {
+                assert_eq!(message["message"], "https://example.org/path");
+            }
+        }
+    }
+    #[test]
+    fn bound_before_filtering_even_when_the_cut_splits_a_secret() {
+        for prefix in [
+            "Cookie: s=hidden",
+            "password=\"hidden",
+            "https://hidden",
+            "https://example.org/path?q=hidden",
+            "Authorization: Bearer hidden",
+        ] {
+            let text = format!("{prefix}{}@example.org\" AFTER", "a".repeat(1_000_000));
+            let diagnostic = diagnostic(&text, None).unwrap();
+            let msg = diagnostic["message"].as_str().unwrap();
+            assert!(
+                msg.ends_with('…')
+                    && msg.chars().count() <= 500
+                    && !msg.contains("hidden")
+                    && !msg.contains("AFTER"),
+                "{prefix}"
+            );
+        }
+    }
 }

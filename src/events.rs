@@ -9,6 +9,12 @@ use crate::detect::{Agent, AgentState};
 use crate::layout::PaneId;
 use crate::workspace::{GitStatusCacheEntry, WorkspaceGitStatus};
 
+#[derive(Debug, Default)]
+pub struct SessionStop {
+    pub background_work_pending: Option<bool>,
+    pub error_step: Option<u64>,
+}
+
 #[derive(Debug)]
 pub struct ApiWorktreeAddRequest {
     pub id: String,
@@ -105,7 +111,7 @@ pub enum AppEvent {
         seq: Option<u64>,
         session_ref: Option<crate::agent_resume::AgentSessionRef>,
         session_start_source: Option<String>,
-        background_work_pending: Option<bool>,
+        stop: SessionStop,
     },
     /// Display-only agent metadata was reported for a pane.
     HookMetadataReported {

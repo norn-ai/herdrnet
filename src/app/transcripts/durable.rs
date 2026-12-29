@@ -122,6 +122,9 @@ impl Takeover {
 
 #[derive(Default)]
 struct Lane {
+    // The last verified prefix can extend beyond the safe reader checkpoint.
+    // Reparse the entire prefix with the turn boundaries of its original writer.
+    turn_errors_from: u64,
     first_settled: Option<u64>,
     status: Status,
     // This observation is intentionally local to the current writer. An
@@ -156,11 +159,17 @@ impl Lane {
             scan.verified_end = saved["verified_end"].as_u64();
             scan.contested = saved["contested"] == true;
         }
+        let turn_errors_from = saved["turn_errors_from"]
+            .as_u64()
+            .or(scan.verified_end)
+            .unwrap_or_default();
         if let Some(reader) = scan.reader.as_mut() {
+            reader.turn_errors_from = turn_errors_from;
             reader.features = features.clone();
         }
         Ok(Self {
             scan,
+            turn_errors_from,
             rev,
             rotation: saved["rotation"].as_u64(),
             retiring: saved["retiring"].as_u64(),
@@ -219,7 +228,7 @@ impl Lane {
         } else {
             (json!(reader), Vec::new())
         };
-        let mut state = json!({"owner":self.scan.owner,"verified_end":self.scan.verified_end,
+        let mut state = json!({"turn_errors_from":self.turn_errors_from,"owner":self.scan.owner,"verified_end":self.scan.verified_end,
             "rotation":self.rotation,"retiring":self.retiring,"closed":self.closed,"contested":self.scan.contested,"records":records,
             "pending":pending,"position":pending.unwrap_or(reader.offset),"reader":snapshot,
             "parsed":reader.offset,"anchor":boundary});
@@ -305,6 +314,7 @@ impl Lane {
             .reader
             .get_or_insert_with(|| Reader::new(&b.cli, &b.session, owner.since));
         reader.features = self.features.clone();
+        reader.turn_errors_from = self.turn_errors_from;
         let changed = self.scan.verified_end != Some(end) || self.scan.contested;
         if reader.offset == before {
             reader.decisions = Some(Vec::new());
@@ -510,6 +520,7 @@ impl Lane {
         let mut reader = self.replay.take().unwrap_or_else(|| {
             let mut reader = Reader::before_takeover(&b.cli, &b.session, owner.since);
             reader.features = self.features.clone();
+            reader.turn_errors_from = self.turn_errors_from;
             reader
         });
         match reader.read_before_takeover(file, takeover.end) {

@@ -6967,6 +6967,7 @@ fn completion_guard_api_session_replacement_does_not_notify_finished() {
                     agent_session_path: Some(new_session.clone()),
                     session_start_source: Some(reason.into()),
                     background_work_pending: None,
+                    error_step: None,
                 }),
             );
             let mut report = PaneReportAgentParams {

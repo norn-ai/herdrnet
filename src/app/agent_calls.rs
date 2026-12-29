@@ -2404,7 +2404,10 @@ mod tests {
             seq: Some(seq),
             session_ref: crate::agent_resume::AgentSessionRef::id(session_id),
             session_start_source: None,
-            background_work_pending,
+            stop: crate::events::SessionStop {
+                background_work_pending,
+                error_step: None,
+            },
         });
     }
 

@@ -54,7 +54,7 @@ impl Reader {
         self.continued();
         let root = !queued || self.turn.is_none();
         if root {
-            self.turn = Some(id.clone());
+            self.begin_turn(id.clone());
             self.inputs.clear();
             self.evidence.before_tool.clear();
             self.stuck = false;
@@ -135,6 +135,10 @@ impl Reader {
         {
             return Ok(());
         }
+        let api_error = row.get("isApiErrorMessage").is_some_and(|v| v != false);
+        if api_error && self.turn_errors && self.settlement.cancelled {
+            return Ok(());
+        }
         if ["isMeta", "isCompactSummary", "isAbortedMidStream"]
             .iter()
             .any(|key| row.get(key).is_some_and(|v| v != false))
@@ -143,8 +147,9 @@ impl Reader {
             self.evidence.before_tool.clear();
             return Ok(());
         }
-        if row.get("isApiErrorMessage").is_some_and(|v| v != false) {
-            if !historical
+        if api_error {
+            if self.turn_errors
+                && !historical
                 && self.status_journal()
                 && self.turn.is_some()
                 && self.offset >= self.published_from
@@ -157,8 +162,7 @@ impl Reader {
                     }
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     self.evidence.new_ids.push((uuid.into(), None));
-                    self.claude_output(row);
-                    self.claude_error(uuid, error);
+                    self.claude_error(row, uuid, error);
                     self.evidence.before_tool.clear();
                     return Ok(());
                 }

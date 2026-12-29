@@ -70,7 +70,7 @@ impl Reader {
             if self.turn.is_some() {
                 self.isolate_turn("unsettled_turn");
             }
-            self.turn = Some(turn.into());
+            self.begin_turn(turn.into());
             return Ok(());
         }
         if !matches!(kind, "item_completed" | "turn_aborted" | "task_complete") {
@@ -117,8 +117,10 @@ impl Reader {
                 }
                 if let Some(reply) = &mut self.pending {
                     limit_reply(reply);
-                } else if let Some(error) = errors::codex(&p["error"]) {
-                    event["error"] = error;
+                } else if self.turn_errors {
+                    if let Some(error) = errors::codex(&p["error"]) {
+                        event["error"] = error;
+                    }
                 }
                 event["reason"] = json!("completed");
             }

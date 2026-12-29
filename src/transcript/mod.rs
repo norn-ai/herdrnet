@@ -130,6 +130,12 @@ pub(crate) struct Reader {
     #[serde(default, skip_serializing_if = "features::Calls::is_empty")]
     calls: features::Calls,
     turn: Option<String>,
+    // A restored open turn predating error support keeps its original rules,
+    // even if its last records are appended after the upgrade.
+    #[serde(default)]
+    turn_errors: bool,
+    #[serde(skip)]
+    pub(crate) turn_errors_from: u64,
     inputs: Vec<String>,
     seen: HashSet<String>,
     finished: HashSet<String>,
@@ -173,6 +179,11 @@ fn parse_record(line: &[u8]) -> Result<Value, &'static str> {
 }
 
 impl Reader {
+    fn begin_turn(&mut self, id: String) {
+        self.turn = Some(id);
+        self.turn_errors = self.offset >= self.turn_errors_from;
+    }
+
     pub(crate) fn new(cli: &str, session: &str, since: u64) -> Self {
         Self {
             cli: cli.into(),

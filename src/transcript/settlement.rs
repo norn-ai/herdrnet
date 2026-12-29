@@ -26,7 +26,11 @@ pub(super) struct Settlement {
     clipped: bool,
     background: bool,
     tool: bool,
-    cancelled: bool,
+    pub(super) cancelled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claude_error_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_step: Option<u64>,
 }
 
 impl Settlement {
@@ -109,7 +113,7 @@ impl Reader {
         let Some(previous) = parent.or_else(|| self.continuation.previous.clone()) else {
             return;
         };
-        self.turn = Some(format!("continuation:{id}"));
+        self.begin_turn(format!("continuation:{id}"));
         self.continuation.parent = Some(previous);
         self.inputs.clear();
         self.publish(json!({"type":"turn.started","turn_id":self.turn,"source":self.cli,"inputs":[],
@@ -124,7 +128,18 @@ impl Reader {
         self.settlement.claude_message = row["message"]["id"].as_str().map(str::to_owned);
     }
 
-    pub(super) fn claude_error(&mut self, uuid: &str, error: Value) {
+    // A synthetic error can arrive on either side of the interrupt marker.
+    // Preserve the interrupted model message and tool linkage across retries.
+    fn reset_claude_error(&mut self) {
+        self.settlement = Settlement {
+            claude_message: self.settlement.claude_message.take(),
+            tool: self.settlement.tool,
+            ..Default::default()
+        };
+    }
+    pub(super) fn claude_error(&mut self, row: &Value, uuid: &str, error: Value) {
+        self.reset_claude_error();
+        self.settlement.claude_error_message = row["message"]["id"].as_str().map(str::to_owned);
         self.claude_end(uuid, None);
         self.settlement.error = Some(error);
     }
@@ -137,7 +152,7 @@ impl Reader {
             && row["subtype"] == "api_error"
             && self.settlement.error.is_some()
         {
-            self.continued();
+            self.reset_claude_error();
             return;
         }
         if self.settlement.claude_record.is_some()
@@ -157,10 +172,10 @@ impl Reader {
             _ => content.as_str(),
         };
         let linked = match row.get("interruptedMessageId") {
-            Some(id) => {
-                self.settlement.claude_message.is_some()
-                    && id.as_str() == self.settlement.claude_message.as_deref()
-            }
+            Some(id) => id.as_str().is_some_and(|id| {
+                self.settlement.claude_message.as_deref() == Some(id)
+                    || self.settlement.claude_error_message.as_deref() == Some(id)
+            }),
             None => {
                 text == Some("[Request interrupted by user for tool use]") && self.settlement.tool
             }
@@ -199,6 +214,12 @@ impl Reader {
         }
     }
     pub(super) fn agy_step(&mut self, row: &Value, at: Option<u64>) {
+        if self.turn_errors
+            && self.settlement.cancelled
+            && (row["status"] == "ERROR" || row["type"] == "ERROR_MESSAGE")
+        {
+            return;
+        }
         // Background Stops have no reply digest. When a previous task is
         // outstanding, another no-tool planner answer can be its report,
         // even in the same file read as the foreground answer.
@@ -222,16 +243,15 @@ impl Reader {
             && row["source"] == "MODEL"
             && matches!(row["type"].as_str(), Some("PLANNER_RESPONSE" | "GENERIC"))
             && row["step_index"].is_u64();
-        if self.status_journal()
+        if self.turn_errors
+            && self.status_journal()
             && self.offset >= self.published_from
             && row["step_index"].is_u64()
             && !self.settlement.tool
             && at.is_some()
         {
-            if let Some((text, error)) = errors::agy(row) {
-                // Only an official Stop with this exact text can confirm the error.
-                // A background Stop has no digest and requires a regular reply candidate.
-                self.settlement.agy_digest = Some(Sha256::digest(text).into());
+            if let Some(error) = errors::agy(row) {
+                self.settlement.error_step = row["step_index"].as_u64();
                 self.settlement.agy_created = at;
                 self.settlement.error = Some(error);
             }
@@ -252,7 +272,12 @@ impl Reader {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn confirm_agy(&mut self, proof: crate::terminal::state::AgyProof) -> bool {
-        let Some(seq) = proof.stop.map(|p| p.0).or(proof.background) else {
+        let Some(seq) = proof
+            .stop
+            .map(|p| p.0)
+            .or(proof.background)
+            .or(proof.error.map(|p| p.0))
+        else {
             return false;
         };
         let matched = proof.stop.is_some_and(|(_, digest)| {
@@ -261,7 +286,11 @@ impl Reader {
                     && proof.clipped.is_some()
                     && self.settlement.agy_digest == proof.clipped)
         });
+        let failed = proof.error.is_some_and(|(_, step)| {
+            self.settlement.error_step == Some(step) && self.settlement.error.is_some()
+        });
         if (matched
+            || failed
             || proof.stop.is_none()
                 && proof.background.is_some()
                 && self.settlement.candidate.is_some())

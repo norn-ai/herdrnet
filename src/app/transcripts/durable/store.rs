@@ -77,23 +77,14 @@ impl Fact {
         Self { key, event }
     }
 }
-// Rewinding can reparse an event committed before tool titles or turn errors
-// were recorded. Compare the entire original body, preserving the first receipt.
-fn matches_earlier_event(mut event: Value, digest: &[u8]) -> bool {
-    let added = match event["type"].as_str() {
-        Some("tool") if event["title"].is_string() => "title",
-        Some("turn.ended") if event["error"].is_object() => {
-            // Before API errors could link to a Claude Stop, the next prompt
-            // settled the same inputs without confirming the preceding turn.
-            if event["source"] == "claude" && event["evidence"] == "next_input" {
-                event["reason"] = json!("unconfirmed");
-            }
-            "error"
-        }
-        _ => return false,
-    };
+// A rewind can reparse a tool committed before titles were recorded. Compare the
+// entire original body so that any other change still conflicts with the receipt.
+fn matches_untitled_tool(mut event: Value, digest: &[u8]) -> bool {
+    if event["type"] != "tool" || !event["title"].is_string() {
+        return false;
+    }
     if let Some(fields) = event.as_object_mut() {
-        fields.remove(added);
+        fields.remove("title");
     }
     Sha256::digest(event.to_string().as_bytes()).as_slice() == digest
 }
@@ -1068,7 +1059,7 @@ impl Store {
                         params![log, key],
                         |r| r.get::<_, bool>(0),
                     )?;
-                if comparable && old != digest && !matches_earlier_event(event, &old) {
+                if comparable && old != digest && !matches_untitled_tool(event, &old) {
                     tx.rollback()?;
                     self.conn.execute(
                         "UPDATE streams SET paused='source_conflict' WHERE log=?",

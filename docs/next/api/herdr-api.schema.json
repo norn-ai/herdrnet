@@ -4011,6 +4011,15 @@
                 "null"
               ]
             },
+            "error_step": {
+              "description": "Final transcript step observed by an Antigravity CLI ERROR Stop.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "pane_id": {
               "type": "string"
             },

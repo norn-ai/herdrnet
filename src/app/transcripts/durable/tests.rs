@@ -2580,3 +2580,6 @@ fn restored_unpublished_boundary_is_published_without_prompt_ids() {
     assert_eq!(last["turn_id"], "queued", "{events:?}");
     assert!(last.get("prompt_ids").is_none(), "{last}");
 }
+
+#[path = "turn_errors.rs"]
+mod turn_errors;

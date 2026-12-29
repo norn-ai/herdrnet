@@ -7,6 +7,7 @@ use std::io::{BufRead, Read, Seek, SeekFrom};
 
 mod candidates;
 mod codex;
+mod errors;
 pub(crate) mod features;
 mod settlement;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

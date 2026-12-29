@@ -16,6 +16,8 @@ pub(super) struct Continuation {
 #[serde(default)]
 pub(super) struct Settlement {
     candidate: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<Value>,
     claude_message: Option<String>,
     claude_record: Option<String>,
     agy_digest: Option<[u8; 32]>,
@@ -122,10 +124,23 @@ impl Reader {
         self.settlement.claude_message = row["message"]["id"].as_str().map(str::to_owned);
     }
 
+    pub(super) fn claude_error(&mut self, uuid: &str, error: Value) {
+        self.claude_end(uuid, None);
+        self.settlement.error = Some(error);
+    }
+
     pub(super) fn claude_stop(&mut self, row: &Value) {
-        if row["isSidechain"] == false
-            && row["sessionId"] == self.session
-            && self.settlement.claude_record.is_some()
+        if row["isSidechain"] != false || row["sessionId"] != self.session {
+            return;
+        }
+        if row["type"] == "system"
+            && row["subtype"] == "api_error"
+            && self.settlement.error.is_some()
+        {
+            self.continued();
+            return;
+        }
+        if self.settlement.claude_record.is_some()
             && row["parentUuid"].as_str() == self.settlement.claude_record.as_deref()
         {
             if row["type"] == "attachment" {
@@ -183,7 +198,7 @@ impl Reader {
             self.begin_continuation(&step.to_string(), parent);
         }
     }
-    pub(super) fn agy_step(&mut self, row: &Value) {
+    pub(super) fn agy_step(&mut self, row: &Value, at: Option<u64>) {
         // Background Stops have no reply digest. When a previous task is
         // outstanding, another no-tool planner answer can be its report,
         // even in the same file read as the foreground answer.
@@ -207,6 +222,20 @@ impl Reader {
             && row["source"] == "MODEL"
             && matches!(row["type"].as_str(), Some("PLANNER_RESPONSE" | "GENERIC"))
             && row["step_index"].is_u64();
+        if self.status_journal()
+            && self.offset >= self.published_from
+            && row["step_index"].is_u64()
+            && !self.settlement.tool
+            && at.is_some()
+        {
+            if let Some((text, error)) = errors::agy(row) {
+                // Only an official Stop with this exact text can confirm the error.
+                // A background Stop has no digest and requires a regular reply candidate.
+                self.settlement.agy_digest = Some(Sha256::digest(text).into());
+                self.settlement.agy_created = at;
+                self.settlement.error = Some(error);
+            }
+        }
     }
     pub(super) fn agy_answer(&mut self, event: &Value) {
         if self.settlement.candidate.is_some() {
@@ -294,6 +323,11 @@ impl Reader {
         let mut event = json!({"type":"turn.ended","source":self.cli,"turn_id":self.turn,"observed_at_ms":now_unix_ms(),
             "inputs":self.inputs,"reason":reason,"evidence":evidence,"background_pending":background,
             "offset":self.offset,"final":if reason=="completed"{self.settlement.candidate.take()}else{None}});
+        if reason == "completed" && event["final"].is_null() {
+            if let Some(error) = self.settlement.error.take() {
+                event["error"] = error;
+            }
+        }
         if let Some(parent) = self.continuation.parent.take() {
             event["continues_turn_id"] = json!(parent);
         }

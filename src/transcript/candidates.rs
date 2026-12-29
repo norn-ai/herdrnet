@@ -135,15 +135,34 @@ impl Reader {
         {
             return Ok(());
         }
-        if [
-            "isMeta",
-            "isCompactSummary",
-            "isAbortedMidStream",
-            "isApiErrorMessage",
-        ]
-        .iter()
-        .any(|key| row.get(key).is_some_and(|v| v != false))
+        if ["isMeta", "isCompactSummary", "isAbortedMidStream"]
+            .iter()
+            .any(|key| row.get(key).is_some_and(|v| v != false))
         {
+            self.claude_output(row);
+            self.evidence.before_tool.clear();
+            return Ok(());
+        }
+        if row.get("isApiErrorMessage").is_some_and(|v| v != false) {
+            if !historical
+                && self.status_journal()
+                && self.turn.is_some()
+                && self.offset >= self.published_from
+                && at.is_some()
+            {
+                if let (Ok(uuid), Some(error)) = (required(&row["uuid"]), errors::claude(row)) {
+                    // Synthetic messages have no API block index. Retain their UUIDs across replay.
+                    if !self.seen.insert(uuid.into()) {
+                        return Ok(());
+                    }
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    self.evidence.new_ids.push((uuid.into(), None));
+                    self.claude_output(row);
+                    self.claude_error(uuid, error);
+                    self.evidence.before_tool.clear();
+                    return Ok(());
+                }
+            }
             self.claude_output(row);
             self.evidence.before_tool.clear();
             return Ok(());
@@ -292,7 +311,7 @@ impl Reader {
         if self.turn.is_none() {
             return Ok(());
         }
-        self.agy_step(row);
+        self.agy_step(row, at);
         self.agy_tools(row, at);
         if row["type"] != "PLANNER_RESPONSE" || row["status"] != "DONE" || row["source"] != "MODEL"
         {

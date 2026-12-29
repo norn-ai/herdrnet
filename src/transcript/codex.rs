@@ -117,6 +117,8 @@ impl Reader {
                 }
                 if let Some(reply) = &mut self.pending {
                     limit_reply(reply);
+                } else if let Some(error) = errors::codex(&p["error"]) {
+                    event["error"] = error;
                 }
                 event["reason"] = json!("completed");
             }

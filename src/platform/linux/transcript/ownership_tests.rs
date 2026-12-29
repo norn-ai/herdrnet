@@ -405,11 +405,38 @@ fn owned_transcript_reads_foreground_writer() {
         assert!(owned_transcript(pid, "codex", "other", &WriterChecks::default()).is_err());
         assert!(owned_transcript(pid, "unknown", "main", &WriterChecks::default()).is_err());
         assert!(owned_transcript(0, "codex", "main", &WriterChecks::default()).is_err());
+        let checks = WriterChecks::default();
+        let owner = |cli, id| crate::platform::foreground_session_owner(pid, cli, id, &checks);
+        assert_eq!(owner("codex", "main"), None);
+
+        let row = serde_json::json!({
+            "pid": pid, "procStart": birth(pid).unwrap().to_string(), "sessionId": "main",
+            "kind": "interactive", "entrypoint": "cli", "cwd": "/sample"
+        });
+        fs::write(
+            home.join(format!(".claude/sessions/{pid}.json")),
+            row.to_string(),
+        )
+        .unwrap();
+        fs::write(home.join(".claude/projects/-sample/main.jsonl"), b"{}\n").unwrap();
+        assert_eq!(owner("claude", "main"), Some(pid));
+        assert_eq!(owner("claude", "other"), None);
+
+        let lock =
+            File::create_new(home.join(".gemini/antigravity-cli/presence/main.lock")).unwrap();
+        lock.lock().unwrap();
+        assert_eq!(owner("agy", "main"), Some(pid));
+        assert_eq!(owner("agy", "other"), None);
+        drop(lock);
+        assert_eq!(owner("agy", "main"), None);
         fs::write(home.join("checked"), b"ok").unwrap();
         return;
     }
     let home = Home::new();
     home.path(".codex/sessions/2026/01/01/placeholder");
+    home.path(".claude/sessions/placeholder");
+    home.path(".claude/projects/-sample/placeholder");
+    home.path(".gemini/antigravity-cli/presence/placeholder");
     let pair = portable_pty::native_pty_system()
         .openpty(portable_pty::PtySize::default())
         .unwrap();

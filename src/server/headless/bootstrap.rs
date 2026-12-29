@@ -169,10 +169,12 @@ fn retain_live_claude_session(
         }
         let mut owners = panes.iter().filter_map(|(runtime, _)| {
             runtime.terminal_id.as_ref()?;
-            let (owner, _, _) =
-                crate::platform::owned_transcript(runtime.child_pid, "claude", &session, &checks)
-                    .ok()?;
-            checks.verify("claude", &session, owner).ok()?;
+            crate::platform::foreground_session_owner(
+                runtime.child_pid,
+                "claude",
+                &session,
+                &checks,
+            )?;
             Some(runtime.pane_id)
         });
         if let (Some(owner), None) = (owners.next(), owners.next()) {

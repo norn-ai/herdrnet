@@ -629,6 +629,7 @@ impl TerminalState {
                     .as_ref()
                     .is_some_and(|session| {
                         crate::detect::parse_agent_label(&session.agent) == agent
+                            && !self.launch_options.has_unreported_snapshot(session)
                     })
             {
                 self.persisted_agent_session = None;
@@ -1545,7 +1546,7 @@ impl TerminalState {
         options: crate::agent_launch_options::AgentLaunchOptions,
     ) {
         self.launch_options
-            .session_expected(session.clone(), options);
+            .managed_session_started(session.clone(), options);
         self.persisted_agent_session = Some(session.clone());
         self.managed_agent_launch_session = Some(session);
     }
@@ -7471,7 +7472,7 @@ mod tests {
         // the place of the session that is still to be resumed.
         let mut terminal = test_terminal();
         terminal.set_persisted_agent_session(claude_session("first"));
-        terminal.launch_options.session_expected(
+        terminal.launch_options.session_saved(
             claude_session("first"),
             claude_options("--permission-mode plan"),
         );
@@ -7482,6 +7483,33 @@ mod tests {
             resumed(&terminal),
             Some(("first".into(), "--permission-mode plan".into()))
         );
+    }
+
+    #[test]
+    fn failed_resume_keeps_the_unreported_snapshot_for_the_next_restart() {
+        let mut terminal = test_terminal();
+        let session = claude_session("first");
+        terminal.set_persisted_agent_session(session.clone());
+        terminal
+            .launch_options
+            .session_saved(session, claude_options("--dangerously-skip-permissions"));
+        terminal.launch_options.resume_sent();
+        terminal.set_detected_agent_process_at(Agent::Claude, Instant::now());
+        terminal.record_agent_process(claude_process(10, "--dangerously-skip-permissions"));
+        terminal.set_detected_state_with_visible_blocker(
+            Some(Agent::Claude),
+            AgentState::Idle,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            resumed(&terminal),
+            Some(("first".into(), "--dangerously-skip-permissions".into()))
+        );
+        terminal.set_detected_agent_process_at(Agent::Claude, Instant::now());
+        report_claude(&mut terminal, "first", 1, "resume", 11);
+        assert_eq!(resumed(&terminal), Some(("first".into(), String::new())));
     }
 
     #[test]

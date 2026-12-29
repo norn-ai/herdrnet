@@ -290,6 +290,7 @@ impl App {
 
         self.terminal_runtimes.insert(terminal_id.clone(), runtime);
         if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+            terminal.launch_options.resume_sent();
             terminal.pending_agent_resume_plan = None;
             terminal.respawn_shell_on_exit = false;
         }

@@ -48,10 +48,14 @@ impl AgentProcess {
 /// The process that runs a session.
 #[derive(Debug)]
 enum SessionProcess {
-    /// None has reported the session yet. These are the options that Herdr
-    /// starts it with. An agent in front of the pane need not run it: the start
-    /// can have failed, and the user started another agent.
-    Expected(AgentLaunchOptions),
+    /// Keep the snapshot for another restart even when automatic resume is
+    /// disabled or fails. Only a command we sent can explain an early report.
+    Saved {
+        options: AgentLaunchOptions,
+        resume_pending: bool,
+    },
+    /// A managed launch explicitly named the session and supplied its options.
+    Managed(AgentLaunchOptions),
     /// The one in front when the session was reported, if that was known.
     InFront {
         process_group_id: Option<u32>,
@@ -74,7 +78,9 @@ impl SessionLaunchOptions {
     /// The options that `session` was started with, as far as they are known.
     pub fn of_session(&self, session: &PersistedAgentSession) -> AgentLaunchOptions {
         let options = match self.process_of(session) {
-            Some(SessionProcess::Expected(options)) => Some(options),
+            Some(SessionProcess::Saved { options, .. } | SessionProcess::Managed(options)) => {
+                Some(options)
+            }
             Some(SessionProcess::InFront {
                 process_group_id,
                 until_read,
@@ -122,6 +128,17 @@ impl SessionLaunchOptions {
             process_group_id,
             options,
         };
+        // A replacement can arrive without a separate exit event. Once the
+        // original process was read or replaced, only actual arguments count.
+        if process.options.is_some()
+            || process_group_id.is_none()
+            || self
+                .process
+                .as_ref()
+                .is_some_and(|previous| !previous.is(Some(agent), process_group_id))
+        {
+            self.cancel_pending_resume();
+        }
         if let Some((
             session,
             SessionProcess::InFront {
@@ -141,15 +158,50 @@ impl SessionLaunchOptions {
 
     pub fn process_exited(&mut self, agent: Agent) {
         self.process.take_if(|process| process.agent == agent);
+        if let Some((session, process)) = &mut self.session {
+            if agent_of(session) == Some(agent) {
+                match process {
+                    SessionProcess::Saved { resume_pending, .. } => *resume_pending = false,
+                    SessionProcess::InFront { until_read, .. } => *until_read = None,
+                    SessionProcess::Managed(_) => self.session = None,
+                }
+            }
+        }
     }
 
-    /// Herdr starts `session` with `options`, now or after a later restart.
-    pub fn session_expected(
+    pub fn session_saved(&mut self, session: PersistedAgentSession, options: AgentLaunchOptions) {
+        self.session = Some((
+            session,
+            SessionProcess::Saved {
+                options,
+                resume_pending: false,
+            },
+        ));
+    }
+
+    pub fn has_unreported_snapshot(&self, session: &PersistedAgentSession) -> bool {
+        matches!(self.process_of(session), Some(SessionProcess::Saved { .. }))
+            && agent_of(session).is_some_and(AgentLaunchOptions::supports)
+    }
+
+    pub fn resume_sent(&mut self) {
+        if let Some((_, SessionProcess::Saved { resume_pending, .. })) = &mut self.session {
+            *resume_pending = true;
+        }
+    }
+
+    pub fn cancel_pending_resume(&mut self) {
+        if let Some((_, SessionProcess::Saved { resume_pending, .. })) = &mut self.session {
+            *resume_pending = false;
+        }
+    }
+
+    pub fn managed_session_started(
         &mut self,
         session: PersistedAgentSession,
         options: AgentLaunchOptions,
     ) {
-        self.session = Some((session, SessionProcess::Expected(options)));
+        self.session = Some((session, SessionProcess::Managed(options)));
     }
 
     /// `session` was reported while `process_group_id` was in front.
@@ -158,15 +210,20 @@ impl SessionLaunchOptions {
         session: PersistedAgentSession,
         process_group_id: Option<u32>,
     ) {
-        let was_read = self
-            .options_of_process(agent_of(&session), process_group_id)
-            .is_some();
+        let awaiting_read = process_group_id.is_some()
+            && self.process.as_ref().is_none_or(|process| {
+                process.is(agent_of(&session), process_group_id) && process.options.is_none()
+            });
         let until_read = self
             .session
             .take()
-            .filter(|(known, _)| !was_read && *known == session)
+            .filter(|(known, _)| awaiting_read && *known == session)
             .and_then(|(_, process)| match process {
-                SessionProcess::Expected(options) => Some(options),
+                SessionProcess::Saved {
+                    options,
+                    resume_pending,
+                } => resume_pending.then_some(options),
+                SessionProcess::Managed(options) => Some(options),
                 SessionProcess::InFront {
                     process_group_id: before,
                     until_read,
@@ -180,15 +237,14 @@ impl SessionLaunchOptions {
     }
 
     /// `session` keeps running. The server before this one saved `options` with
-    /// it and said that it runs in `process`. An older server did not say: then
-    /// it runs in the process that `read_process` finds in front now. An agent
-    /// that is started later does not run it.
+    /// it and said that it runs in `process`. For older servers only a verified
+    /// owner can establish that the foreground agent runs this session.
     pub(crate) fn session_handed_over(
         &mut self,
         session: PersistedAgentSession,
         options: AgentLaunchOptions,
         process: Option<HandoffSessionProcess>,
-        read_process: impl FnOnce() -> Option<AgentProcessRead>,
+        read_owner: impl FnOnce() -> Option<AgentProcessRead>,
     ) {
         let agent = agent_of(&session).filter(|agent| AgentLaunchOptions::supports(*agent));
         let read = match (agent, process) {
@@ -199,10 +255,15 @@ impl SessionLaunchOptions {
                     options: Some(options.clone()),
                 })
             }
-            (Some(agent), None) => read_process().filter(|read| read.agent == agent),
+            (Some(agent), None) => read_owner().filter(|read| read.agent == agent),
             (_, Some(HandoffSessionProcess::Unknown)) | (None, _) => None,
         };
-        self.session_expected(session.clone(), options);
+        let saved = if process.is_some() {
+            options
+        } else {
+            AgentLaunchOptions::default()
+        };
+        self.session_saved(session.clone(), saved);
         if let Some(read) = read.filter(|read| read.process_group_id.is_some()) {
             let process_group_id = read.process_group_id;
             self.process_read(read);
@@ -316,9 +377,44 @@ mod tests {
     }
 
     #[test]
+    fn manual_resume_does_not_inherit_unsent_snapshot_permissions() {
+        let mut launch = SessionLaunchOptions::default();
+        launch.session_saved(session("a"), options("--yolo"));
+        assert!(!saved(&launch, "a").is_empty());
+        launch.session_reported(session("a"), Some(10));
+        assert_eq!(saved(&launch, "a"), "");
+        launch.process_read(read(10, "-s read-only"));
+        assert_eq!(saved(&launch, "a"), "-s read-only");
+    }
+
+    #[test]
+    fn manual_resume_after_exit_does_not_inherit_unread_permissions() {
+        let mut launch = SessionLaunchOptions::default();
+        launch.session_saved(session("a"), options("--yolo"));
+        launch.resume_sent();
+        launch.process_read(unreadable(10));
+        launch.process_exited(Agent::Codex);
+        assert!(!saved(&launch, "a").is_empty());
+        launch.session_reported(session("a"), Some(11));
+        assert_eq!(saved(&launch, "a"), "");
+    }
+
+    #[test]
+    fn an_unreadable_replacement_cannot_claim_a_pending_resume() {
+        let mut launch = SessionLaunchOptions::default();
+        launch.session_saved(session("a"), options("--yolo"));
+        launch.resume_sent();
+        launch.process_read(unreadable(10));
+        launch.process_read(unreadable(11));
+        assert!(!saved(&launch, "a").is_empty());
+        launch.session_reported(session("a"), Some(11));
+        assert_eq!(saved(&launch, "a"), "");
+    }
+
+    #[test]
     fn a_restored_session_keeps_its_own_options_until_it_is_reported() {
         let mut launch = SessionLaunchOptions::default();
-        launch.session_expected(session("a"), options("-s read-only"));
+        launch.session_saved(session("a"), options("-s read-only"));
         assert_eq!(saved(&launch, "a"), "-s read-only");
         // This may be another codex, started by hand after the resume failed.
         launch.process_read(read(10, "-a never"));
@@ -331,7 +427,8 @@ mod tests {
     fn a_restored_session_keeps_its_options_until_the_process_that_reports_it_is_read() {
         let restored = || {
             let mut launch = SessionLaunchOptions::default();
-            launch.session_expected(session("a"), options("-s read-only"));
+            launch.session_saved(session("a"), options("-s read-only"));
+            launch.resume_sent();
             launch
         };
         for unreadable_first in [false, true] {
@@ -424,7 +521,7 @@ mod tests {
             // Restored and not reported since.
             {
                 let mut before = SessionLaunchOptions::default();
-                before.session_expected(session("a"), options(""));
+                before.session_saved(session("a"), options(""));
                 before
             },
             // Reported while the process in front was not known.
@@ -446,10 +543,10 @@ mod tests {
     }
 
     #[test]
-    fn a_handoff_from_an_older_server_takes_the_options_of_the_running_process_only() {
+    fn a_handoff_from_an_older_server_takes_options_only_from_a_verified_owner() {
         let hand_over = |in_front: Option<AgentProcessRead>| {
             let mut launch = SessionLaunchOptions::default();
-            launch.session_handed_over(session("a"), options(""), None, || in_front);
+            launch.session_handed_over(session("a"), options("--yolo"), None, || in_front);
             launch
         };
         let launch = hand_over(Some(read(10, "-a never")));

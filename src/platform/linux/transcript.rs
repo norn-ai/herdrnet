@@ -201,6 +201,18 @@ fn agy_path(help: &AgyHelp, home: &Path, pid: u32, id: &str) -> Result<PathBuf, 
     Ok(path)
 }
 
+/// Only the main conversation holds this exclusive lock. Checking the lock
+/// directly keeps the handoff independent of running an external help command.
+pub(crate) fn foreground_agy_owner(child: u32, id: &str) -> Option<u32> {
+    if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+        return None;
+    }
+    let home = std::env::home_dir()?.canonicalize().ok()?;
+    let pid = foreground_process_group_id(child)?;
+    locked_agy_path(&home, pid, id)?;
+    Some(pid)
+}
+
 fn locked_agy_path(home: &Path, pid: u32, id: &str) -> Option<PathBuf> {
     let root = home.join(".gemini/antigravity-cli");
     let dir = PathBuf::from(format!("/proc/{pid}"));

@@ -459,15 +459,19 @@ impl App {
         else {
             return;
         };
-        let process_group_id = self
-            .terminal_runtimes
-            .get(terminal_id)
-            .and_then(|runtime| runtime.foreground_process_group_id());
+        let runtime = self.terminal_runtimes.get(terminal_id);
+        let process_group_id = runtime.and_then(|runtime| runtime.foreground_process_group_id());
         let changed = self
             .state
             .terminals
             .get_mut(terminal_id)
             .is_some_and(|terminal| {
+                // A resume can exit between probes. The new shell only receives
+                // user input after the automatic command, so a manual launch
+                // could now be reporting the same session.
+                if runtime.is_some_and(|runtime| runtime.last_user_input_ms().is_some()) {
+                    terminal.launch_options.cancel_pending_resume();
+                }
                 terminal.record_agent_session_process(session, process_group_id)
             });
         if changed {

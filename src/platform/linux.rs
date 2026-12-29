@@ -27,7 +27,9 @@ pub(crate) use super::unix_common::{
 mod config_file_tests;
 
 mod transcript;
-pub(crate) use transcript::{agy_help::AgySamples, journal_resume, owned_transcript, WriterChecks};
+pub(crate) use transcript::{
+    agy_help::AgySamples, foreground_agy_owner, journal_resume, owned_transcript, WriterChecks,
+};
 pub(crate) use transcript::{
     birth as journal_birth, journal_process, resumed_transcript, JournalProcess,
 };

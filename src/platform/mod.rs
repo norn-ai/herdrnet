@@ -892,6 +892,26 @@ pub(crate) fn owned_transcript(
     Err("ownership_unverified")
 }
 
+/// A handoff can use launch permissions only for the main conversation.
+/// Codex also opens transcripts for subagents, so its open file is insufficient.
+pub(crate) fn foreground_session_owner(
+    child: u32,
+    cli: &str,
+    id: &str,
+    checks: &WriterChecks,
+) -> Option<u32> {
+    match cli {
+        "claude" => {
+            let (owner, _, _) = owned_transcript(child, cli, id, checks).ok()?;
+            checks.verify(cli, id, owner).ok()?;
+            Some(owner.pid)
+        }
+        #[cfg(target_os = "linux")]
+        "agy" => linux::foreground_agy_owner(child, id),
+        _ => None,
+    }
+}
+
 // Seed the declaration before the first registration. Never discard known
 // exclusions when an update removes commands or old processes stay alive.
 pub(crate) static AGY_HELP: std::sync::LazyLock<AgyHelp> =

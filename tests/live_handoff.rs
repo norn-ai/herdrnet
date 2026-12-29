@@ -3945,6 +3945,47 @@ fn resumed_agent_keeps_its_launch_options_across_restarts_and_handoff() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn manual_resume_after_a_failed_command_does_not_reuse_bypass() {
+    let _lock = test_lock();
+    let cli = AgentCliFixture::new(&["claude"]);
+    let server = cli.start();
+    let pane = cli.new_pane();
+    cli.type_line(&pane, "claude --dangerously-skip-permissions");
+    cli.wait_for_agent(&pane, "claude", true);
+    cli.report_session(&pane, "claude", "first", 1);
+    cli.stop(server);
+
+    // The restore exits before the first probe. A person then opens the same
+    // conversation in plan mode and stops the server as soon as it reports.
+    fs::write(
+        cli.base.join("bin/claude"),
+        r#"#!/bin/sh
+echo "$*" >> "$HOME/started"
+if [ "$3" = --dangerously-skip-permissions ]; then exit 1; fi
+read -r line
+"#,
+    )
+    .unwrap();
+    let server = cli.start();
+    assert_eq!(
+        cli.started(2, 1),
+        ["--resume first --dangerously-skip-permissions"]
+    );
+    cli.type_line(&pane, "claude --resume first --permission-mode plan");
+    assert_eq!(cli.started(3, 1), ["--resume first --permission-mode plan"]);
+    cli.report_session(&pane, "claude", "first", 2);
+    cli.stop(server);
+    let saved = cli.saved_agent_session();
+    assert_eq!(saved["value"], "first");
+    let options = &saved["launch_options"];
+    assert!(
+        options.is_null() || *options == serde_json::json!(["--permission-mode", "plan"]),
+        "{saved}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_session_is_not_saved_with_the_launch_options_of_the_process_before_it() {
     let _lock = test_lock();
     let cli = AgentCliFixture::new(&["codex"]);

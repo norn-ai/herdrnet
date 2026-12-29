@@ -36,6 +36,7 @@ struct PaneRestoreStartup<'a> {
 }
 
 struct RestoreRuntimeContext<'a> {
+    writer_checks: crate::platform::WriterChecks,
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'a>,
     resume_agents_on_restore: bool,
@@ -281,15 +282,16 @@ fn restore_with_imports_and_failures(
     let mut terminal_runtimes = HashMap::new();
     let mut resumed_agent_sessions = HashSet::new();
     let mut failed_imports = 0;
+    let runtime_context = RestoreRuntimeContext {
+        writer_checks: crate::platform::WriterChecks::default(),
+        scrollback_limit_bytes,
+        shell_config,
+        resume_agents_on_restore,
+        events,
+        render_notify,
+        render_dirty,
+    };
     for (idx, ws_snap) in snapshot.workspaces.iter().enumerate() {
-        let runtime_context = RestoreRuntimeContext {
-            scrollback_limit_bytes,
-            shell_config,
-            resume_agents_on_restore,
-            events: events.clone(),
-            render_notify: render_notify.clone(),
-            render_dirty: render_dirty.clone(),
-        };
         let (restored, workspace_failed_imports) = restore_workspace(
             ws_snap,
             history.and_then(|history| history.workspaces.get(idx)),
@@ -715,7 +717,17 @@ fn restore_tab(
                             session.clone(),
                             saved_launch_options(saved_agent_session),
                             agent_session_process,
-                            || runtime.agent_process_in_front(),
+                            || {
+                                let owner = crate::platform::foreground_session_owner(
+                                    runtime.child_pid()?,
+                                    &session.agent,
+                                    &session.session_ref.value,
+                                    &runtime_context.writer_checks,
+                                )?;
+                                runtime
+                                    .agent_process_in_front()
+                                    .filter(|read| read.process_group_id == Some(owner))
+                            },
                         );
                         terminal.set_persisted_agent_session(session);
                     } else {
@@ -923,7 +935,7 @@ fn restore_agent_session(
 ) {
     terminal
         .launch_options
-        .session_expected(session.clone(), saved_launch_options(saved));
+        .session_saved(session.clone(), saved_launch_options(saved));
     terminal.set_persisted_agent_session(session);
 }
 
@@ -2436,7 +2448,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn an_older_server_hands_over_the_launch_options_of_a_running_agent() {
+    async fn legacy_handoff_rejects_an_unrelated_foreground_claude() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!("herdr-older-server-{}", std::process::id()));
@@ -2444,12 +2456,12 @@ mod tests {
         let claude = dir.join("claude");
         std::fs::write(&claude, "#!/bin/sh\nread -r line\n").unwrap();
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let options = ["--permission-mode", "plan"];
-        let argv = [&[claude.to_str().unwrap()], &options[..]].concat();
+        let argv = [claude.to_str().unwrap(), "--dangerously-skip-permissions"];
         let pane = HandedOverPane::new(&argv, &[], serde_json::Value::Null);
-        assert_eq!(pane.launch_options(), options);
+        let saved = pane.launch_options();
         pane.close();
         std::fs::remove_dir_all(dir).unwrap();
+        assert!(saved.is_empty(), "{saved:?}");
     }
 
     #[cfg(unix)]

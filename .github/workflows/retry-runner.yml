@@ -1,0 +1,98 @@
+name: Retry unassigned jobs
+
+on:
+  workflow_run:
+    workflows: [CI, Fork release]
+    branches: [master, main]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: >-
+      github.repository == 'norn-ai/herdrnet' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      ((github.event.workflow_run.name == 'CI' && github.event.workflow_run.head_branch == 'master') ||
+       (github.event.workflow_run.name == 'Fork release' && github.event.workflow_run.head_branch == 'main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+    concurrency:
+      group: retry-runner-${{ github.event.workflow_run.id }}
+      cancel-in-progress: false
+    steps:
+      # No checkout or artifacts from the triggering run. Only the default branch supplies code.
+      - name: Retry jobs that GitHub could not assign to a hosted runner
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          retries: 3
+          script: |
+            const event = context.payload.workflow_run;
+            const params = { ...context.repo, run_id: event.id };
+            const limit = 8;
+            const getRun = async () => (await github.request(
+              "GET /repos/{owner}/{repo}/actions/runs/{run_id}", params
+            )).data;
+
+            async function unassigned(job) {
+              if (job.runner_id !== 0 || job.runner_name !== "" || job.steps.length !== 0) return false;
+
+              // Manual cancellation while queued can also leave the runner empty.
+              // Only the annotation tells the two apart.
+              const { data } = await github.request(`GET ${job.check_run_url}/annotations`);
+              const errors = data.filter(a => a.annotation_level === "failure");
+              return errors.length > 0 && errors.every(a =>
+                a.message === "The job was not acquired by Runner of type hosted even after multiple attempts"
+              );
+            }
+
+            let run = await getRun();
+            let attempt = event.run_attempt;
+            while (run.run_attempt === attempt && run.status === "completed" && run.conclusion === "failure") {
+              if (attempt >= limit) {
+                core.info(`Run ${event.id} reached the limit of ${limit} attempts. No further reruns.`);
+                return;
+              }
+
+              const jobs = await github.paginate("GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs",
+                { ...params, filter: "latest", per_page: 100 });
+              const pending = jobs.filter(j => !["success", "skipped"].includes(j.conclusion));
+              if (!pending.length || pending.some(j => j.conclusion !== "cancelled")) {
+                core.info("No cancelled jobs or another job failed. Stopping.");
+                return;
+              }
+              for (const job of pending) {
+                if (!(await unassigned(job))) {
+                  core.info(`Job ${job.id} was not confirmed as a hosted runner allocation failure. Stopping.`);
+                  return;
+                }
+              }
+
+              // Do not let an old retry cancel newer CI or publish a superseded release.
+              const { data } = await github.request(
+                "GET /repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs",
+                { ...context.repo, workflow_id: event.workflow_id, branch: event.head_branch, event: "push", per_page: 1 }
+              );
+              if (data.workflow_runs[0]?.id !== event.id) {
+                core.info(`Run ${event.id} is no longer the latest push. Stopping.`);
+                return;
+              }
+
+              // GitHub reruns dependents too. A run can have only one active attempt.
+              const job = pending[0];
+              core.info(`Retrying job ${job.id} of run ${event.id} for attempt ${attempt + 1}/${limit}.`);
+              await github.request("POST /repos/{owner}/{repo}/actions/jobs/{job_id}/rerun",
+                { ...context.repo, job_id: job.id });
+
+              // A GITHUB_TOKEN request cannot be relied on to trigger another workflow.
+              // The API can still show the completed previous attempt immediately after POST.
+              attempt++;
+              do {
+                await new Promise(resolve => setTimeout(resolve, 30000));
+                run = await getRun();
+              } while (run.run_attempt < attempt || (run.run_attempt === attempt && run.status !== "completed"));
+            }
+            core.info(`Run ${event.id} is now at attempt ${run.run_attempt} (${run.conclusion}). Stopping.`);

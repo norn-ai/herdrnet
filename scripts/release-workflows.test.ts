@@ -186,3 +186,126 @@ test("Unix CI reports nextest failures separately from the test steps", () => {
   expect(steps[report].if).toBe("failure() && steps.nextest_reports.outcome == 'success'");
   expect(steps[report].run).toBe("python3 scripts/annotate_nextest.py");
 });
+
+describe("hosted runner retries", () => {
+  // Public jobs and check annotations, reduced to the fields used by the decision.
+  const missed = (id: number) => ({
+    id, conclusion: "cancelled", runner_id: 0, runner_name: "", steps: [],
+    check_run_url: `https://api.github.com/repos/norn-ai/herdrnet/check-runs/${id}`,
+  });
+  const noRunner = "The job was not acquired by Runner of type hosted even after multiple attempts";
+  const ci = { id: 52486149975, workflow_id: 440501177, name: "CI", head_branch: "master", event: "push", run_attempt: 1 };
+  const jobs = [missed(162372535067), { conclusion: "success" }, { conclusion: "success" }, { conclusion: "skipped" }];
+  const failed = { conclusion: "failure", runner_id: 1000000308 };
+  const mixed = [{ conclusion: "success" }, missed(162356809776), failed, { conclusion: "skipped" }];
+
+  test("only push runs on the two release branches can start the privileged job", () => {
+    const retry = load("retry-runner");
+    expect(retry.on).toEqual({
+      workflow_run: { workflows: ["CI", "Fork release"], branches: ["master", "main"], types: ["completed"] },
+    });
+    expect(retry.permissions).toEqual({ actions: "write", checks: "read" });
+    const job = retry.jobs.retry;
+    expect(job["runs-on"]).toBe("ubuntu-latest");
+    expect(job.if).toContain("github.repository == 'norn-ai/herdrnet'");
+    expect(job.if).toContain("github.event.workflow_run.event == 'push'");
+    expect(job.if).toContain("github.event.workflow_run.conclusion == 'failure'");
+    expect(job.if).toContain("github.event.workflow_run.name == 'CI' && github.event.workflow_run.head_branch == 'master'");
+    expect(job.if).toContain("github.event.workflow_run.name == 'Fork release' && github.event.workflow_run.head_branch == 'main'");
+    expect(job.steps).toHaveLength(1);
+    expect(job.steps[0].uses).toMatch(/^actions\/github-script@[a-f0-9]{40}$/);
+    expect(job.concurrency["cancel-in-progress"]).toBe(false);
+  });
+
+  async function simulate(
+    rounds: any[][],
+    { run = ci, conclusion = "failure", reason = noRunner, latest = run.id, repeat = false } = {},
+  ) {
+    const calls: number[] = [];
+    const log: string[] = [];
+    let pollsRemaining = 0;
+    const github = {
+      async paginate(route: string, params: any) {
+        expect(route).toEndWith("/runs/{run_id}/jobs");
+        expect(params.run_id).toBe(run.id);
+        expect(params.filter).toBe("latest");
+        return rounds[repeat ? 0 : calls.length];
+      },
+      async request(route: string, params: any) {
+        if (route.startsWith("POST")) {
+          expect(route).toBe("POST /repos/{owner}/{repo}/actions/jobs/{job_id}/rerun");
+          expect(pollsRemaining).toBe(0);
+          if (calls.length >= 8) throw Error("retry limit exceeded");
+          calls.push(params.job_id);
+          pollsRemaining = 2;
+          return { status: 201 };
+        }
+        if (route.endsWith("/annotations")) {
+          expect(route).toStartWith("GET https://api.github.com/repos/norn-ai/herdrnet/check-runs/");
+          return { data: [{ annotation_level: "failure", message: reason }, { annotation_level: "notice" }] };
+        }
+        if (route.endsWith("/workflows/{workflow_id}/runs")) {
+          expect(params.workflow_id).toBe(run.workflow_id);
+          expect(params.branch).toBe(run.head_branch);
+          expect(params.event).toBe("push");
+          return { data: { workflow_runs: [{ id: latest }] } };
+        }
+        expect(route).toEndWith("/runs/{run_id}");
+        expect(params.run_id).toBe(run.id);
+        if (pollsRemaining === 2) {
+          pollsRemaining--;
+          return { data: { ...run, run_attempt: run.run_attempt + calls.length - 1, status: "completed", conclusion } };
+        }
+        if (pollsRemaining === 1) {
+          pollsRemaining--;
+          return { data: { ...run, run_attempt: run.run_attempt + calls.length, status: "in_progress", conclusion: null } };
+        }
+        return { data: {
+          ...run, run_attempt: run.run_attempt + calls.length, status: "completed",
+          conclusion: repeat || calls.length < rounds.length ? conclusion : "success",
+        } };
+      },
+    };
+    const script = load("retry-runner").jobs.retry.steps[0].with.script;
+    const execute = new Function("github", "context", "core", "setTimeout", `return (async () => { ${script} })()`);
+    await execute(github, { repo: {}, payload: { workflow_run: run } }, { info: (line: string) => log.push(line) },
+      (done: () => void) => done());
+    return { calls, log };
+  }
+
+  test("run 52486149975 retries only its unassigned job and stops on success", async () => {
+    expect((await simulate([jobs])).calls).toEqual([162372535067]);
+  });
+
+  test("a real failure alone or mixed with a missed runner blocks all reruns", async () => {
+    expect((await simulate([[failed]])).calls).toEqual([]);
+    expect((await simulate([mixed], { run: { ...ci, id: 52481464189 } })).calls).toEqual([]);
+    expect((await simulate([jobs, mixed])).calls).toEqual([162372535067]);
+  });
+
+  test("manual cancellation, superseded runs, timeouts and assigned runners are final", async () => {
+    expect((await simulate([jobs], { conclusion: "cancelled" })).calls).toEqual([]);
+    expect((await simulate([jobs], { reason: "The operation was canceled." })).calls).toEqual([]);
+    expect((await simulate([jobs], { latest: ci.id + 1 })).calls).toEqual([]);
+    expect((await simulate([[{ conclusion: "timed_out" }]])).calls).toEqual([]);
+    for (const change of [{ runner_id: 7 }, { runner_name: "assigned" }, { steps: [{}] }]) {
+      expect((await simulate([[{ ...missed(1), ...change }]])).calls).toEqual([]);
+    }
+  });
+
+  test("a release retries missed jobs serially with fresh IDs and leaves its skipped dependent to GitHub", async () => {
+    const run = { ...ci, name: "Fork release", head_branch: "main" };
+    const skipped = { conclusion: "skipped" };
+    const rounds = [[missed(1), missed(2), skipped], [{ conclusion: "success" }, missed(2), skipped], [missed(3)]];
+    expect((await simulate(rounds, { run })).calls).toEqual([1, 2, 3]);
+  });
+
+  test("the initial run counts toward the limit and attempt eight is logged", async () => {
+    const result = await simulate([jobs], { repeat: true });
+    expect(result.calls).toHaveLength(7);
+    expect(result.log.join(" ")).toContain("8");
+    const capped = await simulate([jobs], { run: { ...ci, run_attempt: 8 } });
+    expect(capped.calls).toEqual([]);
+    expect(capped.log.join(" ")).toContain("limit of 8 attempts");
+  });
+});

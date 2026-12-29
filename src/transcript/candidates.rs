@@ -221,7 +221,7 @@ impl Reader {
                     }
                 }
             }
-            self.claude_tool_use(block, at);
+            self.claude_tool_use(block, row["cwd"].as_str(), at);
             return Ok(());
         }
         let text = block["text"].as_str().ok_or("invalid_text")?;

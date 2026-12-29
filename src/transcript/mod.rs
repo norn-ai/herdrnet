@@ -11,6 +11,7 @@ pub(crate) mod features;
 mod settlement;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod takeover;
+mod titles;
 
 pub(crate) fn source_id(cli: &str, session: &str, event: &Value) -> Value {
     // Claude and agy publish a start and an end for the same call. A client

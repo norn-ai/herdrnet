@@ -426,7 +426,7 @@ fn diagnostics_and_public_events_never_copy_untrusted_sibling_fields() {
     let mut msg = message("one", "a", "commentary", "visible");
     msg["payload"]["item"]["reasoning"] = json!("private");
     rows.push(msg);
-    rows.push(item("one",json!({"type":"CommandExecution","id":"call","command":"private","aggregated_output":"private","args":["private"]})));
+    rows.push(item("one",json!({"type":"CommandExecution","id":"call","command":"date","aggregated_output":"private","args":["private"]})));
     let r = replay("codex", &rows);
     assert_eq!(r.events[0]["text"], "visible");
     assert_eq!(r.events[1]["type"], "tool");

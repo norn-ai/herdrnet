@@ -122,7 +122,7 @@ fn parallel_commands_preserve_failure_and_missing_start() {
     ] {
         let mut e = item(
             "one",
-            json!({"type":"CommandExecution","id":id,"status":if code==0{"completed"}else{"failed"},"exit_code":code,"command":"private","aggregated_output":"private"}),
+            json!({"type":"CommandExecution","id":id,"status":if code==0{"completed"}else{"failed"},"exit_code":code,"command":"  cargo\n  test  ","aggregated_output":"private"}),
         );
         e["payload"]["started_at_ms"] = json!(start);
         e["payload"]["completed_at_ms"] = json!(end);
@@ -130,6 +130,7 @@ fn parallel_commands_preserve_failure_and_missing_start() {
     }
     let tools = of(&replay("codex", &rows), "tool");
     assert_eq!(tools.len(), 3);
+    assert_eq!(tools[1]["title"], "cargo test");
     assert_eq!(tools[1]["started_at_ms"], 2);
     assert!(tools[2]["started_at_ms"].is_null());
     assert_eq!(tools[2]["result"], "failed");
@@ -282,7 +283,7 @@ fn replay_observed_record_orders_through_each_reader() {
                     "CommandExecution" => {
                         rows.push(item(
                             "one",
-                            json!({"type":"CommandExecution","id":id,"command":"private"}),
+                            json!({"type":"CommandExecution","id":id,"command":"date","aggregated_output":"private"}),
                         ));
                         tools += 1;
                     }
@@ -1758,7 +1759,7 @@ fn claude_prompt(uuid: &str, source: &str) -> Value {
 }
 fn claude_tool_use(uuid: &str, call: &str) -> Value {
     claude_row(
-        json!({"type":"assistant","uuid":uuid,"apiBlockIndex":0,"message":{"id":format!("m-{uuid}"),"stop_reason":"tool_use","content":[{"type":"tool_use","id":call,"name":"Bash","input":{"command":"private"}}]}}),
+        json!({"type":"assistant","uuid":uuid,"apiBlockIndex":0,"message":{"id":format!("m-{uuid}"),"stop_reason":"tool_use","content":[{"type":"tool_use","id":call,"name":"Bash","input":{"description":"Run  tests","command":"private"}}]}}),
     )
 }
 fn claude_tool_result(uuid: &str, call: &str, is_error: Option<bool>) -> Value {
@@ -1806,6 +1807,7 @@ fn requested_features_publish_the_root_turn_and_tool_calls_before_any_text() {
         assert_eq!(event["inputs"], json!(["input"]));
         assert_eq!(event["id"], "call1");
         assert_eq!(event["name"], "Bash");
+        assert_eq!(event["title"], "Run tests");
         assert_eq!(event["phase"], phase);
     }
     assert_eq!(e[1]["started_at_ms"], 1_767_225_600_123u64);
@@ -1836,6 +1838,69 @@ fn requested_features_publish_the_root_turn_and_tool_calls_before_any_text() {
     }
     assert!(plain.events.is_empty());
     assert!(json!(plain).get("calls").is_none());
+}
+
+#[test]
+fn claude_tool_titles_follow_the_hook_and_exclude_other_inputs() {
+    for (name, input, title) in [
+        (
+            "Read",
+            json!({"file_path":"/project/src/auth.rs"}),
+            Some("src/auth.rs"),
+        ),
+        (
+            "Edit",
+            json!({"path":"/project2/lib.rs"}),
+            Some("/project2/lib.rs"),
+        ),
+        (
+            "Bash",
+            json!({"description":"  ", "command":"echo\n  hello"}),
+            Some("echo hello"),
+        ),
+        (
+            "AskUserQuestion",
+            json!({"questions":[{"question":"Which one?"},{"question":"private"}]}),
+            Some("Which one?"),
+        ),
+        (
+            "mcp__db__get__row",
+            json!({"query":"private"}),
+            Some("db/get__row"),
+        ),
+        ("Other", json!({"message":42, "content":"private"}), None),
+    ] {
+        let mut rows = claude_tool_turn();
+        rows[1]["cwd"] = json!("/project/");
+        let block = &mut rows[1]["message"]["content"][0];
+        block["name"] = json!(name);
+        block["input"] = input;
+        let calls = of(&replay_journal("claude", &rows), "tool");
+        assert_eq!(calls.len(), 2);
+        for event in calls {
+            assert_eq!(
+                event.get("title"),
+                title.map(Value::from).as_ref(),
+                "{name}"
+            );
+            assert!(!event.to_string().contains("private"));
+        }
+    }
+}
+
+#[test]
+fn command_titles_are_bounded_by_characters() {
+    let mut rows = codex();
+    rows.push(item(
+        "one",
+        json!({
+            "type":"CommandExecution", "id":"cmd",
+            "command":format!("{} private", "测".repeat(118)),
+            "aggregated_output":"private"
+        }),
+    ));
+    let tools = of(&replay("codex", &rows), "tool");
+    assert_eq!(tools[0]["title"], format!("{}…", "测".repeat(118)));
 }
 
 #[test]
@@ -1918,6 +1983,7 @@ fn opt_in_events_are_published_once_across_rescans_and_restarts() {
     assert_eq!(restored.events.len(), 1);
     assert_eq!(restored.events[0]["phase"], "end");
     assert_eq!(restored.events[0]["name"], "Bash");
+    assert_eq!(restored.events[0]["title"], "Run tests");
     assert!(json!(restored).get("calls").is_none());
 }
 
@@ -1959,7 +2025,11 @@ fn agy_root_turn_and_positional_tool_results() {
         agy_row(
             1,
             json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"checking","thinking":"private",
-                "tool_calls":[{"name":"run_command","args":"private"},{"name":"read_file","args":"private"},{"name":"view_file","args":"private"}]}),
+            "tool_calls":[
+                {"name":"run_command","args":{"toolSummary":"List  files","CommandLine":"private"}},
+                {"name":"read_file","args":{"Cwd":"/project","File":"/project/a.rs"}},
+                {"name":"view_file","args":"private"}
+            ]}),
         ),
         agy_row(
             2,
@@ -2008,6 +2078,11 @@ fn agy_root_turn_and_positional_tool_results() {
     assert_eq!(e[0]["inputs"], json!(["0"]));
     assert_eq!(e[0]["source_at_ms"], 1_767_225_601_000u64);
     assert_eq!(e[2]["name"], "run_command");
+    for calls in [&e[2..5], &e[5..8]] {
+        assert_eq!(calls[0]["title"], "List files");
+        assert_eq!(calls[1]["title"], "a.rs");
+        assert!(calls[2].get("title").is_none());
+    }
     assert_eq!(e[3]["name"], "read_file");
     assert_eq!(
         [&e[5]["result"], &e[6]["result"], &e[7]["result"]],

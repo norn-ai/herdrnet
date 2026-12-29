@@ -1998,6 +1998,28 @@ fn terminal_commit_withdraws_pending_requests_atomically_across_restart() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn replaying_a_tool_with_a_new_title_matches_its_untitled_receipt() {
+    let (root, mut db, log) = fixture();
+    let key = json!(["file", "claude", "main", "tool", null, "call1", "start"]);
+    let mut event = json!({
+        "type":"tool", "source":"claude", "id":"call1", "name":"Bash", "phase":"start"
+    });
+    let append =
+        |db: &mut Store, event: &Value| db.append(&log, &Fact::new(key.clone(), event.clone()));
+    assert_eq!(append(&mut db, &event), Ok(1));
+    event["title"] = json!("Run tests");
+    assert_eq!(append(&mut db, &event), Ok(1));
+    let page = db.read(&log, "reader", None).unwrap();
+    assert_eq!(page["last_seq"], 1);
+    assert!(page["events"][0]["event"].get("title").is_none());
+
+    event["name"] = json!("Read");
+    assert_eq!(append(&mut db, &event), Err(Failure("source_conflict")));
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
 // A Claude text block waiting for its tool keeps the previous safe checkpoint.
 // A restart reparses the prompt; its turn.started must not be committed twice.
 #[test]
@@ -2029,7 +2051,7 @@ fn stored_features_survive_restart_and_replay_once_from_a_rewound_checkpoint() {
             json!({"type":"assistant","uuid":"text","apiBlockIndex":0,"message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"text","text":"checking"}]}}),
         ),
         claude(
-            json!({"type":"assistant","uuid":"tool","apiBlockIndex":1,"message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"tool_use","id":"call1","name":"Bash","input":{"command":"private"}}]}}),
+            json!({"type":"assistant","uuid":"tool","apiBlockIndex":1,"message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"tool_use","id":"call1","name":"Bash","input":{"description":"Run tests","command":"private"}}]}}),
         ),
         claude(
             json!({"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"call1","content":"private","is_error":false}]}}),

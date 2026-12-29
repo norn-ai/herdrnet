@@ -1,7 +1,7 @@
 //! Opt-in journal events for Claude and agy: the start of a root turn and
 //! tool calls. A reader publishes them only when the journal open named
 //! them, so a client that predates them keeps receiving the same stream.
-//! The events carry identifiers and names only, never tool input or output.
+//! Tool events include a short title when available and omit all other input and output.
 use super::*;
 
 pub(crate) const TURN_STARTED: &str = "turn_started";
@@ -82,6 +82,9 @@ pub(super) struct Calls {
 struct Call {
     id: String,
     name: String,
+    // Result records have no input, so an open call must keep its title across restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
     turn: String,
 }
 
@@ -112,7 +115,7 @@ impl Reader {
     }
 
     // Queue behind text the same record released, which the model wrote first.
-    fn tool_started(&mut self, id: &str, name: &str, at: Option<u64>) {
+    fn tool_started(&mut self, id: &str, name: &str, title: Option<String>, at: Option<u64>) {
         let Some(turn) = self.turn.clone() else {
             return;
         };
@@ -125,11 +128,15 @@ impl Reader {
         self.calls.open.push_back(Call {
             id: id.into(),
             name: name.into(),
+            title: title.clone(),
             turn: turn.clone(),
         });
-        let event = json!({"type":"tool","source":self.cli,"turn_id":turn,"inputs":self.inputs,
+        let mut event = json!({"type":"tool","source":self.cli,"turn_id":turn,"inputs":self.inputs,
             "id":id,"name":name,"phase":"start","offset":self.offset,
             "observed_at_ms":now_unix_ms(),"source_at_ms":at,"started_at_ms":at});
+        if let Some(title) = title {
+            event["title"] = Value::String(title);
+        }
         self.ready.push_back(event);
     }
 
@@ -140,18 +147,21 @@ impl Reader {
         } else {
             Value::Null
         };
-        let event = json!({"type":"tool","source":self.cli,"turn_id":call.turn,"inputs":inputs,
+        let mut event = json!({"type":"tool","source":self.cli,"turn_id":call.turn,"inputs":inputs,
             "id":call.id,"name":call.name,"phase":"end","result":result,"offset":self.offset,
             "observed_at_ms":now_unix_ms(),"source_at_ms":at,"ended_at_ms":at});
+        if let Some(title) = call.title {
+            event["title"] = Value::String(title);
+        }
         self.ready.push_back(event);
     }
 
-    pub(super) fn claude_tool_use(&mut self, block: &Value, at: Option<u64>) {
+    pub(super) fn claude_tool_use(&mut self, block: &Value, cwd: Option<&str>, at: Option<u64>) {
         if !self.wants(self.features.tool_calls) {
             return;
         }
         if let (Some(id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) {
-            self.tool_started(id, name, at);
+            self.tool_started(id, name, titles::claude(name, &block["input"], cwd), at);
         }
     }
 
@@ -216,7 +226,8 @@ impl Reader {
                 .map(|call| call["name"].as_str().filter(|name| !name.is_empty()))
                 .collect();
             for (n, name) in names.into_iter().flatten().enumerate() {
-                self.tool_started(&format!("{step}.{n}"), name, at);
+                let title = titles::agy(&calls[n]["args"]);
+                self.tool_started(&format!("{step}.{n}"), name, title, at);
             }
             return;
         }

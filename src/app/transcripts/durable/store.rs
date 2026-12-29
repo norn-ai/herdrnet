@@ -77,6 +77,18 @@ impl Fact {
         Self { key, event }
     }
 }
+// A rewind can reparse a tool committed before titles were recorded. Compare the
+// entire original body so that any other change still conflicts with the receipt.
+fn matches_untitled_tool(mut event: Value, digest: &[u8]) -> bool {
+    if event["type"] != "tool" || !event["title"].is_string() {
+        return false;
+    }
+    if let Some(fields) = event.as_object_mut() {
+        fields.remove("title");
+    }
+    Sha256::digest(event.to_string().as_bytes()).as_slice() == digest
+}
+
 fn valid(path: &Path, dir: bool) -> Result<()> {
     let m = fs::symlink_metadata(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => Failure("journal_missing"),
@@ -1047,7 +1059,7 @@ impl Store {
                         params![log, key],
                         |r| r.get::<_, bool>(0),
                     )?;
-                if comparable && old != digest {
+                if comparable && old != digest && !matches_untitled_tool(event, &old) {
                     tx.rollback()?;
                     self.conn.execute(
                         "UPDATE streams SET paused='source_conflict' WHERE log=?",

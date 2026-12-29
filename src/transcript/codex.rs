@@ -158,6 +158,9 @@ impl Reader {
         if ty == "CommandExecution" {
             event["type"] = json!("tool");
             event["name"] = json!("CommandExecution");
+            if let Some(title) = item["command"].as_str().and_then(titles::one_line) {
+                event["title"] = Value::String(title);
+            }
             event["phase"] = json!("end");
             event["started_at_ms"] = json!(p["started_at_ms"].as_u64());
             event["ended_at_ms"] = json!(p["completed_at_ms"].as_u64());

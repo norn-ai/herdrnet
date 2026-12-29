@@ -252,7 +252,7 @@ impl Agent {
             _ => {
                 let mut row = message(&self.turn, &id, "commentary", "");
                 row["payload"]["item"] = json!({"type":"CommandExecution","id":id,
-                    "status":"completed","exit_code":0,"command":"private"});
+                    "status":"completed","exit_code":0,"command":"date","aggregated_output":"private"});
                 row
             }
         };

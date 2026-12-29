@@ -2016,6 +2016,38 @@ fn agy_row(step: u64, mut row: Value) -> Value {
 }
 
 #[test]
+fn agy_titles_decode_one_json_string_before_selecting_a_field() {
+    let cases = [
+        (
+            json!({"toolSummary": r#""Check \"alpha\"\n\u03b2""#, "CommandLine": "private"}),
+            r#"Check "alpha" β"#,
+        ),
+        (
+            json!({"toolSummary": r#""\t ""#, "CommandLine": r#""echo \\path""#}),
+            r"echo \path",
+        ),
+        (json!({"Query": r#""\"literal\"""#}), r#""literal""#),
+        (json!({"Query": r#""bad\q""#}), r#""bad\q""#),
+        (json!({"Query": "null"}), "null"),
+        (json!({"Url": "https://example.org"}), "https://example.org"),
+    ];
+    for (args, expected) in cases {
+        assert_eq!(titles::agy(&args).as_deref(), Some(expected), "{args}");
+    }
+}
+
+#[test]
+fn agy_titles_decode_paths_and_cwd_before_relativizing() {
+    for field in ["TargetFile", "File", "AbsolutePath"] {
+        let args = json!({
+            "Cwd": r#""\/work\u0020tree\/""#,
+            field: r#""/work tree/src/\u03b2.rs""#
+        });
+        assert_eq!(titles::agy(&args).as_deref(), Some("src/β.rs"), "{field}");
+    }
+}
+
+#[test]
 fn agy_root_turn_and_positional_tool_results() {
     let rows = vec![
         agy_row(
@@ -2026,7 +2058,7 @@ fn agy_root_turn_and_positional_tool_results() {
             1,
             json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"checking","thinking":"private",
             "tool_calls":[
-                {"name":"run_command","args":{"toolSummary":"List  files","CommandLine":"private"}},
+                {"name":"run_command","args":{"toolSummary":r#""List\n files""#,"CommandLine":"private"}},
                 {"name":"read_file","args":{"Cwd":"/project","File":"/project/a.rs"}},
                 {"name":"view_file","args":"private"}
             ]}),

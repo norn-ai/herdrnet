@@ -1,6 +1,7 @@
 //! Keep the journal's short labels consistent with the integration hooks.
 //! Only the selected label may leave the transcript reader.
 use serde_json::Value;
+use std::borrow::Cow;
 
 const MAX_TITLE_CHARS: usize = 120;
 
@@ -31,16 +32,20 @@ fn display_path<'a>(path: &'a str, cwd: Option<&str>) -> &'a str {
         .unwrap_or(path)
 }
 
-fn first_field(input: &Value, fields: &[&str], cwd: Option<&str>) -> Option<String> {
+fn first_field<'a>(
+    fields: &[&str],
+    cwd: Option<&str>,
+    get: impl Fn(&str) -> Option<Cow<'a, str>>,
+) -> Option<String> {
     for &field in fields {
-        let Some(value) = input[field].as_str().filter(|s| !s.trim().is_empty()) else {
+        let Some(value) = get(field).filter(|s| !s.trim().is_empty()) else {
             continue;
         };
         return one_line(match field {
             "file_path" | "notebook_path" | "path" | "TargetFile" | "File" | "AbsolutePath" => {
-                display_path(value, cwd)
+                display_path(&value, cwd)
             }
-            _ => value,
+            _ => &value,
         });
     }
     None
@@ -54,7 +59,6 @@ pub(super) fn claude(name: &str, input: &Value, cwd: Option<&str>) -> Option<Str
         return one_line(input["questions"][0]["question"].as_str()?);
     }
     first_field(
-        input,
         &[
             "description",
             "command",
@@ -69,12 +73,19 @@ pub(super) fn claude(name: &str, input: &Value, cwd: Option<&str>) -> Option<Str
             "message",
         ],
         cwd,
+        |field| input[field].as_str().map(Cow::Borrowed),
     )
 }
 
 pub(super) fn agy(args: &Value) -> Option<String> {
+    // The transcript encodes individual arguments as JSON strings. Decode once
+    // before checking for blank fields or comparing a path with its working directory.
+    let argument = |field: &str| {
+        let raw = args[field].as_str()?;
+        let decoded = serde_json::from_str::<String>(raw);
+        Some(decoded.map(Cow::Owned).unwrap_or(Cow::Borrowed(raw)))
+    };
     first_field(
-        args,
         &[
             "toolSummary",
             "CommandLine",
@@ -84,6 +95,7 @@ pub(super) fn agy(args: &Value) -> Option<String> {
             "Url",
             "Query",
         ],
-        args["Cwd"].as_str(),
+        argument("Cwd").as_deref(),
+        argument,
     )
 }

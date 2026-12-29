@@ -1999,6 +1999,52 @@ fn terminal_commit_withdraws_pending_requests_atomically_across_restart() {
 }
 
 #[test]
+fn agy_resume_keeps_a_quoted_title_when_the_step_is_repeated() {
+    let mut lab = Lab::new("agy");
+    let features = Features {
+        tool_calls: true,
+        ..Features::default()
+    };
+    lab.lane
+        .request_features(&lab.db, &lab.log, features)
+        .unwrap();
+    let planner = |step: u64, summary: &str| {
+        json!({
+            "type": "PLANNER_RESPONSE",
+            "step_index": step,
+            "source": "MODEL",
+            "status": "DONE",
+            "tool_calls": [{"name": "run_command", "args": {"toolSummary": summary}}]
+        })
+    };
+    // The first stored title includes literal quotes, as it did before argument decoding.
+    let quoted = r#""List files""#;
+    lab.add(&[
+        candidate_rows("agy")[0].clone(),
+        planner(1, &json!(quoted).to_string()),
+    ]);
+    lab.poll(idle(1), false).unwrap();
+    assert_eq!(lab.events()[0]["event"]["title"], quoted);
+
+    lab.resume();
+    assert_eq!(
+        lab.lane.scan.reader.as_ref().unwrap().offset,
+        lab.file.metadata().unwrap().len()
+    );
+    lab.add(&[
+        planner(1, quoted),
+        json!({"type":"GENERIC", "step_index":2, "source":"MODEL", "status":"DONE"}),
+        planner(3, quoted),
+    ]);
+    lab.poll(idle(2), false).unwrap();
+    let events = lab.events();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["event"]["title"], quoted);
+    assert_eq!(events[1]["event"]["title"], quoted);
+    assert_eq!(events[2]["event"]["title"], "List files");
+}
+
+#[test]
 fn replaying_a_tool_with_a_new_title_matches_its_untitled_receipt() {
     let (root, mut db, log) = fixture();
     let key = json!(["file", "claude", "main", "tool", null, "call1", "start"]);

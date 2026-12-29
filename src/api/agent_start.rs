@@ -104,8 +104,9 @@ pub(crate) fn start_agent_in_pane(
     let mut previous_busy_response: Option<Value> = None;
     let mut response = loop {
         if let Some(previous_busy_response) = previous_busy_response.as_ref() {
-            let retry_expired = retry_deadline.is_some_and(|deadline| Instant::now() >= deadline);
-            if retry_expired
+            let retry_expired =
+                || retry_deadline.is_some_and(|deadline| Instant::now() >= deadline);
+            if retry_expired()
                 || pane_terminal_id(api, &pane_request_id, pane_id)? != pinned_terminal_id
                 || !pane_shell_is_initializing(
                     api,
@@ -113,6 +114,9 @@ pub(crate) fn start_agent_in_pane(
                     pane_id,
                     *pane_just_created,
                 )?
+                // Both readiness probes can block. Do not submit another
+                // launch if the retry window expired while they ran.
+                || retry_expired()
             {
                 return Ok(AgentStartEnd::Refused(previous_busy_response.clone()));
             }
@@ -677,6 +681,35 @@ mod tests {
         assert!(response.get("error").is_none(), "{response}");
         assert_eq!(api.count("agent.start"), 2);
         assert_eq!(api.count("workspace.close"), 0);
+    }
+
+    #[test]
+    fn slow_shell_probe_cannot_authorize_a_start_after_the_retry_deadline() {
+        struct SlowProbe(ScriptedApi);
+        impl ApiRequests for SlowProbe {
+            fn send(&mut self, request: &Request) -> std::io::Result<Value> {
+                if matches!(request.method, Method::PaneProcessInfo(_))
+                    && self.0.count("pane.process_info") == 1
+                {
+                    // The last readiness probe started in time but returned too late.
+                    std::thread::sleep(PANE_SHELL_READINESS_RETRY_TIMEOUT);
+                }
+                self.0.send(request)
+            }
+
+            fn poll(&mut self, request: &Request) -> std::io::Result<Value> {
+                self.send(request)
+            }
+        }
+        let mut api = SlowProbe(new_workspace_api(
+            vec![busy_error(), started()],
+            vec![pre_exec_process_info()],
+        ));
+        let response =
+            start_agent_in_new_workspace(&mut api, "req", &new_workspace_params()).unwrap();
+        assert_eq!(api.0.count("agent.start"), 1);
+        assert_eq!(response["error"]["code"], "agent_pane_busy");
+        assert_eq!(api.0.count("workspace.close"), 1);
     }
 
     #[test]

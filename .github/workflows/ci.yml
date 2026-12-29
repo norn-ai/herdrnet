@@ -142,6 +142,13 @@ jobs:
         if: runner.os == 'Linux'
         run: just lint
 
+      - name: Enable nextest reports
+        id: nextest_reports
+        if: runner.os != 'Windows'
+        run: |
+          rm -f target/nextest/ci/junit.xml
+          echo "NEXTEST_PROFILE=ci" >> "$GITHUB_ENV"
+
       - name: Run Linux tests
         if: runner.os == 'Linux'
         run: CARGO_INCREMENTAL=1 just ci-tests 'all()'
@@ -156,6 +163,10 @@ jobs:
           LIBGHOSTTY_VT_SIMD: "false"
           LIBGHOSTTY_VT_OPTIMIZE: ReleaseSafe
         run: CARGO_INCREMENTAL=1 just test-one ghostty
+
+      - name: Annotate nextest failures
+        if: failure() && steps.nextest_reports.outcome == 'success'
+        run: python3 scripts/annotate_nextest.py
 
       - name: Run Windows checks
         if: runner.os == 'Windows'

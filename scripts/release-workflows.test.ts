@@ -169,3 +169,20 @@ test.skipIf(process.platform === "win32")("a release never reuses an existing ta
     expect(fresh.stdout).toContain(`dist/${name}\ndist/${name}.sha256\n`);
   }
 });
+
+test("Unix CI reports nextest failures separately from the test steps", () => {
+  const steps = load("ci").jobs.check.steps;
+  const setup = steps.findIndex((step: any) => step.id === "nextest_reports");
+  const report = steps.findIndex((step: any) => step.name === "Annotate nextest failures");
+  expect(setup).toBeGreaterThanOrEqual(0);
+  expect(steps[setup].if).toBe("runner.os != 'Windows'");
+  expect(steps[setup].run).toContain("NEXTEST_PROFILE=ci");
+  for (const name of ["Run Linux tests", "Run macOS checks", "Check scalar libghostty with runtime safety"]) {
+    const index = steps.findIndex((step: any) => step.name === name);
+    expect(index).toBeGreaterThan(setup);
+    expect(index).toBeLessThan(report);
+    expect(steps[index]["continue-on-error"]).toBeUndefined();
+  }
+  expect(steps[report].if).toBe("failure() && steps.nextest_reports.outcome == 'success'");
+  expect(steps[report].run).toBe("python3 scripts/annotate_nextest.py");
+});

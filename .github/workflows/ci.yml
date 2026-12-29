@@ -49,15 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            kind: unix
-            nextest_filter: all()
-          - os: macos-latest
-            kind: unix
-            nextest_filter: not binary(live_handoff)
-          - os: windows-latest
-            kind: windows
+        os: ${{ fromJSON(github.repository == 'herdrdev/herdr' && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -67,14 +59,14 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        if: matrix.kind == 'unix'
+        if: runner.os != 'Windows'
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
           components: rustfmt,clippy
 
       - name: Install Rust
-        if: matrix.kind == 'windows'
+        if: runner.os == 'Windows'
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
@@ -98,7 +90,7 @@ jobs:
 
       # Zig's C-header cache keys include the compiler installation path.
       - name: Stabilize Zig installation path on Unix
-        if: matrix.kind == 'unix'
+        if: runner.os != 'Windows'
         run: |
           stable_zig="$RUNNER_TEMP/herdr-zig-0.16.0"
           mv "$(dirname "$(command -v zig)")" "$stable_zig"
@@ -106,7 +98,7 @@ jobs:
           echo "ZIG=$stable_zig/zig" >> "$GITHUB_ENV"
 
       - name: Stabilize Zig installation path on Windows
-        if: matrix.kind == 'windows'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $source = Split-Path (Get-Command zig).Source
@@ -132,7 +124,7 @@ jobs:
       # Save before rust-cache's post-step removes incremental state. Cargo still
       # rebuilds workspace targets; only rustc's validated query state is retained.
       - name: Restore Windows incremental compiler state
-        if: matrix.kind == 'windows'
+        if: runner.os == 'Windows'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/debug/incremental
@@ -146,11 +138,11 @@ jobs:
 
       - name: Run Linux tests
         if: runner.os == 'Linux'
-        run: CARGO_INCREMENTAL=1 just ci-tests '${{ matrix.nextest_filter }}'
+        run: CARGO_INCREMENTAL=1 just ci-tests 'all()'
 
       - name: Run macOS checks
         if: runner.os == 'macOS'
-        run: just ci '${{ matrix.nextest_filter }}'
+        run: just ci 'not binary(live_handoff)'
 
       - name: Check scalar libghostty with runtime safety
         if: runner.os == 'Linux'
@@ -160,14 +152,14 @@ jobs:
         run: CARGO_INCREMENTAL=1 just test-one ghostty
 
       - name: Run Windows checks
-        if: matrix.kind == 'windows'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $env:CARGO_INCREMENTAL = "1"
           just check
 
       - name: Smoke ConPTY pane
-        if: matrix.kind == 'windows'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -175,6 +167,7 @@ jobs:
           .\scripts\windows_smoke_conpty_path.ps1 -ExePath $exe -Session "ci-windows-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
 
   windows-conpty-package:
+    if: github.repository == 'herdrdev/herdr'
     name: Windows ConPTY package
     runs-on: windows-2022
     timeout-minutes: 25

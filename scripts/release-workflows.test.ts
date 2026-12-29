@@ -88,3 +88,23 @@ esac
     }
   });
 });
+
+describe("fork validation", () => {
+  const upstream = "github.repository == 'herdrdev/herdr'";
+
+  test("only upstream validates its website tags, installers and Nix packaging", () => {
+    const steps = load("distribution").jobs.validate.steps;
+    expect(steps.find((s: any) => s.run?.includes("versions.mjs check")).if).toBe(upstream);
+    expect(steps.find((s: any) => s.run?.includes("--require-published")).if).toBeUndefined();
+    expect(load("windows-arm64").jobs.installer.if).toBe(upstream);
+    expect(load("nix").jobs["flake-check"].if).toBe(upstream);
+    expect(load("build-artifacts-manual").jobs["build-windows"].if).toContain(upstream);
+  });
+
+  test("the fork checks both Unix platforms and leaves Windows to upstream", () => {
+    const jobs = load("ci").jobs;
+    expect(jobs["windows-conpty-package"].if).toBe(upstream);
+    expect(jobs.check.strategy.matrix.os).toContain(upstream);
+    expect(jobs.check.strategy.matrix.os).toContain('["ubuntu-latest","macos-latest"]');
+  });
+});

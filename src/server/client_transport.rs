@@ -1696,23 +1696,42 @@ mod tests {
         use std::io::Read as _;
 
         let (mut client, mut server, _path) = local_stream_pair("slow-observer");
-        server
-            .set_send_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
+        let timeout = Duration::from_millis(100);
+        server.set_send_timeout(Some(timeout)).unwrap();
         server.set_nonblocking(true).unwrap();
-        let worker = std::thread::spawn(move || {
-            assert!(write_framed_bytes(&mut server, &vec![b'x'; 1024 * 1024]));
-        });
         client
             .set_recv_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        let mut received = 0;
-        let mut buffer = [0; 16 * 1024];
-        while received < 1024 * 1024 {
-            let count = client.read(&mut buffer).unwrap();
-            assert_ne!(count, 0, "observer disconnected while making progress");
-            received += count;
-            std::thread::sleep(Duration::from_millis(5));
+
+        // A small read need not wake a writer polling for POLLOUT. Measure a full
+        // socket buffer so each pause follows enough reads to let the writer advance.
+        let mut capacity = 0;
+        loop {
+            match server.write(&[0; 64 * 1024]) {
+                Ok(0) => panic!("socket closed during setup"),
+                Ok(n) => capacity += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("could not fill socket: {e}"),
+            }
+        }
+        let mut batch = vec![0; capacity];
+        client.read_exact(&mut batch).unwrap();
+
+        const BATCHES: usize = 16;
+        let frame = vec![b'x'; capacity * BATCHES];
+        let worker = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            assert!(write_framed_bytes(&mut server, &frame));
+            assert!(start.elapsed() > timeout, "write must span the timeout");
+        });
+        for i in 0..BATCHES {
+            if i != 0 {
+                std::thread::sleep(timeout / 10);
+            }
+            client
+                .read_exact(&mut batch)
+                .expect("observer disconnected while making progress");
+            assert!(batch.iter().all(|&byte| byte == b'x'));
         }
         worker.join().unwrap();
     }

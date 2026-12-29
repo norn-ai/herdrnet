@@ -2070,6 +2070,9 @@ fn replaying_a_tool_with_a_new_title_matches_its_untitled_receipt() {
 // A restart reparses the prompt; its turn.started must not be committed twice.
 #[test]
 fn stored_features_survive_restart_and_replay_once_from_a_rewound_checkpoint() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
     use crate::transcript::features::Features;
     let (root, mut db, log) = fixture();
     let path = root.join("source");

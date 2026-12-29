@@ -301,6 +301,7 @@ pub(super) fn spawn_herdr_with_config(
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_herdr"));
     cmd.arg("server");
+    cmd.env_remove("HERDR_LOG");
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
     cmd.env("HERDR_SOCKET_PATH", socket_path);
@@ -313,10 +314,12 @@ pub(super) fn spawn_herdr_with_config(
 
     let child = pair.slave.spawn_command(cmd).unwrap();
     register_spawned_herdr_pid(child.process_id());
-    SpawnedHerdr {
+    let server = SpawnedHerdr {
         _master: pair.master,
         child,
-    }
+    };
+    crate::support::wait_for_server_start(runtime_dir);
+    server
 }
 
 pub(super) fn run_cli(socket_path: &Path, args: &[&str]) -> std::process::Output {

@@ -107,6 +107,7 @@ fn spawn_server(
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_herdr"));
     cmd.arg("server");
+    cmd.env_remove("HERDR_LOG");
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
     cmd.env("HERDR_SOCKET_PATH", api_socket_path);
@@ -151,6 +152,7 @@ fn spawn_herdr_auto(
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_herdr"));
     // No subcommand → auto-detect launch.
+    cmd.env_remove("HERDR_LOG");
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
     cmd.env("HERDR_SOCKET_PATH", api_socket_path);
@@ -377,8 +379,7 @@ fn auto_detect_server_running_attaches_directly() {
     // Run `herdr` (no subcommand) — should detect the running server and attach.
     let client = spawn_herdr_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
 
-    // Wait a moment for the client to attach.
-    thread::sleep(Duration::from_millis(500));
+    support::wait_for_server_log(&config_home, "client connected", 1);
 
     // Verify the client is running.
     let client_pid = client.child.process_id().expect("client should have PID");
@@ -516,14 +517,14 @@ fn auto_detect_server_persists_and_reattaches() {
         "API should respond before client exit: {response}"
     );
 
+    support::wait_for_server_log(&config_home, "client connected", 1);
     // Kill the first client.
     let client1_pid = client1.child.process_id().expect("client1 should have PID");
     let _ = client1.child.kill();
     let _ = wait_for_pid_exit(client1_pid, Duration::from_secs(2));
     drop(client1);
 
-    // Wait a moment for the server to process the disconnect.
-    thread::sleep(Duration::from_millis(500));
+    support::wait_for_server_log(&config_home, "client disconnected", 1);
 
     // Verify server is still running after client exit — the API should
     // still respond because the server is a separate daemon process.
@@ -541,7 +542,7 @@ fn auto_detect_server_persists_and_reattaches() {
 
     // Run `herdr` again — should detect the running server and reattach.
     let client2 = spawn_herdr_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
-    thread::sleep(Duration::from_millis(500));
+    support::wait_for_server_log(&config_home, "client connected", 2);
 
     // Verify the new client is running.
     let client2_pid = client2.child.process_id().expect("client2 should have PID");

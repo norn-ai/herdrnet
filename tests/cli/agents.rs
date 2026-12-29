@@ -1052,20 +1052,22 @@ fn killing_the_claude_permission_hook_withdraws_its_request() {
     server.stop();
 }
 
-fn write_delayed_shell_and_fake_pi(
-    base: &Path,
-    shell_delay_seconds: &str,
-) -> (PathBuf, PathBuf, PathBuf) {
+fn write_delayed_shell_and_fake_pi(base: &Path) -> (PathBuf, PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
 
     let bin = base.join("bin");
-    let delayed_shell = bin.join("delayed-shell");
+    let delayed_shell = base.join("sh");
     let fake_pi = bin.join("pi");
     let invocations = base.join("pi-invocations");
     fs::create_dir_all(&bin).unwrap();
     fs::write(
         &delayed_shell,
-        format!("#!/bin/sh\n/bin/sleep {shell_delay_seconds}\nexec /bin/sh\n"),
+        // Keep one foreground child throughout initialization. The shell
+        // must not appear idle between successive sleep processes.
+        r#"#!/bin/sh
+/bin/sh -c 'echo ready > shell-ready; while [ ! -f shell-release ]; do /bin/sleep 0.05; done'
+exec /bin/sh
+"#,
     )
     .unwrap();
     fs::write(
@@ -1088,7 +1090,7 @@ fn agent_start_waits_for_a_new_pane_shell_to_finish_initializing() {
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("herdr.sock");
-    let (bin, delayed_shell, invocations) = write_delayed_shell_and_fake_pi(&base, "0.4");
+    let (bin, delayed_shell, invocations) = write_delayed_shell_and_fake_pi(&base);
     let config = format!(
         "onboarding = false\n[terminal]\ndefault_shell = {:?}\nshell_mode = \"non_login\"\n",
         delayed_shell.to_str().unwrap()
@@ -1101,9 +1103,11 @@ fn agent_start_waits_for_a_new_pane_shell_to_finish_initializing() {
         &config,
     );
     wait_for_socket(&socket_path, Duration::from_secs(5));
+    // Only the target workspace should wait for the first busy response.
+    fs::write(bin.join("shell-release"), "").unwrap();
     let seed = run_cli_json(
         &socket_path,
-        &["workspace", "create", "--cwd", base.to_str().unwrap()],
+        &["workspace", "create", "--cwd", bin.to_str().unwrap()],
     );
     let seed_workspace = seed["result"]["workspace"]["workspace_id"]
         .as_str()
@@ -1124,6 +1128,16 @@ fn agent_start_waits_for_a_new_pane_shell_to_finish_initializing() {
         .unwrap();
     assert!(!created["result"]["root_pane"]["focused"].as_bool().unwrap());
 
+    crate::support::wait_for_file(&base.join("shell-ready"), Duration::from_secs(5));
+    let release = base.join("shell-release");
+    let initializer = thread::spawn(move || {
+        crate::support::wait_for_server_log(
+            &config_home,
+            r#"outcome="error" request_id="cli:agent:start" method="agent.start""#,
+            1,
+        );
+        fs::write(release, "").unwrap();
+    });
     let started = run_cli_json(
         &socket_path,
         &[
@@ -1143,6 +1157,7 @@ fn agent_start_waits_for_a_new_pane_shell_to_finish_initializing() {
         ],
     );
 
+    initializer.join().unwrap();
     assert_eq!(started["result"]["agent"]["terminal_id"], terminal_id);
     assert_eq!(started["result"]["agent"]["pane_id"], pane_id);
     assert_eq!(started["result"]["agent"]["interactive_ready"], true);
@@ -1169,7 +1184,9 @@ fn agent_start_stops_retrying_when_the_pane_shell_stays_busy() {
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("herdr.sock");
-    let (bin, delayed_shell, invocations) = write_delayed_shell_and_fake_pi(&base, "2.3");
+    // The retry window starts after the CLI observes a busy shell. Keep
+    // initialization pending until the first invocation actually returns.
+    let (bin, delayed_shell, invocations) = write_delayed_shell_and_fake_pi(&base);
     let config = format!(
         "onboarding = false\n[terminal]\ndefault_shell = {:?}\nshell_mode = \"non_login\"\n",
         delayed_shell.to_str().unwrap()
@@ -1188,6 +1205,7 @@ fn agent_start_stops_retrying_when_the_pane_shell_stays_busy() {
     );
     let pane_id = created["result"]["root_pane"]["pane_id"].as_str().unwrap();
 
+    crate::support::wait_for_file(&base.join("shell-ready"), Duration::from_secs(5));
     let started_at = Instant::now();
     let unavailable = run_cli(
         &socket_path,
@@ -1210,6 +1228,7 @@ fn agent_start_stops_retrying_when_the_pane_shell_stays_busy() {
     assert!(started_at.elapsed() < Duration::from_secs(4));
     assert!(!invocations.exists());
 
+    fs::write(base.join("shell-release"), "").unwrap();
     let retried = run_cli_json(
         &socket_path,
         &[
@@ -1529,12 +1548,16 @@ fn agent_start_rejects_a_shell_replaced_by_a_foreground_program() {
         .unwrap()
         .to_string();
     let topology = pane_topology_snapshot(&run_cli_json(&socket_path, &["pane", "list"]));
-    assert!(
-        run_cli(&socket_path, &["pane", "run", &pane_id, "exec sleep 5"])
-            .status
-            .success()
+    // Only the replacement process can write this marker, after exec.
+    let ready = base.join("foreground-ready");
+    let program = format!(
+        r#"exec python3 -c 'import pathlib,time; pathlib.Path("{}").touch(); time.sleep(30)'"#,
+        ready.display()
     );
-    thread::sleep(Duration::from_millis(150));
+    assert!(run_cli(&socket_path, &["pane", "run", &pane_id, &program])
+        .status
+        .success());
+    crate::support::wait_for_file(&ready, Duration::from_secs(5));
 
     let started = run_cli(
         &socket_path,

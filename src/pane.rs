@@ -4287,8 +4287,10 @@ mod tests {
         let cwd = private.join("cwd");
         std::fs::create_dir_all(&cwd).expect("create process cwd");
 
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 30"])
+        // Reap the actual sleeper. Killing a shell can leave its child
+        // holding the test runner's output pipes open.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
             .current_dir(&cwd)
             .spawn()
             .expect("spawn process in cwd");

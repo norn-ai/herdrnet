@@ -104,6 +104,36 @@ pub fn wait_for_socket(path: &Path, timeout: Duration) {
     panic!("socket did not appear at {}", path.display());
 }
 
+/// The API listener (including ping) starts before App::new. Wait for the
+/// client listener before starting the first app request's timeout.
+pub fn wait_for_server_start(runtime_dir: &Path) {
+    wait_for_socket(
+        &runtime_dir.join("herdr-client.sock"),
+        Duration::from_secs(10),
+    );
+}
+
+/// A listening socket alone does not show that a client completed its hello.
+pub fn wait_for_server_log(config_home: &Path, event: &str, count: usize) {
+    let dir = if cfg!(debug_assertions) {
+        "herdr-dev"
+    } else {
+        "herdr"
+    };
+    let log = config_home.join(dir).join("herdr-server.log");
+    assert!(
+        wait_until(Duration::from_secs(10), Duration::from_millis(25), || {
+            fs::read_to_string(&log)
+                .unwrap_or_default()
+                .matches(event)
+                .count()
+                >= count
+        }),
+        "missing {event} #{count} in {}",
+        log.display()
+    );
+}
+
 pub fn wait_for_file(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {

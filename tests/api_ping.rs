@@ -63,17 +63,6 @@ fn test_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn wait_for_socket(path: &Path, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if path.exists() && UnixStream::connect(path).is_ok() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    panic!("socket did not appear at {}", path.display());
-}
-
 #[cfg(target_os = "linux")]
 fn wait_for_path(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
@@ -159,10 +148,12 @@ fn spawn_herdr_with_options(
     let child = pair.slave.spawn_command(cmd).unwrap();
     register_spawned_herdr_pid(child.process_id());
 
-    SpawnedHerdr {
+    let server = SpawnedHerdr {
         _master: pair.master,
         child,
-    }
+    };
+    support::wait_for_server_start(runtime_dir);
+    server
 }
 
 struct JsonLineReader {
@@ -299,7 +290,6 @@ fn ping_over_socket_returns_version() {
     let socket_path = runtime_dir.join("herdr.sock");
 
     let child = spawn_herdr(&config_home, &runtime_dir, &socket_path);
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let value = send_request(
         &socket_path,
@@ -324,7 +314,6 @@ fn server_reload_agent_manifests_reports_runtime_override() {
     let socket_path = runtime_dir.join("herdr.sock");
 
     let child = spawn_herdr(&config_home, &runtime_dir, &socket_path);
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let override_dir = config_home.join("herdr-dev").join("agent-detection");
     fs::create_dir_all(&override_dir).unwrap();
@@ -370,7 +359,6 @@ fn shutdown_preserves_session_after_shell_is_signaled() {
     let socket_path = runtime_dir.join("herdr.sock");
 
     let mut child = spawn_herdr_with_shell(&config_home, &runtime_dir, &socket_path, "/bin/sh");
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
         &socket_path,
@@ -442,7 +430,6 @@ fn workspace_list_and_create_round_trip() {
     let socket_path = runtime_dir.join("herdr.sock");
 
     let child = spawn_herdr(&config_home, &runtime_dir, &socket_path);
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let empty = send_request(
         &socket_path,
@@ -575,17 +562,21 @@ fn workspace_list_and_create_round_trip() {
     );
     assert_eq!(send_enter["result"]["type"], "ok");
 
-    std::thread::sleep(Duration::from_millis(300));
-
-    let recent = send_request(
-        &socket_path,
-        &format!(
-            r#"{{"id":"req_11","method":"pane.read","params":{{"pane_id":"{}","source":"recent","lines":50}}}}"#,
-            pane_id
-        ),
+    // Wait for shell output, not just the echoed command line.
+    assert!(
+        support::wait_until(Duration::from_secs(5), Duration::from_millis(25), || {
+            let recent = send_request(
+                &socket_path,
+                &format!(
+                    r#"{{"id":"req_11","method":"pane.read","params":{{"pane_id":"{}","source":"recent","lines":50}}}}"#,
+                    pane_id
+                ),
+            );
+            let recent_text = recent["result"]["read"]["text"].as_str().unwrap();
+            recent_text.lines().any(|line| line.trim() == "gamma")
+        }),
+        "missing shell output"
     );
-    let recent_text = recent["result"]["read"]["text"].as_str().unwrap();
-    assert!(recent_text.contains("beta") || recent_text.contains("gamma"));
 
     for source in ["visible", "detection"] {
         let limited = send_request(
@@ -682,7 +673,6 @@ fn tab_methods_round_trip_over_socket() {
     let socket_path = runtime_dir.join("herdr.sock");
 
     let child = spawn_herdr(&config_home, &runtime_dir, &socket_path);
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
         &socket_path,
@@ -805,7 +795,6 @@ fn pane_info_reports_foreground_cwd_without_changing_pane_cwd() {
     let socket_path = runtime_dir.join("herdr.sock");
 
     let child = spawn_herdr_with_shell(&config_home, &runtime_dir, &socket_path, "/bin/bash");
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
         &socket_path,
@@ -965,7 +954,6 @@ fn new_terminal_cwd_follow_ignores_nonleader_group_member_cwd() {
     let socket_path = runtime_dir.join("herdr.sock");
 
     let child = spawn_herdr_with_shell(&config_home, &runtime_dir, &socket_path, "/bin/bash");
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
         &socket_path,
@@ -1106,7 +1094,6 @@ fn agent_start_targets_existing_pane_over_socket() {
     fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755)).unwrap();
 
     let child = spawn_herdr_with_path(&config_home, &runtime_dir, &socket_path, Some(&bin));
-    wait_for_socket(&socket_path, Duration::from_secs(5));
     let workspace = send_request(
         &socket_path,
         &serde_json::json!({
@@ -1180,7 +1167,6 @@ fn agent_methods_round_trip_over_socket() {
     let socket_path = runtime_dir.join("herdr.sock");
 
     let child = spawn_herdr(&config_home, &runtime_dir, &socket_path);
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
         &socket_path,
@@ -1344,7 +1330,6 @@ fn tab_create_with_no_focus_preserves_active_tab() {
     let socket_path = runtime_dir.join("herdr.sock");
 
     let child = spawn_herdr(&config_home, &runtime_dir, &socket_path);
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
         &socket_path,
@@ -1426,7 +1411,6 @@ fn events_subscribe_streams_workspace_tab_and_agent_events() {
         &socket_path,
         Some(Path::new(&path_override)),
     );
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let mut reader = open_subscription(
         &socket_path,
@@ -1548,7 +1532,6 @@ fn events_subscribe_streams_pane_split_and_close_events() {
     let socket_path = runtime_dir.join("herdr.sock");
 
     let child = spawn_herdr(&config_home, &runtime_dir, &socket_path);
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
         &socket_path,
@@ -1631,7 +1614,6 @@ fn events_subscribe_streams_tab_and_workspace_close_events() {
     let socket_path = runtime_dir.join("herdr.sock");
 
     let child = spawn_herdr(&config_home, &runtime_dir, &socket_path);
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
         &socket_path,
@@ -1734,7 +1716,6 @@ fn pane_report_agent_updates_effective_state() {
         &socket_path,
         Some(Path::new(&path_override)),
     );
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
         &socket_path,
@@ -1932,7 +1913,6 @@ fn pane_report_agent_accepts_unknown_agent_labels() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("herdr.sock");
     let child = spawn_herdr(&config_home, &runtime_dir, &socket_path);
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
         &socket_path,
@@ -2005,7 +1985,6 @@ fn official_release_waits_for_confirmed_process_exit() {
         &socket_path,
         Some(Path::new(&path_override)),
     );
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
         &socket_path,
@@ -2156,7 +2135,6 @@ fn pane_clear_agent_authority_restores_fallback_state() {
         &socket_path,
         Some(Path::new(&path_override)),
     );
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
         &socket_path,
@@ -2281,7 +2259,6 @@ fn events_subscribe_streams_output_and_agent_status_events() {
         &socket_path,
         Some(Path::new(&path_override)),
     );
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
         &socket_path,
@@ -2409,7 +2386,6 @@ fn pane_info_and_subscriptions_expose_done_agent_status() {
         &socket_path,
         Some(Path::new(&path_override)),
     );
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
         &socket_path,
@@ -2532,7 +2508,6 @@ fn metadata_status_subscription_filter_and_ttl_expiry_are_observable() {
     let socket_path = runtime_dir.join("herdr.sock");
 
     let child = spawn_herdr(&config_home, &runtime_dir, &socket_path);
-    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
         &socket_path,

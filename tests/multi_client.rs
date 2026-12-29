@@ -90,6 +90,7 @@ fn spawn_server(config: &Path, runtime: &Path, api: &Path) -> SpawnedHerdr {
         .unwrap();
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_herdr"));
     cmd.arg("server");
+    cmd.env_remove("HERDR_LOG");
     cmd.env("XDG_CONFIG_HOME", config);
     cmd.env("XDG_RUNTIME_DIR", runtime);
     cmd.env("HERDR_SOCKET_PATH", api);
@@ -344,14 +345,14 @@ fn crashed_client_shell_does_not_affect_survivor() {
     wait_for_socket(&clients, Duration::from_secs(10));
     let mut survivor = shell(&clients, 100, 30);
     let crashed = spawn_client(&config, &runtime, &api);
-    // Give the supported client process time to complete its ClientShell hello;
-    // the point of this test is a connected peer dying, not a failed launch.
-    thread::sleep(Duration::from_secs(1));
+    // Both the survivor and the client we kill must have completed hello.
+    support::wait_for_server_log(&config, "client connected", 2);
     let pid = crashed.child.process_id().unwrap();
     unsafe {
         libc::kill(pid as libc::pid_t, libc::SIGKILL);
     }
     drop(crashed);
+    support::wait_for_server_log(&config, "client disconnected", 1);
     let response = api_request(&api, r#"{"id":"ping","method":"ping","params":{}}"#);
     assert!(response.to_string().contains("pong"));
     pane_input(&api, &create_pane(&api, "survivor"), "printf 'survivor\\n'");

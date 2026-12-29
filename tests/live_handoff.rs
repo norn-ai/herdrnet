@@ -245,12 +245,18 @@ fn spawn_server_with_args_and_socket_env(
 
 fn try_request(
     socket_path: &Path,
-    request: serde_json::Value,
+    request: &serde_json::Value,
+    deadline: Option<Instant>,
 ) -> Result<serde_json::Value, RequestError> {
     let mut stream = UnixStream::connect(socket_path).map_err(|err| RequestError {
         retryable: true,
         message: format!("connect {}: {err}", socket_path.display()),
     })?;
+    if let Some(end) = deadline {
+        stream
+            .set_write_timeout(Some(end.saturating_duration_since(Instant::now())))
+            .unwrap();
+    }
     let request_text = request.to_string();
     stream
         .write_all(request_text.as_bytes())
@@ -266,6 +272,11 @@ fn try_request(
         retryable: true,
         message: format!("flush request to {}: {err}", socket_path.display()),
     })?;
+    if let Some(end) = deadline {
+        stream
+            .set_read_timeout(Some(end.saturating_duration_since(Instant::now())))
+            .unwrap();
+    }
     let mut line = String::new();
     BufReader::new(stream)
         .read_line(&mut line)
@@ -292,7 +303,99 @@ fn try_request(
 }
 
 fn request(socket_path: &Path, request: serde_json::Value) -> serde_json::Value {
-    try_request(socket_path, request).unwrap_or_else(|err| panic!("{}", err.message))
+    try_request(socket_path, &request, None).unwrap_or_else(|err| panic!("{}", err.message))
+}
+
+#[cfg(target_os = "linux")]
+fn journal_reply(
+    method: &str,
+    deadline: Instant,
+    mut send: impl FnMut() -> serde_json::Value,
+) -> serde_json::Value {
+    loop {
+        let response = send();
+        // The replacement can serve ping before the predecessor releases the
+        // journal. Only replay explicit retry replies, never a lost response.
+        let retry = response["error"]["message"] == "retry"
+            || (method == "agent.events.info"
+                && response["result"]["info"]["journal"]["error"] == "journal_busy");
+        if !retry {
+            assert!(response.get("result").is_some(), "{method} {response}");
+            return response["result"].clone();
+        }
+        thread::sleep(
+            Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())),
+        );
+        assert!(
+            Instant::now() < deadline,
+            "{method} retry deadline exceeded: {response}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn call_ok(api: &Path, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let body = serde_json::json!({"id":"test","method":method,"params":params});
+    if method == "agent.events" || method.starts_with("agent.events.") {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        return journal_reply(method, deadline, || {
+            try_request(api, &body, Some(deadline)).unwrap_or_else(|err| panic!("{}", err.message))
+        });
+    }
+    let response = request(api, body);
+    assert!(response.get("result").is_some(), "{method} {response}");
+    response["result"].clone()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_requests_retry_only_transient_replies() {
+    use serde_json::json;
+    let mut replies = [
+        json!({"error":{"code":"writer_busy","message":"retry"}}),
+        json!({"error":{"code":"journal_busy","message":"retry"}}),
+        json!({"result":{"stream":{"last_seq":2}}}),
+    ]
+    .into_iter();
+    let result = journal_reply(
+        "agent.events",
+        Instant::now() + Duration::from_secs(5),
+        || replies.next().unwrap(),
+    );
+    assert_eq!(result["stream"]["last_seq"], 2);
+
+    let mut replies = [
+        json!({"result":{"info":{"journal":{"error":"journal_busy"}}}}),
+        json!({"result":{"info":{"journal":{"journal_id":"fixture"}}}}),
+    ]
+    .into_iter();
+    let state = journal_reply(
+        "agent.events.info",
+        Instant::now() + Duration::from_secs(5),
+        || replies.next().unwrap(),
+    );
+    assert_eq!(state["info"]["journal"]["journal_id"], "fixture");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[should_panic(expected = "writer_lock_stalled")]
+fn journal_requests_do_not_retry_stalled_writers() {
+    let mut once =
+        Some(serde_json::json!({"error":{"code":"writer_lock_stalled","message":"unavailable"}}));
+    journal_reply(
+        "agent.events",
+        Instant::now() + Duration::from_secs(5),
+        || once.take().unwrap(),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[should_panic(expected = "retry deadline exceeded")]
+fn journal_retries_share_one_deadline() {
+    let mut once = Some(serde_json::json!({"error":{"code":"writer_busy","message":"retry"}}));
+    journal_reply("agent.events", Instant::now(), || once.take().unwrap());
 }
 
 fn assert_ok(response: serde_json::Value) {
@@ -308,7 +411,8 @@ fn wait_for_api(socket_path: &Path, timeout: Duration) {
     while Instant::now() < deadline {
         match try_request(
             socket_path,
-            serde_json::json!({"id":"test:ping","method":"ping","params":{}}),
+            &serde_json::json!({"id":"test:ping","method":"ping","params":{}}),
+            Some(deadline),
         ) {
             Ok(response) if response.get("result").is_some() => return,
             Ok(response) => panic!("api ping returned non-success response: {response}"),
@@ -1087,7 +1191,6 @@ fn live_handoff_preserves_pane_process_io() {
         "connected client shell should receive live-handoff shutdown"
     );
     drop(spawned);
-    thread::sleep(Duration::from_millis(300));
     wait_for_api(&api_socket, Duration::from_secs(10));
     wait_for_socket(&client_socket, Duration::from_secs(5));
     assert_eq!(unsafe { libc::kill(child_pid as libc::pid_t, 0) }, 0);
@@ -1157,6 +1260,15 @@ fn live_handoff_preserves_pane_process_io() {
 
 #[test]
 fn live_handoff_preserves_keyboard_protocol_for_client_input() {
+    check_keyboard_handoff(r"\x1b[>5u", "1b5b31333b3275");
+}
+
+#[test]
+fn live_handoff_preserves_modify_other_keys_for_client_input() {
+    check_keyboard_handoff(r"\x1b[>4;2m", "1b5b32373b323b31337e");
+}
+
+fn check_keyboard_handoff(mode: &str, expected: &str) {
     let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
@@ -1164,7 +1276,7 @@ fn live_handoff_preserves_keyboard_protocol_for_client_input() {
     let api_socket = runtime_dir.join("herdr.sock");
     let client_socket = runtime_dir.join("herdr-client.sock");
     let script = base.join("read-raw.py");
-    let ready_marker = base.join("keyboard-ready");
+    let _cleanup = Cleanup(&base);
     let received_marker = base.join("keyboard-received");
 
     fs::create_dir_all(&base).unwrap();
@@ -1173,19 +1285,15 @@ fn live_handoff_preserves_keyboard_protocol_for_client_input() {
         format!(
             r#"import os
 import pathlib
-import select
 import sys
 import tty
 
-sys.stdout.buffer.write(b"\x1b[>5u")
-sys.stdout.flush()
-pathlib.Path({ready:?}).write_text("ready")
 tty.setraw(sys.stdin.fileno())
-ready_fds, _, _ = select.select([sys.stdin.fileno()], [], [], 5)
-data = os.read(sys.stdin.fileno(), 32) if ready_fds else b""
+sys.stdout.buffer.write(b"{mode}input-ready")
+sys.stdout.flush()
+data = os.read(sys.stdin.fileno(), 32)
 pathlib.Path({received:?}).write_text(data.hex())
 "#,
-            ready = ready_marker.display().to_string(),
             received = received_marker.display().to_string()
         ),
     )
@@ -1215,7 +1323,9 @@ pathlib.Path({received:?}).write_text(data.hex())
             "params": {"pane_id": pane_id, "text": format!("python3 {}", script.display()), "keys": ["Enter"]}
         }),
     ));
-    support::wait_for_file(&ready_marker, Duration::from_secs(5));
+    // Wait for the terminal to consume the mode sequence before handoff.
+    // Only start the input timeout once the new client sends Shift+Enter.
+    wait_for_output(&api_socket, &pane_id, "input-ready");
 
     assert_ok(request(
         &api_socket,
@@ -1242,113 +1352,12 @@ pathlib.Path({received:?}).write_text(data.hex())
         .expect("client shell should receive restored state before sending input");
     send_client_shell_shift_enter(&mut client_stream, &pane_id).unwrap();
 
-    wait_for_file_contains(&received_marker, "1b5b31333b3275", Duration::from_secs(5));
+    wait_for_file_contains(&received_marker, expected, Duration::from_secs(5));
 
     let _ = request(
         &api_socket,
         serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
     );
-    cleanup_test_base(&base);
-}
-
-#[test]
-fn live_handoff_preserves_modify_other_keys_for_client_input() {
-    let _lock = test_lock();
-    let base = unique_test_dir();
-    let config_home = base.join("config");
-    let runtime_dir = base.join("runtime");
-    let api_socket = runtime_dir.join("herdr.sock");
-    let client_socket = runtime_dir.join("herdr-client.sock");
-    let script = base.join("read-raw.py");
-    let ready_marker = base.join("modify-ready");
-    let received_marker = base.join("modify-received");
-
-    fs::create_dir_all(&base).unwrap();
-    fs::write(
-        &script,
-        format!(
-            r#"import os
-import pathlib
-import select
-import sys
-import tty
-
-sys.stdout.buffer.write(b"\x1b[>4;2m")
-sys.stdout.flush()
-pathlib.Path({ready:?}).write_text("ready")
-tty.setraw(sys.stdin.fileno())
-ready_fds, _, _ = select.select([sys.stdin.fileno()], [], [], 5)
-data = os.read(sys.stdin.fileno(), 32) if ready_fds else b""
-pathlib.Path({received:?}).write_text(data.hex())
-"#,
-            ready = ready_marker.display().to_string(),
-            received = received_marker.display().to_string()
-        ),
-    )
-    .unwrap();
-
-    let spawned = spawn_server(&config_home, &runtime_dir, &api_socket);
-    wait_for_socket(&api_socket, Duration::from_secs(10));
-    register_runtime_dir(&runtime_dir);
-
-    let created = request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:workspace:create",
-            "method": "workspace.create",
-            "params": {"cwd": "/tmp", "focus": true}
-        }),
-    );
-    let pane_id = created["result"]["root_pane"]["pane_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_ok(request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:pane:run",
-            "method": "pane.send_input",
-            "params": {"pane_id": pane_id, "text": format!("python3 {}", script.display()), "keys": ["Enter"]}
-        }),
-    ));
-    support::wait_for_file(&ready_marker, Duration::from_secs(5));
-
-    assert_ok(request(
-        &api_socket,
-        serde_json::json!({"id":"test:handoff","method":"server.live_handoff","params":{}}),
-    ));
-    drop(spawned);
-    wait_for_api(&api_socket, Duration::from_secs(10));
-    wait_for_socket(&client_socket, Duration::from_secs(5));
-
-    let mut client_stream = UnixStream::connect(&client_socket).unwrap();
-    let (server_generation, error) = client_shell_handshake(
-        &mut client_stream,
-        support::CURRENT_ENDPOINT_PROTOCOL_GENERATION,
-        54,
-        23,
-    )
-    .unwrap();
-    assert_eq!(
-        server_generation,
-        support::CURRENT_ENDPOINT_PROTOCOL_GENERATION
-    );
-    assert!(error.is_none(), "client shell handshake failed: {error:?}");
-    wait_for_client_shell_bootstrap(&mut client_stream, Duration::from_secs(5))
-        .expect("client shell should receive restored state before sending input");
-    send_client_shell_shift_enter(&mut client_stream, &pane_id).unwrap();
-
-    wait_for_file_contains(
-        &received_marker,
-        "1b5b32373b323b31337e",
-        Duration::from_secs(5),
-    );
-
-    let _ = request(
-        &api_socket,
-        serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
-    );
-    cleanup_test_base(&base);
 }
 
 #[test]
@@ -2369,7 +2378,7 @@ fn live_handoff_keeps_agent_started_pane_after_agent_exits() {
     fs::write(
         &fake_pi,
         format!(
-            "#!/bin/sh\nexport HERDR_AGENT=pi\necho started > {}\n/bin/sleep 1\necho exited > {}\n",
+            "#!/bin/sh\nexport HERDR_AGENT=pi\necho started > {}\nread -r finish || exit 1\necho exited > {}\n",
             started_marker.display(),
             exited_marker.display()
         ),
@@ -2441,8 +2450,12 @@ fn live_handoff_keeps_agent_started_pane_after_agent_exits() {
     ));
     drop(spawned);
     wait_for_api(&api_socket, Duration::from_secs(10));
+    // Keep the foreground process alive through the handoff, then let it exit.
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({"id":"finish","method":"pane.send_input","params":{"pane_id":pane_id,"text":"finish","keys":["Enter"]}}),
+    ));
     support::wait_for_file(&exited_marker, Duration::from_secs(5));
-    thread::sleep(Duration::from_millis(300));
 
     assert_ok(request(
         &api_socket,
@@ -2489,7 +2502,7 @@ fn live_handoff_keeps_shell_pane_after_foreground_process_exits() {
         .unwrap()
         .to_string();
     let command = format!(
-        "sh -c 'echo started > {}; sleep 1; echo exited > {}'",
+        "sh -c 'echo started > {}; read -r finish && echo exited > {}'",
         started_marker.display(),
         exited_marker.display()
     );
@@ -2509,6 +2522,11 @@ fn live_handoff_keeps_shell_pane_after_foreground_process_exits() {
     ));
     drop(spawned);
     wait_for_api(&api_socket, Duration::from_secs(10));
+    // Keep the foreground process alive through the handoff, then let it exit.
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({"id":"finish","method":"pane.send_input","params":{"pane_id":pane_id,"text":"finish","keys":["Enter"]}}),
+    ));
     support::wait_for_file(&exited_marker, Duration::from_secs(5));
 
     assert_ok(request(
@@ -2901,10 +2919,8 @@ fn check_journal_transfer(delay_release: bool, downgrade: bool, resume: Option<&
     );
 }
 
-#[cfg(target_os = "linux")]
 // After handoff the successor has no SpawnedHerdr guard. Clean up on unwind too.
 struct Cleanup<'a>(&'a Path);
-#[cfg(target_os = "linux")]
 impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
         cleanup_test_base(self.0);
@@ -2945,11 +2961,7 @@ fn run_journal_transfer(base: &Path, delay_release: bool, downgrade: bool, resum
     );
     wait_for_socket(&api, Duration::from_secs(10));
     register_runtime_dir(&runtime);
-    let call = |method: &str, params: serde_json::Value| {
-        let v = request(&api, json!({"id":"proof","method":method,"params":params}));
-        assert!(v.get("error").is_none(), "{method} {v}");
-        v["result"].clone()
-    };
+    let call = |method: &str, params| call_ok(&api, method, params);
     let pane =
         call("workspace.create", json!({"cwd":base,"focus":true}))["root_pane"]["pane_id"].clone();
     let pane_id = pane.as_str().unwrap();
@@ -3034,11 +3046,8 @@ fn run_journal_transfer(base: &Path, delay_release: bool, downgrade: bool, resum
     let wait = |count: u64| {
         let until = Instant::now() + Duration::from_secs(12);
         loop {
-            let v = request(
-                &api,
-                json!({"id":"read","method":"agent.events","params":{"log_id":log,"reader":"a"}}),
-            );
-            let page = &v["result"]["stream"];
+            let v = call("agent.events", json!({"log_id":log,"reader":"a"}));
+            let page = &v["stream"];
             if page["last_seq"] == count {
                 return page.clone();
             }
@@ -3363,13 +3372,7 @@ fn check_degraded_handoff(error: &str, wal: bool) {
     );
     wait_for_api(&api, Duration::from_secs(10));
     register_runtime_dir(&runtime);
-    let info = || {
-        request(
-            &api,
-            json!({"id":"state","method":"agent.events.info","params":{}}),
-        )["result"]["info"]["journal"]
-            .clone()
-    };
+    let info = || call_ok(&api, "agent.events.info", json!({}))["info"]["journal"].clone();
     let probe = request(
         &api,
         json!({"id":"before","method":"agent.events","params":{"log_id":"unknown","reader":"a"}}),
@@ -3478,11 +3481,7 @@ fn cold_claude_restore(interrupted: bool) {
         register_runtime_dir(&runtime);
         server
     };
-    let call = |method: &str, params: serde_json::Value| {
-        let v = request(&api, json!({"id":"proof","method":method,"params":params}));
-        assert!(v.get("error").is_none(), "{method} {v}");
-        v["result"].clone()
-    };
+    let call = |method: &str, params| call_ok(&api, method, params);
     let finish = |mut server: SpawnedHerdr| {
         let deadline = Instant::now() + Duration::from_secs(10);
         while server.child.try_wait().unwrap().is_none() {
@@ -4039,11 +4038,7 @@ fn live_handoff_from_a_marking_server_keeps_a_claude_turn_publishing_once() {
     );
     wait_for_socket(&api, Duration::from_secs(10));
     register_runtime_dir(&runtime);
-    let call = |method: &str, params: serde_json::Value| {
-        let v = request(&api, json!({"id":"proof","method":method,"params":params}));
-        assert!(v.get("error").is_none(), "{method} {v}");
-        v["result"].clone()
-    };
+    let call = |method: &str, params| call_ok(&api, method, params);
     let pane = call("workspace.create", json!({"cwd":base,"focus":true}))["root_pane"]["pane_id"]
         .as_str()
         .unwrap()
@@ -4264,11 +4259,7 @@ fn official_requests(mode: &str) {
         );
         wait_for_socket(&api, Duration::from_secs(10));
         register_runtime_dir(&runtime);
-        let call = |method: &str, params: serde_json::Value| {
-            let v = request(&api, json!({"id":"test","method":method,"params":params}));
-            assert!(v.get("error").is_none(), "{method} {v}");
-            v["result"].clone()
-        };
+        let call = |method: &str, params| call_ok(&api, method, params);
         let pane = call("workspace.create", json!({"cwd":base,"focus":true}))["root_pane"]
             ["pane_id"]
             .clone();

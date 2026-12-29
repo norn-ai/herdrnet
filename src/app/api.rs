@@ -18,6 +18,7 @@ mod worktrees;
 
 use super::{api_helpers::pane_agent_status, App, Mode, OverlayPaneState, ToastKind};
 use crate::events::AppEvent;
+use crate::layout::PaneId;
 pub(super) use agent_requests::AgentRequestWaiter;
 
 const API_NOTIFICATION_RATE_LIMIT: Duration = Duration::from_secs(1);
@@ -28,6 +29,40 @@ const WINDOWS_POWERSHELL_AGENT_EXIT_RESPAWN_GRACE: Duration = Duration::from_sec
 enum RuntimeExitAction {
     RespawnShell,
     ClosePane,
+}
+
+/// The agent session that `event` reports for a pane, if it is of an agent whose
+/// launch options are kept.
+fn reported_agent_session(
+    event: &AppEvent,
+) -> Option<(PaneId, crate::agent_resume::PersistedAgentSession)> {
+    let (AppEvent::HookStateReported {
+        pane_id,
+        source,
+        agent_label,
+        session_ref: Some(session_ref),
+        ..
+    }
+    | AppEvent::AgentSessionReported {
+        pane_id,
+        source,
+        agent_label,
+        session_ref: Some(session_ref),
+        ..
+    }) = event
+    else {
+        return None;
+    };
+    crate::detect::parse_agent_label(agent_label)
+        .is_some_and(crate::agent_launch_options::AgentLaunchOptions::supports)
+        .then(|| {
+            let session = crate::agent_resume::PersistedAgentSession {
+                source: source.clone(),
+                agent: agent_label.clone(),
+                session_ref: session_ref.clone(),
+            };
+            (*pane_id, session)
+        })
 }
 
 impl App {
@@ -346,8 +381,12 @@ impl App {
                 None
             };
         let terminal_cwd_reported = matches!(ev, AppEvent::TerminalCwdReported { .. });
+        let reported_session = reported_agent_session(&ev);
         let previous_toast = self.state.toast.clone();
         let mut pane_updates = self.state.handle_app_event(ev);
+        if let Some((pane_id, session)) = reported_session {
+            self.record_agent_session_process(pane_id, session);
+        }
         if update_ready.is_some() {
             self.state.latest_release_notes = crate::release_notes::load_latest();
         }
@@ -403,6 +442,37 @@ impl App {
         self.shutdown_detached_terminal_runtimes();
         pane_updates.extend(worktree_restore_updates);
         pane_updates
+    }
+
+    /// Records which process was in front of the pane when `session` was
+    /// reported. The report does not say who sent it.
+    fn record_agent_session_process(
+        &mut self,
+        pane_id: PaneId,
+        session: crate::agent_resume::PersistedAgentSession,
+    ) {
+        let Some(terminal_id) = self
+            .state
+            .workspaces
+            .iter()
+            .find_map(|ws| ws.terminal_id(pane_id))
+        else {
+            return;
+        };
+        let process_group_id = self
+            .terminal_runtimes
+            .get(terminal_id)
+            .and_then(|runtime| runtime.foreground_process_group_id());
+        let changed = self
+            .state
+            .terminals
+            .get_mut(terminal_id)
+            .is_some_and(|terminal| {
+                terminal.record_agent_session_process(session, process_group_id)
+            });
+        if changed {
+            self.state.mark_session_dirty();
+        }
     }
 
     fn reset_agent_detection_for_agents(&self, agents: &[crate::detect::Agent]) {

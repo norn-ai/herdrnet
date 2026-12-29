@@ -441,6 +441,47 @@ fn normalized_process_name(process: &crate::platform::ForegroundProcess) -> Stri
     effective.to_string()
 }
 
+/// The arguments `agent` was started with, taken from `argv`, the command line
+/// of its process: what follows the agent's executable, or its script when a
+/// shell or runtime runs it. `None` when the process is not the agent itself but
+/// something that runs it, such as a sandbox.
+///
+/// A script counts only right behind its runtime. Options in between can mean
+/// that the runtime runs inline code: `sh -xc claude --model` starts `claude`
+/// without arguments.
+///
+/// `declared` says that the environment of the process names `agent` (see
+/// `HERDR_AGENT`), as a wrapper sets it before it replaces itself with an agent
+/// installed under another name.
+pub(crate) fn agent_args(agent: Agent, argv: &[String], declared: bool) -> Option<&[String]> {
+    let is_agent =
+        |token: &str| agent_name_from_path_token(token).as_deref() == Some(agent_label(agent));
+    let executable = argv.first()?;
+    if is_agent(executable) || (declared && is_renamed_executable(agent, executable)) {
+        return Some(&argv[1..]);
+    }
+    let runtime = normalized_agent_lookup_name(path_basename(executable));
+    let script = argv.get(1)?;
+    (is_script_runtime(&runtime) && is_agent(script)).then(|| &argv[2..])
+}
+
+fn is_script_runtime(name: &str) -> bool {
+    matches!(name, "node" | "bun" | "sh" | "bash" | "zsh" | "fish") || is_python_runtime(name)
+}
+
+/// Whether `executable` is named after `agent` with a suffix that marks a
+/// version or a renamed original, such as `agy-1.6.4` or `codex.upstream`.
+fn is_renamed_executable(agent: Agent, executable: &str) -> bool {
+    path_basename(executable)
+        .strip_prefix(interactive_agent_executable(agent))
+        .is_some_and(|suffix| {
+            suffix.starts_with('.')
+                || suffix
+                    .strip_prefix('-')
+                    .is_some_and(|version| version.starts_with(|ch: char| ch.is_ascii_digit()))
+        })
+}
+
 fn wrapped_agent_name_from_runtime_argv(runtime: &str, argv: Option<&[String]>) -> Option<String> {
     let argv = argv?;
     let runtime_name = normalized_agent_lookup_name(path_basename(runtime));
@@ -1965,5 +2006,74 @@ mod tests {
         let tpgid: i32 = fields[5].parse().expect("tpgid should be a number");
         // In CI/test environments without a terminal, tpgid is typically -1
         let _ = tpgid;
+    }
+
+    #[test]
+    fn agent_args_follow_the_executable_or_its_script() {
+        let args = |agent, argv: &[&str], declared| {
+            let argv: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
+            agent_args(agent, &argv, declared).map(<[String]>::to_vec)
+        };
+        for argv in [
+            &["claude", "--model", "x"][..],
+            &["/opt/bin/claude", "--model", "x"],
+            &["/bin/sh", "/opt/bin/claude", "--model", "x"],
+            &["node", "/opt/bin/claude.js", "--model", "x"],
+        ] {
+            assert_eq!(
+                args(Agent::Claude, argv, false).as_deref(),
+                Some(&["--model".to_string(), "x".to_string()][..]),
+                "{argv:?}"
+            );
+        }
+        assert_eq!(args(Agent::Claude, &["claude"], false), Some(Vec::new()));
+        assert_eq!(args(Agent::Claude, &[], false), None);
+    }
+
+    #[test]
+    fn agent_args_are_unknown_when_something_else_runs_the_agent() {
+        for declared in [false, true] {
+            for argv in [
+                &["fence", "claude", "--model", "x"][..],
+                &["sudo", "claude"],
+                &["bash", "start.sh", "claude"],
+                &["bash", "-c", "claude --model x"],
+                &["codex", "--model", "x"],
+                &["claude-sandbox", "--model", "x"],
+            ] {
+                let argv: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
+                assert_eq!(agent_args(Agent::Claude, &argv, declared), None, "{argv:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn agent_args_are_unknown_when_the_runtime_has_options() {
+        // Behind such an option may stand inline code and its `$0` instead of a
+        // script and its arguments.
+        for argv in [
+            &["sh", "-xc", "claude", "--model"][..],
+            &["sh", "-c", "claude", "--model"],
+            &["bash", "+x", "/opt/bin/claude", "--model"],
+            &["bash", "--", "/opt/bin/claude", "--model"],
+            &["node", "--no-warnings", "/opt/bin/claude.js", "--model"],
+            &["node", "-pe", "claude", "--model"],
+            &["python3", "-Ic", "claude", "--model"],
+        ] {
+            let argv: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
+            assert_eq!(agent_args(Agent::Claude, &argv, true), None, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn agent_args_accept_a_renamed_executable_that_declares_its_agent() {
+        for name in ["/opt/bin/agy.real-1.6.4", "/opt/bin/agy-1.6.4"] {
+            let argv = [name.to_string(), "--sandbox".to_string()];
+            assert_eq!(
+                agent_args(Agent::Antigravity, &argv, true),
+                Some(&argv[1..])
+            );
+            assert_eq!(agent_args(Agent::Antigravity, &argv, false), None);
+        }
     }
 }

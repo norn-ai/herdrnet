@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use super::{terminal_targets::TerminalTargetError, App};
+use crate::agent_launch_options::AgentLaunchOptions;
 use crate::api::schema::AgentStartParams;
 
 const DEFAULT_AGENT_START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -229,7 +230,8 @@ impl App {
             return Err(AgentStartError::InputFailed(err.to_string()));
         }
         if let Some(session) = persisted_agent_session {
-            terminal.set_managed_agent_launch_session(session);
+            let options = AgentLaunchOptions::from_args(kind, &argv[1..]);
+            terminal.set_managed_agent_launch_session(session, options);
         }
         self.state.mark_session_dirty();
         self.schedule_session_save();

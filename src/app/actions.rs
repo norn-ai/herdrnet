@@ -1607,6 +1607,17 @@ impl AppState {
                 })
                 .into_iter()
                 .collect(),
+            AppEvent::AgentLaunchOptionsRead { pane_id, process } => {
+                let terminal = self
+                    .workspaces
+                    .iter()
+                    .find_map(|ws| ws.terminal_id(pane_id))
+                    .and_then(|terminal_id| self.terminals.get_mut(terminal_id));
+                if terminal.is_some_and(|terminal| terminal.record_agent_process(process)) {
+                    self.mark_session_dirty();
+                }
+                Vec::new()
+            }
             AppEvent::StateChanged {
                 pane_id,
                 agent,
@@ -3415,6 +3426,37 @@ mod tests {
 
         let pane = state.workspaces[1].panes.get(&bg_pane_id).unwrap();
         assert!(pane.seen);
+    }
+
+    #[test]
+    fn changed_launch_options_reach_the_next_save() {
+        let mut state = app_with_workspaces(&["one"]);
+        let pane_id = state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = state.workspaces[0].terminal_id(pane_id).unwrap().clone();
+        let session = crate::agent_resume::PersistedAgentSession {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("main").unwrap(),
+        };
+        let terminal = state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_persisted_agent_session(session.clone());
+        terminal.record_agent_session_process(session, Some(10));
+        let options = crate::agent_launch_options::AgentLaunchOptions::from_args(
+            Agent::Claude,
+            &["--dangerously-skip-permissions".to_string()],
+        );
+        for changed in [true, false] {
+            state.session_dirty = false;
+            state.handle_app_event(AppEvent::AgentLaunchOptionsRead {
+                pane_id,
+                process: crate::terminal::launch_options::AgentProcessRead {
+                    agent: Agent::Claude,
+                    process_group_id: Some(10),
+                    options: Some(options.clone()),
+                },
+            });
+            assert_eq!(state.session_dirty, changed);
+        }
     }
 
     fn assert_completion_guard_sequence(

@@ -113,6 +113,16 @@ Herdr 只会恢复那些通过当前官方 Herdr 集成上报了原生会话引�
 
 不受支持、缺失、无效、重复或过期的会话引用,会在保存的窗格目录中作为普通 shell 恢复。
 
+Claude Code、Codex 和 Antigravity CLI 会按启动时的权限模式和进程模式恢复。Herdr 从运行中的智能体的命令行读取这些选项,不保存命令行里的其他内容:
+
+| 智能体 | 保留的选项 |
+| --- | --- |
+| Claude Code | `--permission-mode`, `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions` |
+| Codex | `--dangerously-bypass-approvals-and-sandbox`, `--dangerously-bypass-hook-trust`, `--ask-for-approval`, `--sandbox`, `-c approval_policy=...`, `-c sandbox_mode=...`, `--no-daemon` |
+| Antigravity CLI | `--dangerously-skip-permissions`, `--mode`, `--sandbox`, `--no-server` |
+
+在智能体界面里临时切换的模式不会保存。如果启动时带有 Herdr 不认识的选项、以其他方式限制智能体或改变其配置的选项(例如 `claude --tools`、`claude --settings`),或者是通过沙箱之类的其他程序启动的,Herdr 不保留权限选项,智能体以默认模式恢复。
+
 如果某个窗格适用智能体原生会话恢复,Herdr 会对该窗格恢复智能体会话,而不是回放保存的窗格历史。
 
 ## 实时交接

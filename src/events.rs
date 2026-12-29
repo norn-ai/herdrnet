@@ -68,6 +68,12 @@ pub enum AppEvent {
         agent: Agent,
         observed_at: Instant,
     },
+    /// The launch options of the agent process in front of a pane were read, or
+    /// could not be. Follows `AgentProcessDetected` for a new process.
+    AgentLaunchOptionsRead {
+        pane_id: PaneId,
+        process: crate::terminal::launch_options::AgentProcessRead,
+    },
     /// Fallback detector state changed in a pane.
     StateChanged {
         pane_id: PaneId,

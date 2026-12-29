@@ -3,6 +3,7 @@ pub mod agent_requests;
 pub mod agent_tool_calls;
 mod history_read;
 mod id;
+pub mod launch_options;
 mod runtime;
 mod runtime_registry;
 pub mod state;

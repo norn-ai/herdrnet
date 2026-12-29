@@ -18,11 +18,13 @@ use tokio::sync::{mpsc, Notify};
 use tracing::debug;
 use tracing::{error, info, warn};
 
+use crate::agent_launch_options::AgentLaunchOptions;
 use crate::detect::{Agent, AgentState};
 use crate::events::AppEvent;
 use crate::layout::PaneId;
 use crate::pty::actor::{PtyIoActor, PtyIoActorConfig, PtyIoActorHandle, PtyReadResult};
 use crate::render_signal::RenderSignal;
+use crate::terminal::launch_options::AgentProcessRead;
 
 mod agent_detection;
 mod cursor;
@@ -288,6 +290,40 @@ async fn publish_agent_process_detected_event(
             pane = pane_id.raw(),
             err = %e,
             "failed to deliver AgentProcessDetected event"
+        );
+    }
+}
+
+/// Publishes what a probe that led to `action` read from the agent process,
+/// unless that is what was `published` last.
+async fn publish_agent_launch_options(
+    state_events: &mpsc::Sender<AppEvent>,
+    pane_id: PaneId,
+    published: &mut Option<AgentProcessRead>,
+    action: ForegroundShellAgentAction,
+    read: Option<AgentProcessRead>,
+) {
+    if action == ForegroundShellAgentAction::ReportProcessExit {
+        // What was published is dropped with the process whose exit is reported
+        // now, and so would be what was read from another one meanwhile.
+        *published = None;
+        return;
+    }
+    let Some(process) = read.filter(|read| AgentLaunchOptions::supports(read.agent)) else {
+        return;
+    };
+    if published.as_ref() == Some(&process) {
+        return;
+    }
+    *published = Some(process.clone());
+    if let Err(e) = state_events
+        .send(AppEvent::AgentLaunchOptionsRead { pane_id, process })
+        .await
+    {
+        warn!(
+            pane = pane_id.raw(),
+            err = %e,
+            "failed to deliver AgentLaunchOptionsRead event"
         );
     }
 }
@@ -649,14 +685,8 @@ struct ProcessProbeResult {
     foreground_is_pane_shell: bool,
     agent: Option<Agent>,
     process_name: Option<String>,
-}
-
-fn agent_hint_for_foreground_job_members(
-    job: &crate::platform::ForegroundJob,
-    read_hint: impl Fn(u32) -> Option<Agent>,
-) -> Option<Agent> {
-    read_hint(job.process_group_id)
-        .or_else(|| agent_hint_for_non_leader_foreground_job_members(job, read_hint))
+    /// The launch options of `agent`, or `None` when its arguments cannot be read.
+    launch_options: Option<AgentLaunchOptions>,
 }
 
 fn agent_hint_for_non_leader_foreground_job_members(
@@ -688,13 +718,38 @@ fn process_probe_result(
     pid: u32,
     agent: Agent,
     process_name: String,
+    leader_hint: Option<Agent>,
 ) -> ProcessProbeResult {
     ProcessProbeResult {
         process_group_id: Some(job.process_group_id),
         foreground_is_pane_shell: job.processes.iter().any(|process| process.pid == pid),
         agent: Some(agent),
         process_name: Some(process_name),
+        launch_options: agent_launch_options(job, agent, leader_hint),
     }
+}
+
+/// The launch options of `agent`, read from the process that leads its job.
+/// That process may instead run the agent, as a sandbox does. Then the options
+/// of the agent do not tell what it was allowed, and none are kept. `None` when
+/// the arguments of the process cannot be read.
+fn agent_launch_options(
+    job: &crate::platform::ForegroundJob,
+    agent: Agent,
+    leader_hint: Option<Agent>,
+) -> Option<AgentLaunchOptions> {
+    let Some(leader) = job
+        .processes
+        .iter()
+        .find(|process| process.pid == job.process_group_id)
+    else {
+        return Some(AgentLaunchOptions::default());
+    };
+    let argv = leader.argv.as_deref().filter(|argv| !argv.is_empty())?;
+    let args = crate::detect::agent_args(agent, argv, leader_hint == Some(agent));
+    Some(args.map_or_else(AgentLaunchOptions::default, |args| {
+        AgentLaunchOptions::from_args(agent, args)
+    }))
 }
 
 fn hinted_process_probe_result(
@@ -702,12 +757,15 @@ fn hinted_process_probe_result(
     pid: u32,
     read_hint: impl Fn(u32) -> Option<Agent>,
 ) -> Option<ProcessProbeResult> {
-    let agent = agent_hint_for_foreground_job_members(job, read_hint)?;
+    let leader_hint = read_hint(job.process_group_id);
+    let agent =
+        leader_hint.or_else(|| agent_hint_for_non_leader_foreground_job_members(job, read_hint))?;
     Some(process_probe_result(
         job,
         pid,
         agent,
         crate::detect::agent_label(agent).to_string(),
+        leader_hint,
     ))
 }
 
@@ -723,7 +781,7 @@ fn probe_foreground_process_from_jobs(
             return hinted;
         }
         if let Some((agent, process_name)) = crate::detect::identify_agent_in_job(job) {
-            return process_probe_result(job, pid, agent, process_name);
+            return process_probe_result(job, pid, agent, process_name, None);
         }
     }
 
@@ -735,10 +793,11 @@ fn probe_foreground_process_from_jobs(
                 pid,
                 agent,
                 crate::detect::agent_label(agent).to_string(),
+                Some(agent),
             );
         }
         if let Some((agent, process_name)) = identify_process_group_leader_in_job(job) {
-            return process_probe_result(job, pid, agent, process_name);
+            return process_probe_result(job, pid, agent, process_name, None);
         }
         if let Some(agent) = agent_hint_for_non_leader_foreground_job_members(job, read_hint) {
             return process_probe_result(
@@ -746,6 +805,7 @@ fn probe_foreground_process_from_jobs(
                 pid,
                 agent,
                 crate::detect::agent_label(agent).to_string(),
+                None,
             );
         }
 
@@ -754,6 +814,9 @@ fn probe_foreground_process_from_jobs(
             process_group_id: Some(job.process_group_id),
             foreground_is_pane_shell: job.processes.iter().any(|process| process.pid == pid),
             agent: identified.as_ref().map(|(agent, _)| *agent),
+            launch_options: identified
+                .as_ref()
+                .and_then(|(agent, _)| agent_launch_options(job, *agent, None)),
             process_name: identified.map(|(_, process_name)| process_name),
         };
     }
@@ -763,6 +826,7 @@ fn probe_foreground_process_from_jobs(
         foreground_is_pane_shell: false,
         agent: None,
         process_name: None,
+        launch_options: None,
     }
 }
 
@@ -816,6 +880,7 @@ fn spawn_basic_detection_task(
         let mut last_screen_scan_detection_content_seq = None;
         let mut agent_startup_grace_until = None;
         let mut pending_idle = PendingIdleConfirmation::default();
+        let mut published_launch_options = None;
 
         loop {
             let sleep_duration = if pending_idle.active() {
@@ -847,6 +912,7 @@ fn spawn_basic_detection_task(
                     last_screen_scan_detection_content_seq = None;
                     agent_startup_grace_until = None;
                     pending_idle.clear();
+                    published_launch_options = None;
                 }
             }
 
@@ -969,6 +1035,18 @@ fn spawn_basic_detection_task(
                         }
                     }
                 }
+                publish_agent_launch_options(
+                    &state_events,
+                    pane_id,
+                    &mut published_launch_options,
+                    foreground_action,
+                    new_agent.map(|agent| AgentProcessRead {
+                        agent,
+                        process_group_id,
+                        options: probe.launch_options,
+                    }),
+                )
+                .await;
             }
 
             let process_exited = pending_foreground_shell_clear
@@ -2170,6 +2248,7 @@ impl PaneRuntime {
             conversation_epoch: None,
             wait_for_redraw: false,
             agy_proof: None,
+            agent_session_process: None,
         }
     }
 
@@ -2385,6 +2464,7 @@ impl PaneRuntime {
             conversation_epoch: _,
             wait_for_redraw,
             agy_proof: _,
+            agent_session_process: _,
         } = state;
         let pane_id = PaneId::from_raw(pane_id);
         use std::os::fd::FromRawFd;
@@ -2750,6 +2830,7 @@ impl PaneRuntime {
                 let mut last_screen_scan_detection_content_seq = None;
                 let mut agent_startup_grace_until = None;
                 let mut pending_idle = PendingIdleConfirmation::default();
+                let mut published_launch_options = None;
 
                 tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -2790,6 +2871,7 @@ impl PaneRuntime {
                             last_screen_scan_detection_content_seq = None;
                             agent_startup_grace_until = None;
                             pending_idle.clear();
+                            published_launch_options = None;
                         }
                     }
 
@@ -2972,6 +3054,18 @@ impl PaneRuntime {
                                 }
                                 agent_changed = true;
                             }
+                            publish_agent_launch_options(
+                                &state_events,
+                                pane_id,
+                                &mut published_launch_options,
+                                foreground_action,
+                                new_agent.map(|agent| AgentProcessRead {
+                                    agent,
+                                    process_group_id,
+                                    options: probe.launch_options,
+                                }),
+                            )
+                            .await;
                         }
                     }
 
@@ -3700,6 +3794,22 @@ impl PaneRuntime {
     pub fn child_pid(&self) -> Option<u32> {
         let pid = self.child_pid.load(Ordering::Acquire);
         (pid > 0).then_some(pid)
+    }
+
+    /// The process group in front of the pane, as the detection task sees it.
+    pub fn foreground_process_group_id(&self) -> Option<u32> {
+        self.child_pid()
+            .and_then(crate::detect::foreground_process_group_id)
+    }
+
+    /// The agent process that is in front of the pane now.
+    pub fn agent_process_in_front(&self) -> Option<AgentProcessRead> {
+        let probe = probe_foreground_process(self.child_pid()?, self.foreground_process_group_id());
+        Some(AgentProcessRead {
+            agent: probe.agent?,
+            process_group_id: probe.process_group_id,
+            options: probe.launch_options,
+        })
     }
 
     pub fn follow_cwd(&self) -> Option<std::path::PathBuf> {
@@ -5445,9 +5555,8 @@ mod tests {
         };
 
         assert_eq!(
-            agent_hint_for_foreground_job_members(&job, |pid| {
-                (pid == 42).then_some(Agent::Claude)
-            }),
+            hinted_process_probe_result(&job, 1, |pid| (pid == 42).then_some(Agent::Claude))
+                .and_then(|probe| probe.agent),
             Some(Agent::Claude)
         );
     }
@@ -5463,9 +5572,8 @@ mod tests {
         };
 
         assert_eq!(
-            agent_hint_for_foreground_job_members(&job, |pid| {
-                (pid == 100).then_some(Agent::Codex)
-            }),
+            hinted_process_probe_result(&job, 1, |pid| (pid == 100).then_some(Agent::Codex))
+                .and_then(|probe| probe.agent),
             Some(Agent::Codex)
         );
     }
@@ -5550,6 +5658,122 @@ mod tests {
 
         assert_eq!(result.agent, Some(Agent::Claude));
         assert_eq!(result.process_name.as_deref(), Some("claude"));
+    }
+
+    fn foreground_process_with_argv(pid: u32, argv: &[&str]) -> crate::platform::ForegroundProcess {
+        crate::platform::ForegroundProcess {
+            argv0: argv.first().map(|arg| arg.to_string()),
+            argv: Some(argv.iter().map(|arg| arg.to_string()).collect()),
+            cmdline: Some(argv.join(" ")),
+            ..foreground_process(pid, argv[0].rsplit('/').next().unwrap())
+        }
+    }
+
+    #[test]
+    fn probe_reads_the_launch_options_of_the_agent_that_leads_the_job() {
+        let bypass = "--dangerously-skip-permissions";
+        let shell = ["/bin/sh", "/opt/bin/claude", bypass];
+        let sandbox = ["fence", "claude", bypass];
+        let renamed = ["/opt/bin/claude.real", bypass];
+        let options = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            Some(AgentLaunchOptions::from_args(Agent::Claude, &args))
+        };
+        type Case<'a> = (&'a [&'a str], Option<u32>, Option<AgentLaunchOptions>);
+        let cases: [Case; 7] = [
+            (&["claude", bypass], None, options(&[bypass])),
+            (&["claude", bypass], Some(99), options(&[bypass])),
+            (&shell, None, options(&[bypass])),
+            (&["claude"], None, options(&[])),
+            // What the sandbox allows is not known, so its agent's options are
+            // no measure of what the agent may do.
+            (&sandbox, None, options(&[])),
+            (&renamed, Some(99), options(&[bypass])),
+            // The environment of a child says nothing about the leader.
+            (&renamed, Some(100), options(&[])),
+        ];
+        for (leader, hinted, expected) in cases {
+            let job = crate::platform::ForegroundJob {
+                process_group_id: 99,
+                processes: vec![
+                    foreground_process_with_argv(99, leader),
+                    foreground_process_with_argv(100, &["claude", bypass]),
+                ],
+            };
+            for leader_only in [false, true] {
+                let leader_job = leader_only.then(|| crate::platform::ForegroundJob {
+                    process_group_id: 99,
+                    processes: vec![job.processes[0].clone()],
+                });
+                let probe = probe_foreground_process_from_jobs(
+                    42,
+                    Some(99),
+                    leader_job,
+                    || Some(job.clone()),
+                    |pid| (Some(pid) == hinted).then_some(Agent::Claude),
+                );
+                assert_eq!(probe.agent, Some(Agent::Claude), "{leader:?}");
+                assert_eq!(probe.launch_options, expected, "{leader:?} {hinted:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn launch_options_are_published_once_for_each_read() {
+        use ForegroundShellAgentAction::{ObserveProbe, ReportProcessExit};
+
+        let (events, mut received) = mpsc::channel(8);
+        let mut published = None;
+        let read = |agent, group, options: Option<&str>| {
+            Some(AgentProcessRead {
+                agent,
+                process_group_id: Some(group),
+                options: options
+                    .map(|options| AgentLaunchOptions::from_args(agent, &[options.to_string()])),
+            })
+        };
+        let bypass = read(Agent::Claude, 10, Some("--dangerously-skip-permissions"));
+        let unreadable = read(Agent::Claude, 10, None);
+        let next = read(Agent::Claude, 11, Some("--dangerously-skip-permissions"));
+        for (action, read, expected) in [
+            (ObserveProbe, &bypass, &bypass),
+            (ObserveProbe, &bypass, &None),
+            (ObserveProbe, &None, &None),
+            (ObserveProbe, &bypass, &None),
+            (ObserveProbe, &unreadable, &unreadable),
+            (ObserveProbe, &bypass, &bypass),
+            (ReportProcessExit, &next, &None),
+            (ObserveProbe, &next, &next),
+            // The same process can come back after its exit was reported.
+            (ReportProcessExit, &None, &None),
+            (ObserveProbe, &next, &next),
+            (ObserveProbe, &read(Agent::Pi, 12, None), &None),
+        ] {
+            publish_agent_launch_options(
+                &events,
+                PaneId::from_raw(1),
+                &mut published,
+                action,
+                read.clone(),
+            )
+            .await;
+            let event = match received.try_recv() {
+                Ok(AppEvent::AgentLaunchOptionsRead { process, .. }) => Some(process),
+                _ => None,
+            };
+            assert_eq!(&event, expected, "{action:?} {read:?}");
+        }
+    }
+
+    #[test]
+    fn probe_reports_unreadable_arguments_as_unknown() {
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 99,
+            processes: vec![foreground_process(99, "claude")],
+        };
+        let probe = probe_foreground_process_from_jobs(42, Some(99), Some(job), || None, |_| None);
+        assert_eq!(probe.agent, Some(Agent::Claude));
+        assert_eq!(probe.launch_options, None);
     }
 
     fn process_probe_input() -> ProcessProbeInput {

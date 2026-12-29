@@ -694,16 +694,19 @@ fn process_allows_remote_memory_read(state: char, comm: &str, running_inside_wsl
 }
 
 fn process_argv(pid: u32) -> Option<Vec<String>> {
-    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    let parts: Vec<String> = bytes
-        .split(|&b| b == 0)
-        .filter(|part| !part.is_empty())
+    argv_from_cmdline(&std::fs::read(format!("/proc/{pid}/cmdline")).ok()?)
+}
+
+/// Splits a `cmdline` into its arguments. Empty ones are kept, because without
+/// them the argument after an option would pass for the option's value. Those at
+/// the end are not: a process that rewrites its title pads it with NUL bytes.
+fn argv_from_cmdline(bytes: &[u8]) -> Option<Vec<String>> {
+    let end = bytes.iter().rposition(|&byte| byte != 0)?;
+    let argv = bytes[..=end]
+        .split(|&byte| byte == 0)
         .map(|part| String::from_utf8_lossy(part).into_owned())
         .collect();
-    (!parts.is_empty()).then_some(parts)
+    Some(argv)
 }
 
 /// Get the current working directory of a process.
@@ -1662,6 +1665,19 @@ mod tests {
         assert_eq!(job.processes[0].name, "codex");
         assert_eq!(job.processes[0].argv, None);
         assert_eq!(job.processes[1].argv, Some(vec!["process-201".to_string()]));
+    }
+
+    #[test]
+    fn argv_keeps_empty_arguments_but_not_the_padding_of_a_rewritten_title() {
+        let argv = |bytes: &[u8]| argv_from_cmdline(bytes);
+        assert_eq!(
+            argv(b"cli\0--text\0\0--name\0x\0").unwrap(),
+            ["cli", "--text", "", "--name", "x"]
+        );
+        assert_eq!(argv(b"title\0\0\0\0").unwrap(), ["title"]);
+        assert_eq!(argv(b"title").unwrap(), ["title"]);
+        assert_eq!(argv(b""), None);
+        assert_eq!(argv(b"\0\0"), None);
     }
 
     #[test]

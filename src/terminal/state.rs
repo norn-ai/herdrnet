@@ -11,6 +11,7 @@ use crate::detect::{Agent, AgentState};
 use crate::terminal::agent_replies::{AgentReplies, AgentReplyReport};
 use crate::terminal::agent_requests::{AgentRequest, AgentRequestReport, AgentRequests};
 use crate::terminal::agent_tool_calls::{AgentToolCallReport, AgentToolCalls};
+use crate::terminal::launch_options::{AgentProcessRead, SessionLaunchOptions};
 use crate::terminal::TerminalId;
 
 #[path = "metadata.rs"]
@@ -187,6 +188,7 @@ pub struct TerminalState {
     pub agent_metadata: HashMap<String, AgentMetadata>,
     pub metadata_tokens: crate::metadata_tokens::MetadataTokens,
     pub persisted_agent_session: Option<crate::agent_resume::PersistedAgentSession>,
+    pub(crate) launch_options: SessionLaunchOptions,
     pub terminal_title: Option<String>,
     pub manual_label: Option<String>,
     pub agent_name: Option<String>,
@@ -241,6 +243,7 @@ impl TerminalState {
             agent_metadata: HashMap::new(),
             metadata_tokens: crate::metadata_tokens::MetadataTokens::default(),
             persisted_agent_session: None,
+            launch_options: SessionLaunchOptions::default(),
             terminal_title: None,
             manual_label: None,
             agent_name: None,
@@ -473,6 +476,9 @@ impl TerminalState {
         }
         self.detected_agent = agent;
         if let Some(agent) = agent {
+            if process_exited {
+                self.launch_options.process_exited(agent);
+            }
             let agent_label = crate::detect::agent_label(agent);
             self.reconcile_agent_name_owner(agent_label, None);
         }
@@ -1367,22 +1373,12 @@ impl TerminalState {
         crate::agent_resume::AgentSessionRefKind,
         String,
     )> {
-        if let Some(authority) = self.hook_authority.as_ref() {
-            if let Some(session_ref) = authority.session_ref.as_ref() {
-                return Some((
-                    authority.source.clone(),
-                    authority.agent_label.clone(),
-                    session_ref.kind,
-                    session_ref.value.clone(),
-                ));
-            }
-        }
-        self.persisted_agent_session.as_ref().map(|session| {
+        self.agent_session_to_resume().map(|session| {
             (
-                session.source.clone(),
-                session.agent.clone(),
+                session.source,
+                session.agent,
                 session.session_ref.kind,
-                session.session_ref.value.clone(),
+                session.session_ref.value,
             )
         })
     }
@@ -1500,10 +1496,56 @@ impl TerminalState {
         self.persisted_agent_session = Some(session);
     }
 
+    /// The session to resume after a restart.
+    pub fn agent_session_to_resume(&self) -> Option<crate::agent_resume::PersistedAgentSession> {
+        let reported = self.hook_authority.as_ref().and_then(|authority| {
+            Some(crate::agent_resume::PersistedAgentSession {
+                source: authority.source.clone(),
+                agent: authority.agent_label.clone(),
+                session_ref: authority.session_ref.clone()?,
+            })
+        });
+        reported.or_else(|| self.persisted_agent_session.clone())
+    }
+
+    /// Records what was read from the agent process in front. Returns whether
+    /// the session to resume has other launch options now.
+    pub fn record_agent_process(&mut self, read: AgentProcessRead) -> bool {
+        self.update_launch_options(|launch_options| launch_options.process_read(read))
+    }
+
+    /// Records that `session` was reported while `process_group_id` was in
+    /// front, unless the terminal did not accept the report. Returns whether the
+    /// session to resume has other launch options now.
+    pub fn record_agent_session_process(
+        &mut self,
+        session: crate::agent_resume::PersistedAgentSession,
+        process_group_id: Option<u32>,
+    ) -> bool {
+        self.agent_session_to_resume().as_ref() == Some(&session)
+            && self.update_launch_options(|launch_options| {
+                launch_options.session_reported(session, process_group_id);
+            })
+    }
+
+    fn update_launch_options(&mut self, update: impl FnOnce(&mut SessionLaunchOptions)) -> bool {
+        let Some(session) = self.agent_session_to_resume() else {
+            update(&mut self.launch_options);
+            return false;
+        };
+        let before = self.launch_options.of_session(&session);
+        update(&mut self.launch_options);
+        self.launch_options.of_session(&session) != before
+    }
+
+    /// `session` was just started with `options`.
     pub fn set_managed_agent_launch_session(
         &mut self,
         session: crate::agent_resume::PersistedAgentSession,
+        options: crate::agent_launch_options::AgentLaunchOptions,
     ) {
+        self.launch_options
+            .session_expected(session.clone(), options);
         self.persisted_agent_session = Some(session.clone());
         self.managed_agent_launch_session = Some(session);
     }
@@ -2280,6 +2322,7 @@ impl TerminalState {
         self.pending_background_work = None;
         self.hook_authority = None;
         self.persisted_agent_session = None;
+        self.launch_options = SessionLaunchOptions::default();
         self.agent_metadata.clear();
         self.metadata_report_agents.clear();
         self.suppressed_full_lifecycle_hook_reports.clear();
@@ -3462,11 +3505,14 @@ mod tests {
             Duration::from_millis(10),
             Duration::from_millis(20),
         );
-        timed_out.set_managed_agent_launch_session(crate::agent_resume::PersistedAgentSession {
-            source: "herdr:codex".into(),
-            agent: "codex".into(),
-            session_ref: crate::agent_resume::AgentSessionRef::id("codex-session").unwrap(),
-        });
+        timed_out.set_managed_agent_launch_session(
+            crate::agent_resume::PersistedAgentSession {
+                source: "herdr:codex".into(),
+                agent: "codex".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::id("codex-session").unwrap(),
+            },
+            Default::default(),
+        );
         assert!(timed_out.reconcile_managed_agent_at(now + Duration::from_millis(20), false));
         assert_eq!(timed_out.agent_name, None);
         assert_eq!(timed_out.managed_agent_kind(), None);
@@ -7334,5 +7380,153 @@ mod tests {
             terminal.hook_authority.as_ref().unwrap().source,
             "custom:pi"
         );
+    }
+
+    fn claude_session(id: &str) -> crate::agent_resume::PersistedAgentSession {
+        crate::agent_resume::PersistedAgentSession {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id(id).unwrap(),
+        }
+    }
+
+    /// Reports session `id` of the claude in `process_group_id`.
+    fn report_claude(
+        terminal: &mut TerminalState,
+        id: &str,
+        seq: u64,
+        start_source: &str,
+        process_group_id: u32,
+    ) {
+        terminal.set_agent_session_ref_for_session_start(
+            "herdr:claude".into(),
+            "claude".into(),
+            crate::agent_resume::AgentSessionRef::id(id),
+            Some(seq),
+            Some(start_source.into()),
+        );
+        terminal.record_agent_session_process(claude_session(id), Some(process_group_id));
+    }
+
+    fn claude_process(process_group_id: u32, args: &str) -> AgentProcessRead {
+        AgentProcessRead {
+            agent: Agent::Claude,
+            process_group_id: Some(process_group_id),
+            options: Some(claude_options(args)),
+        }
+    }
+
+    fn claude_options(args: &str) -> crate::agent_launch_options::AgentLaunchOptions {
+        let args: Vec<String> = args.split_whitespace().map(str::to_string).collect();
+        crate::agent_launch_options::AgentLaunchOptions::from_args(Agent::Claude, &args)
+    }
+
+    /// The session to resume and its launch options.
+    fn resumed(terminal: &TerminalState) -> Option<(String, String)> {
+        let session = terminal.agent_session_to_resume()?;
+        let options = terminal.launch_options.of_session(&session);
+        Some((session.session_ref.value, options.to_args().join(" ")))
+    }
+
+    fn running_claude() -> TerminalState {
+        let mut terminal = test_terminal();
+        terminal.set_detected_agent_process_at(Agent::Claude, Instant::now());
+        assert!(!terminal.record_agent_process(claude_process(10, "--permission-mode plan")));
+        report_claude(&mut terminal, "first", 1, "startup", 10);
+        assert_eq!(
+            resumed(&terminal),
+            Some(("first".into(), "--permission-mode plan".into()))
+        );
+        terminal
+    }
+
+    #[test]
+    fn launch_options_stay_when_the_process_changes_its_session() {
+        for start_source in ["clear", "compact", "resume"] {
+            let mut terminal = running_claude();
+            report_claude(&mut terminal, "second", 2, start_source, 10);
+            assert_eq!(
+                resumed(&terminal),
+                Some(("second".into(), "--permission-mode plan".into())),
+                "{start_source}"
+            );
+        }
+    }
+
+    #[test]
+    fn launch_options_follow_the_process_that_reports_the_session() {
+        let mut terminal = running_claude();
+        report_claude(&mut terminal, "second", 2, "resume", 11);
+        assert_eq!(resumed(&terminal), Some(("second".into(), "".into())));
+        assert!(terminal.record_agent_process(claude_process(11, "--permission-mode auto")));
+        assert_eq!(
+            resumed(&terminal),
+            Some(("second".into(), "--permission-mode auto".into()))
+        );
+    }
+
+    #[test]
+    fn a_session_report_that_is_not_accepted_changes_no_launch_options() {
+        // A claude that was started by hand after the resume failed cannot take
+        // the place of the session that is still to be resumed.
+        let mut terminal = test_terminal();
+        terminal.set_persisted_agent_session(claude_session("first"));
+        terminal.launch_options.session_expected(
+            claude_session("first"),
+            claude_options("--permission-mode plan"),
+        );
+        terminal.set_detected_agent_process_at(Agent::Claude, Instant::now());
+        terminal.record_agent_process(claude_process(10, "--dangerously-skip-permissions"));
+        report_claude(&mut terminal, "second", 1, "startup", 10);
+        assert_eq!(
+            resumed(&terminal),
+            Some(("first".into(), "--permission-mode plan".into()))
+        );
+    }
+
+    #[test]
+    fn launch_options_leave_with_the_process() {
+        type Leave = fn(&mut TerminalState);
+        let leave: [(&str, Leave); 2] = [
+            ("exit", |terminal| {
+                terminal.set_detected_state_with_visible_blocker(
+                    Some(Agent::Claude),
+                    AgentState::Idle,
+                    false,
+                    false,
+                    true,
+                );
+            }),
+            ("respawned shell", |terminal| {
+                terminal.clear_agent_runtime_identity_after_respawn();
+            }),
+        ];
+        for (name, leave) in leave {
+            let mut terminal = running_claude();
+            leave(&mut terminal);
+            assert_eq!(resumed(&terminal), None, "{name}");
+            // The system can use a process group ID again.
+            terminal.set_detected_agent_process_at(Agent::Claude, Instant::now());
+            report_claude(&mut terminal, "second", 2, "startup", 10);
+            assert_eq!(
+                resumed(&terminal),
+                Some(("second".into(), "".into())),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_named_at_launch_has_the_options_of_that_launch() {
+        let mut terminal = running_claude();
+        terminal.set_managed_agent_launch_session(
+            claude_session("named"),
+            claude_options("--permission-mode auto"),
+        );
+        let launched = Some(("named".into(), "--permission-mode auto".into()));
+        assert_eq!(resumed(&terminal), launched);
+        // The launch failed, and another claude is started by hand.
+        terminal.record_agent_process(claude_process(11, "--dangerously-skip-permissions"));
+        assert_eq!(resumed(&terminal), launched);
     }
 }

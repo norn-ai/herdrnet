@@ -6,6 +6,7 @@ use ratatui::layout::Direction;
 use tokio::sync::{mpsc, Notify};
 use tracing::{error, warn};
 
+use crate::agent_launch_options::AgentLaunchOptions;
 use crate::detect::AgentState;
 use crate::events::AppEvent;
 use crate::layout::{Node, PaneId, TileLayout};
@@ -467,7 +468,7 @@ fn unavailable_restored_terminal(
         terminal.manual_label = pane.label.clone();
         terminal.launch_argv = pane.launch_argv.clone();
         if let Some(session) = restored_terminal_agent_session(pane.agent_session.as_ref(), false) {
-            terminal.set_persisted_agent_session(session);
+            restore_agent_session(&mut terminal, session, pane.agent_session.as_ref());
         }
         match (
             pane.agent_name.as_ref(),
@@ -584,6 +585,12 @@ fn restore_tab(
             .as_ref()
             .and_then(|r| r.state.conversation_epoch);
         #[cfg(unix)]
+        let agent_session_process = imported_runtime
+            .as_ref()
+            .and_then(|r| r.state.agent_session_process);
+        #[cfg(not(unix))]
+        let agent_session_process = None;
+        #[cfg(unix)]
         let imported_terminal = imported_runtime
             .as_ref()
             .and_then(|r| r.state.terminal_id.clone());
@@ -605,7 +612,7 @@ fn restore_tab(
                 terminal.set_manual_label(label);
             }
             if let Some(session) = restored_agent_session {
-                terminal.set_persisted_agent_session(session);
+                restore_agent_session(&mut terminal, session, saved_agent_session);
             }
             match (saved_agent_name, saved_managed_agent) {
                 (Some(agent_name), Some(agent)) => {
@@ -703,7 +710,17 @@ fn restore_tab(
                     terminal.set_manual_label(label);
                 }
                 if let Some(session) = restored_agent_session {
-                    terminal.set_persisted_agent_session(session);
+                    if was_imported {
+                        terminal.launch_options.session_handed_over(
+                            session.clone(),
+                            saved_launch_options(saved_agent_session),
+                            agent_session_process,
+                            || runtime.agent_process_in_front(),
+                        );
+                        terminal.set_persisted_agent_session(session);
+                    } else {
+                        restore_agent_session(&mut terminal, session, saved_agent_session);
+                    }
                 }
                 match (saved_agent_name, saved_managed_agent) {
                     (Some(agent_name), Some(agent)) if was_imported => {
@@ -881,7 +898,33 @@ fn restore_plan_for_snapshot(
         return None;
     }
     let persisted = persisted_agent_session_from_snapshot(session)?;
-    crate::agent_resume::plan(&session.source, &session.agent, &persisted.session_ref)
+    let plan = crate::agent_resume::plan(&session.source, &session.agent, &persisted.session_ref)?;
+    Some(plan.with_launch_options(&saved_launch_options(Some(session))))
+}
+
+fn saved_launch_options(session: Option<&PaneAgentSessionSnapshot>) -> AgentLaunchOptions {
+    session
+        .and_then(|session| {
+            let agent = crate::detect::parse_agent_label(&session.agent)?;
+            Some(AgentLaunchOptions::from_args(
+                agent,
+                &session.launch_options,
+            ))
+        })
+        .unwrap_or_default()
+}
+
+/// Gives `terminal` the session that was saved in `saved`, to be resumed now or
+/// after a later restart.
+fn restore_agent_session(
+    terminal: &mut TerminalState,
+    session: crate::agent_resume::PersistedAgentSession,
+    saved: Option<&PaneAgentSessionSnapshot>,
+) {
+    terminal
+        .launch_options
+        .session_expected(session.clone(), saved_launch_options(saved));
+    terminal.set_persisted_agent_session(session);
 }
 
 fn persisted_agent_session_from_snapshot(
@@ -1109,6 +1152,7 @@ mod tests {
             agent: "pi".into(),
             kind: crate::agent_resume::AgentSessionRefKind::Path,
             value: pi_session_path.clone(),
+            launch_options: Vec::new(),
         };
 
         assert!(restore_plan_for_snapshot(&session, false).is_none());
@@ -1122,6 +1166,7 @@ mod tests {
             agent: "claude".into(),
             kind: crate::agent_resume::AgentSessionRefKind::Path,
             value: test_session_path("claude-session"),
+            launch_options: Vec::new(),
         };
         assert!(restore_plan_for_snapshot(&unsupported_path, true).is_none());
     }
@@ -1134,6 +1179,7 @@ mod tests {
             agent: "pi".into(),
             kind: crate::agent_resume::AgentSessionRefKind::Path,
             value: pi_session_path.clone(),
+            launch_options: Vec::new(),
         };
         let mut resumed = HashSet::new();
 
@@ -1156,6 +1202,7 @@ mod tests {
             agent: "pi".into(),
             kind: crate::agent_resume::AgentSessionRefKind::Path,
             value: test_session_path("pi-session.jsonl"),
+            launch_options: Vec::new(),
         };
         let history = super::super::snapshot::PaneHistorySnapshot {
             ansi: "RESTORED_HISTORY\r\n".into(),
@@ -1181,6 +1228,7 @@ mod tests {
             agent: "pi".into(),
             kind: crate::agent_resume::AgentSessionRefKind::Path,
             value: test_session_path("pi-session.jsonl"),
+            launch_options: Vec::new(),
         };
         let history = super::super::snapshot::PaneHistorySnapshot {
             ansi: "RESTORED_HISTORY\r\n".into(),
@@ -1209,6 +1257,7 @@ mod tests {
             agent: "pi".into(),
             kind: crate::agent_resume::AgentSessionRefKind::Path,
             value: test_session_path("pi-session.jsonl"),
+            launch_options: Vec::new(),
         };
         let history = super::super::snapshot::PaneHistorySnapshot {
             ansi: "RESTORED_HISTORY\r\n".into(),
@@ -1235,6 +1284,7 @@ mod tests {
             agent: "hermes".into(),
             kind: crate::agent_resume::AgentSessionRefKind::Id,
             value: "hermes-session".into(),
+            launch_options: Vec::new(),
         };
 
         let preserved = restored_terminal_agent_session(Some(&session), false)
@@ -1251,6 +1301,7 @@ mod tests {
             agent: "pi".into(),
             kind: crate::agent_resume::AgentSessionRefKind::Path,
             value: test_session_path("pi-session.jsonl"),
+            launch_options: Vec::new(),
         };
         let mut resumed = HashSet::new();
         assert!(take_restore_plan_for_snapshot(&session, true, &mut resumed).is_some());
@@ -1285,6 +1336,7 @@ mod tests {
                 agent: "opencode".into(),
                 kind: crate::agent_resume::AgentSessionRefKind::Id,
                 value: "keep-my-session".into(),
+                launch_options: Vec::new(),
             });
             let (events, _rx) = mpsc::channel(32);
             let (workspaces, terminals, runtimes) = restore(
@@ -1375,6 +1427,7 @@ mod tests {
                                 agent: "opencode".into(),
                                 kind: crate::agent_resume::AgentSessionRefKind::Id,
                                 value: "opencode-session".into(),
+                                launch_options: Vec::new(),
                             }),
                             launch_argv: None,
                             last_activity_ms: None,
@@ -1544,6 +1597,7 @@ mod tests {
                 agent: "codex".into(),
                 kind: crate::agent_resume::AgentSessionRefKind::Id,
                 value: "codex-session".into(),
+                launch_options: Vec::new(),
             }),
             launch_argv: None,
             last_activity_ms: None,
@@ -1918,6 +1972,7 @@ mod tests {
                                 agent: "codex".into(),
                                 kind: crate::agent_resume::AgentSessionRefKind::Id,
                                 value: "codex-session".into(),
+                                launch_options: Vec::new(),
                             }),
                             launch_argv: None,
                             last_activity_ms: None,
@@ -2180,5 +2235,234 @@ mod tests {
         };
         history.layout_fingerprint = super::super::snapshot::layout_fingerprint(&snapshot);
         (snapshot, history)
+    }
+
+    fn saved_claude(launch_options: &[&str]) -> PaneAgentSessionSnapshot {
+        PaneAgentSessionSnapshot {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            kind: crate::agent_resume::AgentSessionRefKind::Id,
+            value: "main".into(),
+            launch_options: launch_options.iter().map(|arg| arg.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn restore_plan_repeats_the_saved_launch_options() {
+        let plan = |options: &[&str]| {
+            restore_plan_for_snapshot(&saved_claude(options), true)
+                .unwrap()
+                .argv
+                .join(" ")
+        };
+        assert_eq!(plan(&[]), "claude --resume main");
+        assert_eq!(
+            plan(&["--permission-mode", "bypassPermissions"]),
+            "claude --resume main --permission-mode bypassPermissions"
+        );
+        for not_known in [
+            &["--brand-new"][..],
+            &["--model", "x"],
+            &["fix it; rm -r x"],
+        ] {
+            assert_eq!(plan(not_known), "claude --resume main", "{not_known:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_keeps_launch_options_with_the_session() {
+        let options = ["--permission-mode", "plan"];
+        let missing = std::env::temp_dir().join("__herdr_missing_restore_directory__");
+        let present = std::env::temp_dir();
+        // Without resuming, or without its directory, a later restart can still
+        // resume the session.
+        for (cwd, resume) in [(&present, true), (&present, false), (&missing, true)] {
+            let mut snapshot: SessionSnapshot = serde_json::from_str(include_str!(
+                "../../tests/fixtures/session/current-herdr-session.json"
+            ))
+            .unwrap();
+            snapshot.workspaces.truncate(1);
+            snapshot.workspaces[0].identity_cwd = present.clone();
+            snapshot.workspaces[0].tabs.truncate(1);
+            let tab = &mut snapshot.workspaces[0].tabs[0];
+            for pane in tab.panes.values_mut() {
+                pane.cwd = cwd.clone();
+                pane.agent_session = Some(saved_claude(&options));
+            }
+            let (events, _rx) = mpsc::channel(32);
+            let (_workspaces, terminals, runtimes) = restore(
+                &snapshot,
+                None,
+                24,
+                80,
+                0,
+                test_restore_shell(),
+                crate::config::ShellModeConfig::NonLogin,
+                resume,
+                events,
+                Arc::new(Notify::new()),
+                Arc::new(RenderSignal::new()),
+            );
+            let restored: Vec<_> = terminals
+                .values()
+                .filter(|terminal| terminal.persisted_agent_session.is_some())
+                .map(|terminal| {
+                    let session = terminal.agent_session_to_resume().unwrap();
+                    terminal.launch_options.of_session(&session).to_args()
+                })
+                .collect();
+            assert!(!restored.is_empty());
+            for restored in restored {
+                assert_eq!(restored, options, "{cwd:?} resume {resume}");
+            }
+            for runtime in runtimes.into_values() {
+                runtime.shutdown();
+            }
+        }
+    }
+
+    /// A pane with a claude session that another server hands over. `argv` runs in
+    /// front of it.
+    #[cfg(unix)]
+    struct HandedOverPane {
+        terminal: TerminalState,
+        runtime: TerminalRuntime,
+        child: Box<dyn portable_pty::Child + Send + Sync>,
+    }
+
+    #[cfg(unix)]
+    impl HandedOverPane {
+        fn new(
+            argv: &[&str],
+            launch_options: &[&str],
+            agent_session_process: serde_json::Value,
+        ) -> Self {
+            use std::os::fd::{BorrowedFd, IntoRawFd};
+
+            let mut snapshot: SessionSnapshot = serde_json::from_str(include_str!(
+                "../../tests/fixtures/session/current-herdr-session.json"
+            ))
+            .unwrap();
+            snapshot.workspaces.truncate(1);
+            snapshot.workspaces[0].tabs.truncate(1);
+            let panes = &mut snapshot.workspaces[0].tabs[0].panes;
+            let (&pane_id, pane) = panes.iter_mut().next().unwrap();
+            pane.agent_session = Some(saved_claude(launch_options));
+
+            let pty = portable_pty::native_pty_system()
+                .openpty(portable_pty::PtySize::default())
+                .unwrap();
+            let command =
+                portable_pty::CommandBuilder::from_argv(argv.iter().map(Into::into).collect());
+            let child = pty.slave.spawn_command(command).unwrap();
+            let master = unsafe { BorrowedFd::borrow_raw(pty.master.as_raw_fd().unwrap()) }
+                .try_clone_to_owned()
+                .unwrap();
+            let state = serde_json::from_value(serde_json::json!({
+                "pane_id": pane_id,
+                "child_pid": child.process_id().unwrap(),
+                "rows": 24,
+                "cols": 80,
+                "cell_width_px": 8,
+                "cell_height_px": 16,
+                "agent_session_process": agent_session_process,
+            }))
+            .unwrap();
+            let import = crate::handoff_runtime::ImportedHandoffRuntime {
+                master_fd: master.into_raw_fd(),
+                state,
+            };
+            let (events, _rx) = mpsc::channel(32);
+            let (_workspaces, terminals, runtimes) = restore_handoff(
+                &snapshot,
+                0,
+                test_restore_shell(),
+                crate::config::ShellModeConfig::NonLogin,
+                &mut HashMap::from([(pane_id, import)]),
+                events,
+                Arc::new(Notify::new()),
+                Arc::new(RenderSignal::new()),
+            )
+            .unwrap();
+            Self {
+                terminal: terminals.into_values().next().unwrap(),
+                runtime: runtimes.into_values().next().unwrap(),
+                child,
+            }
+        }
+
+        /// The options that a claude is read with, `None` when they cannot be.
+        fn read_claude(&mut self, process_group_id: u32, options: Option<&[&str]>) {
+            let read = crate::terminal::launch_options::AgentProcessRead {
+                agent: crate::detect::Agent::Claude,
+                process_group_id: Some(process_group_id),
+                options: options.map(|options| {
+                    let options: Vec<_> = options.iter().map(|arg| arg.to_string()).collect();
+                    AgentLaunchOptions::from_args(crate::detect::Agent::Claude, &options)
+                }),
+            };
+            self.terminal.record_agent_process(read);
+        }
+
+        fn launch_options(&self) -> Vec<String> {
+            let session = self.terminal.agent_session_to_resume().unwrap();
+            self.terminal.launch_options.of_session(&session).to_args()
+        }
+
+        fn close(mut self) {
+            self.runtime.shutdown();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_handoff_keeps_launch_options_when_the_process_cannot_be_read() {
+        let options = ["--permission-mode", "plan"];
+        for (process, kept) in [
+            (serde_json::json!({"group": 10}), true),
+            (serde_json::json!({"group": 11}), false),
+            // Not reported since it was restored: its options stay as saved.
+            (serde_json::json!("unknown"), true),
+        ] {
+            let mut pane = HandedOverPane::new(&["cat"], &options, process.clone());
+            pane.read_claude(10, None);
+            let expected: &[&str] = if kept { &options } else { &[] };
+            assert_eq!(pane.launch_options(), expected, "{process}");
+            pane.close();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_older_server_hands_over_the_launch_options_of_a_running_agent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("herdr-older-server-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let claude = dir.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\nread -r line\n").unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let options = ["--permission-mode", "plan"];
+        let argv = [&[claude.to_str().unwrap()], &options[..]].concat();
+        let pane = HandedOverPane::new(&argv, &[], serde_json::Value::Null);
+        assert_eq!(pane.launch_options(), options);
+        pane.close();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agent_started_after_a_handoff_gives_no_launch_options_to_an_older_session() {
+        // Claude was not resumed, so something else is in front.
+        let mut pane = HandedOverPane::new(&["cat"], &[], serde_json::Value::Null);
+        let in_front = pane.child.process_id().unwrap();
+        pane.read_claude(in_front + 1, Some(&["--dangerously-skip-permissions"]));
+        assert_eq!(pane.launch_options(), Vec::<String>::new());
+        // `exec claude` in a shell keeps the process group.
+        pane.read_claude(in_front, Some(&["--dangerously-skip-permissions"]));
+        assert_eq!(pane.launch_options(), Vec::<String>::new());
+        pane.close();
     }
 }

@@ -3732,6 +3732,243 @@ fn cold_claude_restore(interrupted: bool) {
     call("server.stop", json!({}));
 }
 
+/// A server whose panes find stand-ins for agent CLIs, which record how they
+/// were started and run until they get a line.
+#[cfg(target_os = "linux")]
+struct AgentCliFixture {
+    base: PathBuf,
+    home: PathBuf,
+    runtime: PathBuf,
+    api: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AgentCliFixture {
+    fn drop(&mut self) {
+        cleanup_test_base(&self.base);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AgentCliFixture {
+    fn new(agents: &[&str]) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = unique_test_dir();
+        let runtime = base.join("runtime");
+        let fixture = Self {
+            home: base.join("config"),
+            api: runtime.join("herdr.sock"),
+            runtime,
+            base,
+        };
+        for name in ["herdr", "herdr-dev"] {
+            fs::create_dir_all(fixture.home.join(name)).unwrap();
+            // A login shell would replace PATH and find the real CLIs.
+            fs::write(
+                fixture.home.join(name).join("config.toml"),
+                "onboarding = false\n[terminal]\nshell_mode = \"non_login\"\n",
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(fixture.base.join("bin")).unwrap();
+        for agent in agents {
+            let cli = fixture.base.join("bin").join(agent);
+            fs::write(
+                &cli,
+                "#!/bin/sh\necho \"$*\" >> \"$HOME/started\"\necho online\nread -r line\n",
+            )
+            .unwrap();
+            fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fixture
+    }
+
+    fn start(&self) -> SpawnedHerdr {
+        let path = format!("{}:/usr/bin:/bin", self.base.join("bin").display());
+        let base = self.base.to_str().unwrap();
+        let server = spawn_server_with_env(
+            &self.home,
+            &self.runtime,
+            &self.api,
+            &[
+                ("PATH", path.as_str()),
+                ("HOME", base),
+                ("XDG_STATE_HOME", base),
+            ],
+        );
+        wait_for_socket(&self.api, Duration::from_secs(10));
+        register_runtime_dir(&self.runtime);
+        server
+    }
+
+    /// `server` hands over to a new one.
+    fn hand_over(&self, server: &mut SpawnedHerdr) {
+        self.call("server.live_handoff", serde_json::json!({}));
+        let until = Instant::now() + Duration::from_secs(10);
+        while server.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < until, "server did not hand over");
+            thread::sleep(Duration::from_millis(10));
+        }
+        wait_for_api(&self.api, Duration::from_secs(10));
+    }
+
+    fn stop(&self, mut server: SpawnedHerdr) {
+        self.call("server.stop", serde_json::json!({}));
+        let until = Instant::now() + Duration::from_secs(10);
+        while server.child.try_wait().unwrap().is_none() || self.api.exists() {
+            assert!(Instant::now() < until, "server did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn call(&self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let request_json = serde_json::json!({"id":"cli","method":method,"params":params});
+        let v = request(&self.api, request_json);
+        assert!(v.get("error").is_none(), "{method} {v}");
+        v["result"].clone()
+    }
+
+    fn new_pane(&self) -> String {
+        let params = serde_json::json!({"cwd":self.base,"focus":true});
+        let created = self.call("workspace.create", params);
+        created["root_pane"]["pane_id"].as_str().unwrap().to_owned()
+    }
+
+    fn type_line(&self, pane: &str, text: &str) {
+        self.call(
+            "pane.send_input",
+            serde_json::json!({"pane_id":pane,"text":text,"keys":["Enter"]}),
+        );
+    }
+
+    fn wait_for_agent(&self, pane: &str, agent: &str, running: bool) {
+        wait_for_agent(&self.api, pane, agent, |r| {
+            (r["result"]["agent"]["agent"] == agent) == running
+        });
+    }
+
+    fn report_session(&self, pane: &str, agent: &str, session: &str, seq: u64) {
+        self.call(
+            "pane.report_agent_session",
+            serde_json::json!({
+                "pane_id": pane,
+                "agent": agent,
+                "source": format!("herdr:{agent}"),
+                "seq": seq,
+                "agent_session_id": session,
+                "session_start_source": "startup",
+            }),
+        );
+    }
+
+    /// The arguments of the last `last` of `count` starts, sorted because panes
+    /// are restored side by side.
+    fn started(&self, count: usize, last: usize) -> Vec<String> {
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            let mut lines: Vec<String> = fs::read_to_string(self.base.join("started"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            if lines.len() >= count {
+                assert_eq!(lines.len(), count, "{lines:?}");
+                let mut last = lines.split_off(count - last);
+                last.sort();
+                return last;
+            }
+            assert!(Instant::now() < until, "{lines:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The agent session in the session file of the only pane.
+    fn saved_agent_session(&self) -> serde_json::Value {
+        let config = if cfg!(debug_assertions) {
+            "herdr-dev"
+        } else {
+            "herdr"
+        };
+        let file = fs::read(self.home.join(config).join("session.json")).unwrap();
+        let session: serde_json::Value = serde_json::from_slice(&file).unwrap();
+        let panes = &session["workspaces"][0]["tabs"][0]["panes"];
+        let pane = panes.as_object().unwrap().values().next().unwrap();
+        pane["agent_session"].clone()
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resumed_agent_keeps_its_launch_options_across_restarts_and_handoff() {
+    let _lock = test_lock();
+    let cli = AgentCliFixture::new(&["claude"]);
+    let launch = |pane: &str, options: &str, session: &str, seq: u64| {
+        cli.type_line(pane, &format!("claude {options}"));
+        cli.wait_for_agent(pane, "claude", true);
+        cli.report_session(pane, "claude", session, seq);
+    };
+
+    let mut server = cli.start();
+    let (pane, empty) = (cli.new_pane(), cli.new_pane());
+    launch(&pane, "--dangerously-skip-permissions", "ended", 1);
+    cli.type_line(&pane, "end");
+    cli.wait_for_agent(&pane, "claude", false);
+    launch(
+        &pane,
+        "--model x --permission-mode plan 'do --permission-mode auto'",
+        "first",
+        2,
+    );
+    cli.started(2, 1);
+    let first = "--resume first --permission-mode plan";
+    for count in [3, 4] {
+        cli.stop(server);
+        server = cli.start();
+        assert_eq!(cli.started(count, 1), [first]);
+        // It reports the same session again, before the next server is stopped
+        // and possibly before the detection task looked at the pane.
+        cli.report_session(&pane, "claude", "first", count as u64);
+    }
+
+    cli.hand_over(&mut server);
+    launch(&empty, "--permission-mode auto", "second", 5);
+    cli.started(5, 1);
+    cli.stop(server);
+    let _server = cli.start();
+    assert_eq!(
+        cli.started(7, 2),
+        [first, "--resume second --permission-mode auto"]
+    );
+    cli.call("server.stop", serde_json::json!({}));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_is_not_saved_with_the_launch_options_of_the_process_before_it() {
+    let _lock = test_lock();
+    let cli = AgentCliFixture::new(&["codex"]);
+    let server = cli.start();
+    let pane = cli.new_pane();
+    cli.type_line(&pane, "codex --yolo; codex");
+    cli.wait_for_agent(&pane, "codex", true);
+    cli.report_session(&pane, "codex", "first", 1);
+    assert_eq!(cli.started(1, 1), ["--yolo"]);
+
+    // The second one reports its session before the detection task looks at the
+    // pane again.
+    cli.type_line(&pane, "end");
+    assert_eq!(cli.started(2, 1), [""]);
+    cli.report_session(&pane, "codex", "second", 2);
+    cli.stop(server);
+    let saved = cli.saved_agent_session();
+    // It is missing if the end of the first one was noticed in between.
+    assert!(
+        saved.is_null() || saved["value"] == "second" && saved["launch_options"].is_null(),
+        "{saved}"
+    );
+}
+
 /// Hands over from a real server that still marked prompts, in the middle of
 /// a Claude turn whose checkpoint is behind events it already committed.
 /// `HERDR_TEST_MARKED_SERVER` names a build of a75043fc.

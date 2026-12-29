@@ -593,6 +593,16 @@ impl TerminalRuntime {
         self.0.child_pid()
     }
 
+    pub fn foreground_process_group_id(&self) -> Option<u32> {
+        self.0.foreground_process_group_id()
+    }
+
+    pub fn agent_process_in_front(
+        &self,
+    ) -> Option<crate::terminal::launch_options::AgentProcessRead> {
+        self.0.agent_process_in_front()
+    }
+
     pub(crate) fn current_size(&self) -> (u16, u16) {
         self.0.current_size()
     }

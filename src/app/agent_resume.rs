@@ -895,6 +895,22 @@ mod tests {
             Some("codex --no-daemon resume abc")
         );
 
+        let codex_with_options = crate::agent_resume::AgentResumePlan {
+            argv: ["codex", "resume", "abc", "--no-daemon", "-a", "never"]
+                .map(String::from)
+                .to_vec(),
+            ..codex
+        };
+        assert_eq!(
+            resume_shell_command(
+                &codex_with_options,
+                std::path::Path::new("/nonexistent/work")
+            )
+            .as_deref(),
+            Some("codex resume abc --no-daemon -a never"),
+            "codex refuses to start when --no-daemon is repeated"
+        );
+
         let claude = crate::agent_resume::AgentResumePlan {
             agent: "claude".into(),
             argv: vec!["claude".into(), "--resume".into(), "abc".into()],

@@ -53,6 +53,9 @@ pub(crate) struct HandoffRuntimeState {
     pub conversation_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_proof: Option<(String, crate::terminal::state::AgyProof)>,
+    /// Missing for a pane without an agent session, and from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_process: Option<crate::terminal::launch_options::HandoffSessionProcess>,
 }
 
 #[cfg(unix)]

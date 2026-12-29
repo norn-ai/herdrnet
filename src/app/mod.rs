@@ -2954,6 +2954,12 @@ mod tests {
                 "value": "codex-session",
             })
         );
+        let terminal = &app.state.terminals[&terminal_id];
+        let session = terminal.agent_session_to_resume().unwrap();
+        assert_eq!(
+            terminal.launch_options.of_session(&session).to_args(),
+            ["--no-daemon"]
+        );
         assert_eq!(
             app.state.terminals[&terminal_id].agent_name.as_deref(),
             Some("worker")

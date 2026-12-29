@@ -133,6 +133,11 @@ pub struct PaneAgentSessionSnapshot {
     pub agent: String,
     pub kind: crate::agent_resume::AgentSessionRefKind,
     pub value: String,
+    /// The arguments to repeat when the agent is resumed, see
+    /// `AgentLaunchOptions`. They are read through it again on restore, so an
+    /// argument it does not know has no effect.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_options: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -368,25 +373,14 @@ fn capture_tab(
             .unwrap_or_default();
         let launch_argv = terminal.and_then(|terminal| terminal.launch_argv.clone());
         let agent_session = terminal.and_then(|terminal| {
-            if let Some(authority) = terminal.hook_authority.as_ref() {
-                if let Some(session_ref) = authority.session_ref.as_ref() {
-                    return Some(PaneAgentSessionSnapshot {
-                        source: authority.source.clone(),
-                        agent: authority.agent_label.clone(),
-                        kind: session_ref.kind,
-                        value: session_ref.value.clone(),
-                    });
-                }
-            }
-            terminal
-                .persisted_agent_session
-                .as_ref()
-                .map(|session| PaneAgentSessionSnapshot {
-                    source: session.source.clone(),
-                    agent: session.agent.clone(),
-                    kind: session.session_ref.kind,
-                    value: session.session_ref.value.clone(),
-                })
+            let session = terminal.agent_session_to_resume()?;
+            Some(PaneAgentSessionSnapshot {
+                launch_options: terminal.launch_options.of_session(&session).to_args(),
+                source: session.source,
+                agent: session.agent,
+                kind: session.session_ref.kind,
+                value: session.session_ref.value,
+            })
         });
         let last_activity_ms = tab.panes.get(id).map(|pane| {
             let input_ms = terminal_id
@@ -417,7 +411,7 @@ fn capture_tab(
     }
 }
 
-fn remove_pane_activity_times(snapshot: &mut serde_json::Value) {
+fn remove_pane_fields_beside_layout(snapshot: &mut serde_json::Value) {
     let panes = snapshot["workspaces"]
         .as_array_mut()
         .into_iter()
@@ -428,7 +422,15 @@ fn remove_pane_activity_times(snapshot: &mut serde_json::Value) {
         .flat_map(|panes| panes.values_mut());
     for pane in panes {
         if let Some(pane) = pane.as_object_mut() {
+            // Activity times change with every keystroke.
             pane.remove("last_activity_ms");
+            // A server that does not know the launch options reads the snapshot
+            // without them and has to find the same layout in it.
+            if let Some(session) = pane.get_mut("agent_session") {
+                if let Some(session) = session.as_object_mut() {
+                    session.remove("launch_options");
+                }
+            }
         }
     }
 }
@@ -437,9 +439,8 @@ pub(super) fn layout_fingerprint(snapshot: &SessionSnapshot) -> Option<String> {
     use sha2::{Digest, Sha256};
 
     let mut value = serde_json::to_value(snapshot).ok()?;
-    // Activity times change with every keystroke and are not layout.
-    remove_pane_activity_times(&mut value);
-    // Neither are counters, which change with every agent event.
+    remove_pane_fields_beside_layout(&mut value);
+    // Counters are not layout either, which change with every agent event.
     if let Some(fields) = value.as_object_mut() {
         fields.remove("agent_counters");
     }
@@ -1539,6 +1540,98 @@ mod tests {
         assert_eq!(
             restored.workspaces[0].tabs[0].panes[&0].cwd,
             PathBuf::from("/tmp/this-directory-does-not-exist-for-herdr-test")
+        );
+    }
+
+    fn claude_pane_with_options(options: &[&str]) -> PaneSnapshot {
+        serde_json::from_value(serde_json::json!({
+            "cwd": "/tmp",
+            "agent_session": {
+                "source": "herdr:claude",
+                "agent": "claude",
+                "kind": "id",
+                "value": "main",
+                "launch_options": options,
+            },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn capture_saves_the_launch_options_of_the_agent_with_its_session() {
+        use crate::agent_launch_options::AgentLaunchOptions;
+        use crate::detect::Agent;
+
+        let mut state = state_with_workspaces(&["one"]);
+        let root = state.workspaces[0].tabs[0].root_pane;
+        state.ensure_test_terminals();
+        let terminal_id = state.workspaces[0].tabs[0].panes[&root]
+            .attached_terminal_id
+            .clone();
+        let saved = |state: &AppState| {
+            capture_from_state(state).workspaces[0].tabs[0].panes[&root.raw()]
+                .agent_session
+                .clone()
+        };
+        let session = crate::agent_resume::PersistedAgentSession {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("main").unwrap(),
+        };
+        let terminal = state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.record_agent_process(crate::terminal::launch_options::AgentProcessRead {
+            agent: Agent::Claude,
+            process_group_id: Some(10),
+            options: Some(AgentLaunchOptions::from_args(
+                Agent::Claude,
+                &["--permission-mode=bypassPermissions".to_string()],
+            )),
+        });
+        assert_eq!(saved(&state), None);
+
+        let terminal = state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_persisted_agent_session(session.clone());
+        assert_eq!(saved(&state).unwrap().launch_options, Vec::<String>::new());
+
+        let terminal = state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.record_agent_session_process(session, Some(10));
+        assert_eq!(
+            saved(&state).unwrap().launch_options,
+            ["--permission-mode", "bypassPermissions"]
+        );
+    }
+
+    #[test]
+    fn a_session_without_launch_options_is_saved_as_before() {
+        let session = claude_pane_with_options(&[]).agent_session.unwrap();
+        assert_eq!(
+            serde_json::to_value(session).unwrap(),
+            serde_json::json!({
+                "source": "herdr:claude",
+                "agent": "claude",
+                "kind": "id",
+                "value": "main",
+            })
+        );
+    }
+
+    #[test]
+    fn launch_options_do_not_change_the_layout_fingerprint() {
+        // A server from before them does not see them, and would drop the pane
+        // history of a session saved with them.
+        let with_pane = |pane: PaneSnapshot| {
+            let mut snapshot = parse_snapshot(include_str!(
+                "../../tests/fixtures/session/current-herdr-session.json"
+            ))
+            .unwrap();
+            snapshot.workspaces[0].tabs[0].panes.insert(1, pane);
+            layout_fingerprint(&snapshot).unwrap()
+        };
+        assert_eq!(
+            with_pane(claude_pane_with_options(&[
+                "--dangerously-skip-permissions"
+            ])),
+            with_pane(claude_pane_with_options(&[]))
         );
     }
 }

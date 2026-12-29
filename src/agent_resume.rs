@@ -2,6 +2,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent_launch_options::AgentLaunchOptions;
+
 const MAX_SESSION_ID_LEN: usize = 512;
 const MAX_SESSION_PATH_LEN: usize = 4096;
 
@@ -30,6 +32,16 @@ pub struct PersistedAgentSession {
     pub source: String,
     pub agent: String,
     pub session_ref: AgentSessionRef,
+}
+
+impl AgentResumePlan {
+    /// Starts the resumed agent with `options` as well. They go behind the
+    /// session, where every supported CLI reads them: Codex refuses an option
+    /// given twice in one place, and a shell alias may already add it in front.
+    pub fn with_launch_options(mut self, options: &AgentLaunchOptions) -> Self {
+        self.argv.extend(options.to_args());
+        self
+    }
 }
 
 impl AgentSessionRef {
@@ -855,5 +867,43 @@ mod tests {
             &AgentSessionRef::path(&agy_session).unwrap()
         )
         .is_none());
+    }
+
+    #[test]
+    fn launch_options_follow_the_session_and_do_not_change_its_identity() {
+        use crate::detect::Agent;
+        for (source, agent, launched, expected) in [
+            (
+                "herdr:claude",
+                Agent::Claude,
+                "--permission-mode bypassPermissions",
+                "claude --resume main --permission-mode bypassPermissions",
+            ),
+            (
+                "herdr:codex",
+                Agent::Codex,
+                "--no-daemon -a never",
+                "codex resume main --no-daemon -a never",
+            ),
+            (
+                "herdr:antigravity_cli",
+                Agent::Antigravity,
+                "--dangerously-skip-permissions",
+                "agy --conversation main --dangerously-skip-permissions",
+            ),
+        ] {
+            let launched: Vec<String> = launched.split(' ').map(str::to_string).collect();
+            let session = AgentSessionRef::id("main").unwrap();
+            let plain = plan(source, crate::detect::agent_label(agent), &session).unwrap();
+            let resumed = plain
+                .clone()
+                .with_launch_options(&AgentLaunchOptions::from_args(agent, &launched));
+            assert_eq!(resumed.argv.join(" "), expected);
+            assert_eq!(resumed.dedupe_key, plain.dedupe_key);
+            assert_eq!(
+                plain.clone().with_launch_options(&Default::default()),
+                plain
+            );
+        }
     }
 }

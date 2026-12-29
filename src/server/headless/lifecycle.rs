@@ -98,6 +98,9 @@ impl HeadlessServer {
                 handoff_runtime.wait_for_redraw = t.effective_agent_label().is_some()
                     && t.state != crate::detect::AgentState::Idle;
                 handoff_runtime.capture_agy_proof(t);
+                handoff_runtime.agent_session_process = t
+                    .agent_session_to_resume()
+                    .map(|session| t.launch_options.handoff_process(&session));
             }
             handoff_runtime.remote_answers =
                 terminal.is_some_and(crate::terminal::TerminalState::remote_answers);

@@ -26,7 +26,7 @@ pub(super) struct Settlement {
     clipped: bool,
     background: bool,
     tool: bool,
-    cancelled: bool,
+    pub(super) cancelled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     claude_error_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,11 +72,9 @@ impl Reader {
             return Ok(());
         }
         let uuid = required(&row["uuid"])?;
-        if !self.seen.insert(uuid.into()) {
+        if !self.remember(uuid) {
             return Ok(());
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        self.evidence.new_ids.push((uuid.into(), None));
         // After a Stop or a cancellation Claude starts this prompt by itself,
         // usually when a background task ends, while its pane may still read
         // working for other background work, so no idle sample has to have
@@ -96,7 +94,6 @@ impl Reader {
         self.evidence.before_tool.clear();
         self.begin_continuation(uuid, parent);
         self.error_since = at;
-        self.claude_parent = Some(uuid.into());
         Ok(())
     }
     pub(super) fn background_task(&mut self, row: &Value) {
@@ -139,22 +136,52 @@ impl Reader {
             ..Default::default()
         };
     }
-    pub(super) fn claude_error(&mut self, row: &Value, uuid: &str, error: Value) {
+    pub(super) fn claude_error(&mut self, row: &Value, at: Option<u64>) {
+        let Some(uuid) = self.accept_claude_record(row, at) else {
+            return;
+        };
+        let Some(error) = errors::claude(row) else {
+            return;
+        };
         self.reset_claude_error();
+        self.error_since = at;
+        self.evidence.before_tool.clear();
         self.settlement.claude_error_message = row["message"]["id"].as_str().map(str::to_owned);
         self.claude_end(uuid, None);
         self.settlement.error = Some(error);
+    }
+
+    // Attachments and compaction can change the parent chain. Use the
+    // same time and UUID checks for failures, retries and their Stops.
+    fn accept_claude_record<'a>(&mut self, row: &'a Value, at: Option<u64>) -> Option<&'a str> {
+        let id = required(&row["uuid"]).ok()?;
+        let (time, start) = at.zip(self.error_since)?;
+        (self.status_journal()
+            && self.turn.is_some()
+            && self.offset >= self.published_from
+            && !self.settlement.cancelled
+            && time >= start
+            && (!self.settlement.confirmed || time > start)
+            && self.remember(id))
+        .then_some(id)
     }
 
     pub(super) fn claude_stop(&mut self, row: &Value, at: Option<u64>) {
         if row["isSidechain"] != false || row["sessionId"] != self.session {
             return;
         }
-        if row["type"] == "system"
-            && row["subtype"] == "api_error"
-            && self.settlement.error.is_some()
+        let retry = row["type"] == "system" && row["subtype"] == "api_error";
+        if self.turn_errors
+            && (retry || self.settlement.error.is_some())
+            && self.accept_claude_record(row, at).is_none()
         {
-            self.reset_claude_error();
+            return;
+        }
+        if retry {
+            if self.settlement.error.is_some() {
+                self.reset_claude_error();
+                self.error_since = at;
+            }
             return;
         }
         if self.offset >= self.turn_errors_from
@@ -170,6 +197,7 @@ impl Reader {
                 self.settlement.claude_record = row["uuid"].as_str().map(str::to_owned);
             } else if row["subtype"] == "stop_hook_summary" {
                 self.settlement.confirmed = row["preventedContinuation"] == false;
+                self.error_since = self.error_since.max(at);
             }
         }
     }
@@ -207,13 +235,13 @@ impl Reader {
     }
     pub(super) fn claude_end(&mut self, uuid: &str, event: Option<&Value>) {
         if let Some(event) = event {
-            self.note_answer_time(event);
+            self.error_since = self.error_since.max(event["source_at_ms"].as_u64());
         }
         self.settlement.claude_record = Some(uuid.to_owned());
         self.settlement.candidate = event.map(|e| source_id(&self.cli, &self.session, e));
     }
 
-    pub(super) fn agy_resume(&mut self, step: u64) {
+    pub(super) fn agy_resume(&mut self, step: u64, at: Option<u64>) {
         // A Stop can precede idle by the lifetime of a background command.
         // A subsequent planner response must not replace that stopped answer.
         if self.settlement.confirmed && self.settlement.background {
@@ -222,6 +250,8 @@ impl Reader {
         if self.turn.is_none() {
             let parent = self.continuation.agy_parent.take();
             self.begin_continuation(&step.to_string(), parent);
+            self.agy_step_index = Some(step);
+            self.error_since = at;
         }
     }
     pub(super) fn agy_step(&mut self, row: &Value, at: Option<u64>) {
@@ -253,23 +283,14 @@ impl Reader {
             && self.offset >= self.published_from
             && row["step_index"].is_u64()
             && !self.settlement.tool
-            && at.is_some()
         {
             if let Some(error) = errors::agy(row) {
                 self.settlement.error_step = row["step_index"].as_u64();
-                self.settlement.agy_created = at;
+                self.settlement.agy_created = at.or(self.error_since);
                 self.settlement.error = Some(error);
             }
         }
     }
-    // An answer waiting for its Stop is already newer than any earlier
-    // failure. A reply alone cannot supply the missing input boundary.
-    fn note_answer_time(&mut self, event: &Value) {
-        if self.error_since.is_some() {
-            self.error_since = self.error_since.max(event["source_at_ms"].as_u64());
-        }
-    }
-
     pub(super) fn agy_answer(&mut self, event: &Value) {
         if self.settlement.candidate.is_some() {
             return;
@@ -277,7 +298,7 @@ impl Reader {
         let Some(text) = event["text"].as_str() else {
             return;
         };
-        self.note_answer_time(event);
+        self.error_since = self.error_since.max(event["source_at_ms"].as_u64());
         self.settlement.candidate = Some(source_id(&self.cli, &self.session, event));
         self.settlement.clipped = event["source_truncated"] == true;
         self.settlement.agy_digest = Some(Sha256::digest(text).into());
@@ -312,9 +333,10 @@ impl Reader {
             && self
                 .settlement
                 .agy_created
-                .is_some_and(|t| seq / 1_000_000 >= t)
+                .map_or(failed, |t| seq / 1_000_000 >= t)
         {
             self.last_stop = seq;
+            self.error_since = self.error_since.max(self.settlement.agy_created);
             self.settlement.background = proof.background.is_some();
             if self.settlement.background && self.continuation.agy_parent.is_none() {
                 self.continuation.agy_parent.clone_from(&self.turn);

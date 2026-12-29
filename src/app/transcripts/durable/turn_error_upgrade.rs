@@ -87,7 +87,10 @@ fn claude_replays_queued_input_before_the_first_safe_checkpoint() {
     next["uuid"] = json!("fresh");
     let mut fresh_error = error("new-error");
     fresh_error["parentUuid"] = json!("fresh");
-    l.add(&[next, fresh_error, summary("new-error")]);
+    let mut stop = summary("new-error");
+    stop["uuid"] = json!("new-stop");
+    stop["timestamp"] = json!("2026-01-01T00:00:03Z");
+    l.add(&[next, fresh_error, stop]);
     l.twice(idle(4));
     let events = l.events();
     assert_eq!(
@@ -146,6 +149,7 @@ fn claude_old_error_and_stop_cannot_replace_a_new_answer() {
     err["parentUuid"] = json!("input");
     let mut stop = summary("err1");
     stop["uuid"] = json!("old-stop");
+    stop["timestamp"] = json!("2026-01-01T00:00:02.500Z");
     if std::env::var_os("HERDR_UPGRADE_WRITE").is_some() {
         let mut l = Lab::new("claude");
         request_turn_starts(&mut l);

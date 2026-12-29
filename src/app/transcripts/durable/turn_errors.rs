@@ -14,6 +14,18 @@ fn claude_error() -> Value {
         "content":[{"type":"text","text":"Quota exhausted"}]}})
 }
 
+fn error_stop() -> Value {
+    let mut stop = summary("failed");
+    stop["timestamp"] = json!("2026-01-01T00:00:03Z");
+    stop["uuid"] = json!("stop-error");
+    stop
+}
+
+fn retry() -> Value {
+    json!({"type":"system","subtype":"api_error","sessionId":"main","isSidechain":false,
+        "retryInMs":500,"retryAttempt":1,"uuid":"retry","timestamp":"2026-01-01T00:00:02.500Z"})
+}
+
 fn agy_error() -> Value {
     json!({"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","step_index":5,
         "created_at":"2026-01-01T00:00:02Z","error":"Model unavailable","error_code":503})
@@ -120,7 +132,7 @@ fn claude_exhausted_retries_need_a_linked_stop_and_survive_restart() {
     l.twice(idle(1));
     assert!(l.events().is_empty());
     l.resume();
-    l.add(&[summary("failed")]);
+    l.add(&[error_stop()]);
     l.twice(idle(2));
     check_replay(
         &mut l,
@@ -172,7 +184,7 @@ fn interruption_wins_in_both_orders_with_or_without_a_restart() {
                 }
                 l.add(&[b]);
                 if cli == "claude" {
-                    l.add(&[summary("failed")]);
+                    l.add(&[error_stop()]);
                 }
                 l.twice(idle(1));
                 let events = l.events();
@@ -359,7 +371,7 @@ fn claude_does_not_publish_metadata_or_a_prevented_or_retried_error() {
     ] {
         let mut l = Lab::new("claude");
         let mut error = claude_error();
-        let mut stop = summary("failed");
+        let mut stop = error_stop();
         match mode {
             "prevented" => stop["preventedContinuation"] = json!(true),
             "retry" => (),
@@ -367,10 +379,7 @@ fn claude_does_not_publish_metadata_or_a_prevented_or_retried_error() {
         }
         l.add(&[candidate_rows("claude")[0].clone(), error]);
         if mode == "retry" {
-            l.add(&[
-                json!({"type":"system","subtype":"api_error","sessionId":"main","isSidechain":false,
-                "retryInMs":500,"retryAttempt":1}),
-            ]);
+            l.add(&[retry()]);
         }
         l.add(&[stop]);
         l.twice(idle(1));
@@ -424,7 +433,7 @@ fn redaction_covers_quoted_values_in_the_claude_checkpoint() {
     let checkpoint = l.db.checkpoint(&l.log).unwrap().1;
     assert!(!checkpoint.to_string().contains("private"));
     l.resume();
-    l.add(&[summary("failed")]);
+    l.add(&[error_stop()]);
     l.twice(idle(2));
     let events = l.events();
     assert!(!events[0].to_string().contains("private"));
@@ -435,37 +444,177 @@ fn redaction_covers_quoted_values_in_the_claude_checkpoint() {
 }
 
 #[test]
-fn claude_requires_current_parent_and_time_even_after_restart() {
+fn claude_requires_a_current_time_for_errors_retries_and_error_stops() {
     if crate::app::transcripts::tests::isolated_home().is_none() {
         return;
     }
-    for mode in ["foreign", "missing", "old", "detached"] {
+    for stamp in [Value::Null, json!("invalid"), json!("2026-01-01T00:00:00Z")] {
+        for kind in ["error", "stop", "retry"] {
+            let mut l = Lab::new("claude");
+            let mut rows = [claude_error(), retry(), error_stop()];
+            rows[match kind {
+                "error" => 0,
+                "retry" => 1,
+                _ => 2,
+            }]["timestamp"] = stamp.clone();
+            l.add(&candidate_rows("claude")[..1]);
+            l.resume();
+            l.add(&rows[..1]);
+            if kind == "retry" {
+                l.add(&rows[1..2]);
+            }
+            l.add(&rows[2..]);
+            l.twice(idle(1));
+            assert_eq!(
+                l.events().len(),
+                usize::from(kind == "retry"),
+                "{stamp} {kind}"
+            );
+        }
+    }
+}
+
+fn expect_quota(l: &mut Lab) {
+    l.twice(idle(4));
+    check_replay(
+        l,
+        json!({"message":"Quota exhausted","category":"rate_limit"}),
+    );
+}
+
+#[test]
+fn claude_prompt_attachment_does_not_change_error_ownership() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    let mut l = Lab::new("claude");
+    l.add(&candidate_rows("claude")[..1]);
+    l.add(&[
+        json!({"type":"attachment","isSidechain":false,"sessionId":"main","uuid":"hook",
+        "parentUuid":"input","timestamp":"2026-01-01T00:00:01Z",
+        "attachment":{"type":"hook_success","hookEvent":"UserPromptSubmit"}}),
+    ]);
+    l.twice(idle(1));
+    l.resume();
+    l.add(&[claude_error(), error_stop()]);
+    expect_quota(&mut l);
+}
+
+#[test]
+fn claude_compaction_with_only_a_logical_parent_preserves_the_error() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    let mut l = Lab::new("claude");
+    let mut error = claude_error();
+    error["parentUuid"] = Value::Null;
+    error["logicalParentUuid"] = json!("input");
+    l.add(&candidate_rows("claude")[..1]);
+    l.add(&[
+        json!({"type":"system","subtype":"compact_boundary","sessionId":"main",
+        "isSidechain":false,"uuid":"compact","parentUuid":null,"logicalParentUuid":"input",
+        "timestamp":"2026-01-01T00:00:01Z"}),
+        error,
+        error_stop(),
+    ]);
+    expect_quota(&mut l);
+}
+
+#[test]
+fn claude_previous_retry_cannot_clear_a_confirmed_second_error() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    for duplicate in [false, true] {
         let mut l = Lab::new("claude");
         let r = candidate_rows("claude");
-        let mut error = claude_error();
-        let mut partial = r[5].clone();
-        partial["message"]["stop_reason"] = Value::Null;
-        partial["parentUuid"] = json!("foreign");
-        l.add(&r[..1]);
-        match mode {
-            "foreign" => error["parentUuid"] = json!("foreign"),
-            "missing" => error["parentUuid"] = Value::Null,
-            "old" => error["timestamp"] = json!("2026-01-01T00:00:00Z"),
-            _ => {
-                l.add(&[partial]);
-                error["parentUuid"] = json!("r3");
-            }
-        }
+        let mut old = retry();
+        old["timestamp"] = json!("2026-01-01T00:00:00.500Z");
+        let mut first = r[5].clone();
+        first["timestamp"] = json!("2026-01-01T00:00:00.600Z");
+        l.add(&[r[0].clone(), old.clone(), first, summary("r3")]);
         l.twice(idle(1));
+        let mut next = r[0].clone();
+        next["uuid"] = json!("next");
+        next["timestamp"] = json!("2026-01-01T00:00:01Z");
+        let mut error = claude_error();
+        error["parentUuid"] = json!("next");
+        l.add(&[next, error, error_stop()]);
+        l.poll(Status::default(), false).unwrap();
         l.resume();
-        l.add(&[error, summary("failed")]);
-        l.twice(idle(2));
-        assert!(l.events().is_empty(), "{mode}");
-        l.add(&[r[6].clone(), summary("r4")]);
-        l.twice(idle(3));
-        let events = l.events();
-        assert_eq!(events[1]["event"]["final"], events[0]["source_id"]);
+        if duplicate {
+            old["timestamp"] = json!("2026-01-01T00:00:04Z");
+        }
+        l.add(&[old]);
+        expect_quota(&mut l);
     }
+}
+
+#[test]
+fn claude_confirmed_error_rejects_older_and_simultaneous_output() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    for time in ["2026-01-01T00:00:01Z", "2026-01-01T00:00:03Z"] {
+        let mut l = Lab::new("claude");
+        let r = candidate_rows("claude");
+        let mut late = r[5].clone();
+        late["timestamp"] = json!(time);
+        l.add(&[
+            r[0].clone(),
+            claude_error(),
+            error_stop(),
+            late,
+            summary("r3"),
+        ]);
+        expect_quota(&mut l);
+    }
+}
+
+#[tokio::test]
+async fn agy_background_continuation_reports_quota_after_restart() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    let mut l = Lab::new("agy");
+    let r = candidate_rows("agy");
+    let mut busy = idle(1);
+    busy.agy.background = Some(1_780_000_000_000_000_000);
+    l.add(&[r[0].clone(), r[3].clone()]);
+    l.twice(busy);
+    let mut resume = r[4].clone();
+    resume["created_at"] = json!("2026-01-01T00:00:01Z");
+    l.add(&[resume]);
+    l.twice(idle(2));
+    l.resume();
+    let mut quota = agy_error();
+    quota["error"] = json!("Quota exhausted");
+    quota["error_code"] = json!(429);
+    l.add(&[quota]);
+    l.twice(hook_stop(&l));
+    let events = l.events();
+    assert_eq!(events[2]["event"]["continues_turn_id"], "0");
+    assert_eq!(events.last().unwrap()["event"]["inputs"], json!([]));
+    check_replay(
+        &mut l,
+        json!({"message":"Quota exhausted","category":"429"}),
+    );
+}
+
+#[tokio::test]
+async fn agy_error_step_is_sufficient_without_a_timestamp() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    let mut l = Lab::new("agy");
+    let mut error = agy_error();
+    error.as_object_mut().unwrap().remove("created_at");
+    l.add(&[candidate_rows("agy")[0].clone(), error]);
+    l.twice(hook_stop(&l));
+    check_replay(
+        &mut l,
+        json!({"message":"Model unavailable","category":"503"}),
+    );
 }
 
 #[test]
@@ -483,7 +632,9 @@ fn claude_confirmed_answer_survives_older_error_and_repeated_stop() {
     l.add(&[r[0].clone(), answer, summary("r3")]);
     l.poll(Status::default(), false).unwrap();
     l.resume();
-    l.add(&[error, summary("failed"), summary("failed")]);
+    let mut tool = r[2].clone();
+    tool["timestamp"] = json!("2026-01-01T00:00:04Z");
+    l.add(&[error, error_stop(), error_stop(), tool]);
     l.twice(idle(3));
     let events = l.events();
     assert_eq!(events[1]["event"]["final"], events[0]["source_id"]);
@@ -633,11 +784,62 @@ fn a_late_error_cannot_erase_newer_text_waiting_for_stop() {
         l.resume();
         l.add(&[err]);
         if cli == "claude" {
-            l.add(&[summary("failed"), summary("r4")]);
+            l.add(&[error_stop(), summary("r4")]);
         }
         l.twice(stopped("Choose?"));
         let events = l.events();
         assert_eq!(events.len(), 2, "{cli}");
         assert_eq!(events[1]["event"]["final"], events[0]["source_id"], "{cli}");
+    }
+}
+
+#[tokio::test]
+async fn agy_confirmed_error_rejects_a_backdated_planner_response() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    let mut l = Lab::new("agy");
+    let r = candidate_rows("agy");
+    l.add(&[r[0].clone(), agy_error()]);
+    let proof = hook_stop(&l);
+    l.poll(proof, false).unwrap();
+    l.resume();
+    let mut answer = r[4].clone();
+    answer["step_index"] = json!(6);
+    answer["created_at"] = json!("2026-01-01T00:00:01Z");
+    l.add(&[answer]);
+    l.twice(idle(3));
+    check_replay(
+        &mut l,
+        json!({"message":"Model unavailable","category":"503"}),
+    );
+}
+
+#[test]
+fn claude_replayed_error_and_stop_ids_cannot_change_a_later_turn() {
+    if crate::app::transcripts::tests::isolated_home().is_none() {
+        return;
+    }
+    for replay_error in [false, true] {
+        let mut l = Lab::new("claude");
+        let r = candidate_rows("claude");
+        l.add(&[r[0].clone(), claude_error(), error_stop()]);
+        expect_quota(&mut l);
+        let mut input = r[0].clone();
+        input["uuid"] = json!("next");
+        input["timestamp"] = json!("2026-01-01T00:00:04Z");
+        let mut err = claude_error();
+        let mut stop = error_stop();
+        err["timestamp"] = json!("2026-01-01T00:00:05Z");
+        stop["timestamp"] = json!("2026-01-01T00:00:06Z");
+        if replay_error {
+            stop["uuid"] = json!("next-stop");
+        } else {
+            err["uuid"] = json!("next-error");
+            stop["parentUuid"] = json!("next-error");
+        }
+        l.add(&[input, err, stop]);
+        l.twice(idle(2));
+        assert_eq!(l.events().len(), 1);
     }
 }

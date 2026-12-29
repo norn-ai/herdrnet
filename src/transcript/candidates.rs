@@ -43,12 +43,8 @@ impl Reader {
             }
             return Ok(());
         }
-        if !self.seen.insert(id.clone()) {
+        if !self.remember(&id) {
             return Ok(());
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if self.cli == "claude" && self.decisions.is_some() {
-            self.evidence.new_ids.push((id.clone(), None));
         }
         self.before_input(queued);
         self.continued();
@@ -60,9 +56,7 @@ impl Reader {
             self.stuck = false;
         }
         self.error_since = self.error_since.max(at);
-        if self.cli == "claude" {
-            self.claude_parent = Some(id.clone());
-        } else {
+        if self.cli == "agy" {
             self.agy_step_index = id.parse().ok();
         }
         self.inputs.push(id);
@@ -83,25 +77,18 @@ impl Reader {
         })
     }
 
-    // Carry only the proven tip of the main chain across checkpoints. A
-    // synthetic UUID absent from a legacy checkpoint proves no membership.
-    fn claude_linked(&self, row: &Value) -> bool {
-        self.claude_parent.is_some() && row["parentUuid"].as_str() == self.claude_parent.as_deref()
+    pub(super) fn remember(&mut self, id: &str) -> bool {
+        if !self.seen.insert(id.into()) {
+            return false;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.cli == "claude" && self.decisions.is_some() {
+            self.evidence.new_ids.push((id.into(), None));
+        }
+        true
     }
 
     pub(super) fn claude(&mut self, row: &Value) -> Check {
-        if self.turn_errors
-            && self.turn.is_some()
-            && row["sessionId"] == self.session
-            && row["isSidechain"] == false
-            && row["isApiErrorMessage"] != true
-            && row["subtype"] != "stop_hook_summary"
-            && self.claude_linked(row)
-        {
-            if let Ok(id) = required(&row["uuid"]) {
-                self.claude_parent = Some(id.into());
-            }
-        }
         if matches!(row["type"].as_str(), Some("system" | "attachment")) {
             self.claude_stop(row, timestamp(&row["timestamp"]));
         }
@@ -121,6 +108,16 @@ impl Reader {
         }
         let at = timestamp(&row["timestamp"]);
         let historical = at.is_some_and(|t| t / 1000 < self.since);
+        let api_error = row.get("isApiErrorMessage").is_some_and(|v| v != false);
+        let excluded = ["isMeta", "isCompactSummary", "isAbortedMidStream"]
+            .iter()
+            .any(|key| row.get(key).is_some_and(|v| v != false));
+        if api_error && self.turn_errors {
+            if !excluded && !historical {
+                self.claude_error(row, at);
+            }
+            return Ok(());
+        }
         if historical && self.fresh {
             return Err("history_conflict");
         }
@@ -159,35 +156,11 @@ impl Reader {
         {
             return Ok(());
         }
-        let api_error = row.get("isApiErrorMessage").is_some_and(|v| v != false);
-        let excluded = ["isMeta", "isCompactSummary", "isAbortedMidStream"]
-            .iter()
-            .any(|key| row.get(key).is_some_and(|v| v != false));
-        // An old open turn still uses the old rules for error publication.
-        // A duplicate appended beyond its verified prefix is not new output.
-        if api_error && self.offset >= self.turn_errors_from && self.settlement.concluded() {
-            return Ok(());
-        }
-        if api_error && self.turn_errors {
-            if excluded
-                || historical
-                || !self.status_journal()
-                || self.turn.is_none()
-                || self.offset < self.published_from
-                || !self.claude_linked(row)
-                || at.zip(self.error_since).is_none_or(|(t, input)| t < input)
-            {
-                return Ok(());
-            }
-            if let (Ok(uuid), Some(error)) = (required(&row["uuid"]), errors::claude(row)) {
-                if self.seen.insert(uuid.into()) {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    self.evidence.new_ids.push((uuid.into(), None));
-                    self.claude_parent = Some(uuid.into());
-                    self.claude_error(row, uuid, error);
-                    self.evidence.before_tool.clear();
-                }
-            }
+        if !input
+            && self.offset >= self.turn_errors_from
+            && self.settlement.concluded()
+            && (api_error || self.turn_errors && at <= self.error_since)
+        {
             return Ok(());
         }
         if excluded || api_error {
@@ -326,35 +299,32 @@ impl Reader {
         if at.is_some_and(|t| t / 1000 < self.since) || row["type"] == "SYSTEM_MESSAGE" {
             return Ok(());
         }
+        let step = row["step_index"].as_u64();
+        let error = row["status"] == "ERROR" || row["type"] == "ERROR_MESSAGE";
+        if self.offset >= self.turn_errors_from
+            && (error || self.settlement.concluded())
+            && (error && self.settlement.cancelled
+                || step
+                    .zip(self.agy_step_index)
+                    .is_none_or(|(n, last)| n <= last)
+                || at.zip(self.error_since).is_some_and(|(t, start)| t < start))
+        {
+            return Ok(());
+        }
         if row["type"] == "PLANNER_RESPONSE" && row["source"] == "MODEL" {
-            if let Some(step) = row["step_index"].as_u64() {
+            if let Some(step) = step {
                 if self.evidence.blocks.contains(&(self.session.clone(), step)) {
                     return Ok(());
                 }
                 if row["status"] == "DONE" {
-                    self.agy_resume(step);
+                    self.agy_resume(step, at);
                 }
             }
         }
         if self.turn.is_none() {
             return Ok(());
         }
-        if self.offset >= self.turn_errors_from {
-            let step = row["step_index"].as_u64();
-            if row["status"] == "ERROR" || row["type"] == "ERROR_MESSAGE" {
-                // The hook identifies a step, not its turn. Reject stale
-                // steps before they can reset a newer answer or cancellation.
-                if self.settlement.concluded()
-                    || step
-                        .zip(self.agy_step_index)
-                        .is_none_or(|(n, last)| n <= last)
-                    || at.zip(self.error_since).is_none_or(|(t, input)| t < input)
-                {
-                    return Ok(());
-                }
-            }
-            self.agy_step_index = self.agy_step_index.max(step);
-        }
+        self.agy_step_index = self.agy_step_index.max(step);
         self.agy_step(row, at);
         self.agy_tools(row, at);
         if row["type"] != "PLANNER_RESPONSE" || row["status"] != "DONE" || row["source"] != "MODEL"

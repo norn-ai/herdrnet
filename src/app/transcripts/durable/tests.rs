@@ -1063,6 +1063,12 @@ fn status_claude_orders_progress_join_and_one_end_across_restart() {
     l.resume();
     l.poll(idle(4), false).unwrap();
     assert_eq!(l.events().len(), 3);
+    // The tool resumes work after the confirmed reply. The shared
+    // fixture otherwise gives every record the same timestamp.
+    let mut r = r;
+    for index in [2, 0, 6] {
+        r[index]["timestamp"] = json!("2026-01-01T00:00:01Z");
+    }
     let mut tool = r[2].clone();
     tool["uuid"] = json!("later");
     l.add(&[tool]);

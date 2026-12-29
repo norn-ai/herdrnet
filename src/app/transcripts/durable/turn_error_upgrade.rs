@@ -85,7 +85,9 @@ fn claude_replays_queued_input_before_the_first_safe_checkpoint() {
     assert!(end["final"].is_array());
     let mut next = r[0].clone();
     next["uuid"] = json!("fresh");
-    l.add(&[next, error("new-error"), summary("new-error")]);
+    let mut fresh_error = error("new-error");
+    fresh_error["parentUuid"] = json!("fresh");
+    l.add(&[next, fresh_error, summary("new-error")]);
     l.twice(idle(4));
     let events = l.events();
     assert_eq!(
@@ -132,4 +134,60 @@ fn agy_keeps_the_old_open_turn_across_two_restarts() {
     restart(&mut l);
     l.twice(idle(4));
     assert_eq!(l.events(), events);
+}
+
+#[test]
+#[ignore = "run scripts/test-turn-error-upgrade.sh with the pre-upgrade writer"]
+fn claude_old_error_and_stop_cannot_replace_a_new_answer() {
+    let root =
+        std::path::PathBuf::from(std::env::var_os("HERDR_UPGRADE_LAB").unwrap()).join("duplicate");
+    let r = candidate_rows("claude");
+    let mut err = error("err1");
+    err["parentUuid"] = json!("input");
+    let mut stop = summary("err1");
+    stop["uuid"] = json!("old-stop");
+    if std::env::var_os("HERDR_UPGRADE_WRITE").is_some() {
+        let mut l = Lab::new("claude");
+        request_turn_starts(&mut l);
+        let mut next = r[0].clone();
+        next["uuid"] = json!("next");
+        next["timestamp"] = json!("2026-01-01T00:00:03Z");
+        l.add(&[r[0].clone(), err, stop, next]);
+        l.twice(idle(1));
+        assert_eq!(l.events().last().unwrap()["event"]["turn_id"], "next");
+        save(l, &root);
+        return;
+    }
+    let mut l = reopen(root, "claude");
+    let original = l.events();
+    l.twice(idle(2));
+    restart(&mut l);
+    let mut answer = r[5].clone();
+    answer["timestamp"] = json!("2026-01-01T00:00:04Z");
+    l.add(&[answer, summary("r3"), err.clone(), stop.clone()]);
+    l.twice(idle(3));
+    let next = l.events();
+    assert_eq!(
+        next.last().unwrap()["event"]["final"],
+        next[original.len()]["source_id"]
+    );
+    let mut fresh = r[0].clone();
+    fresh["uuid"] = json!("fresh");
+    fresh["timestamp"] = json!("2026-01-01T00:00:05Z");
+    let mut reply = r[6].clone();
+    reply["timestamp"] = json!("2026-01-01T00:00:06Z");
+    l.add(&[fresh, reply, summary("r4")]);
+    l.poll(Status::default(), false).unwrap();
+    restart(&mut l);
+    l.add(&[err, stop]);
+    l.twice(idle(4));
+    let events = l.events();
+    assert!(events.starts_with(&original));
+    let end = &events.last().unwrap()["event"];
+    assert_eq!(end["turn_id"], "fresh");
+    assert_eq!(end["final"], events[events.len() - 2]["source_id"], "{end}");
+    assert!(end.get("error").is_none());
+    restart(&mut l);
+    l.twice(idle(5));
+    assert_eq!(events, l.events());
 }

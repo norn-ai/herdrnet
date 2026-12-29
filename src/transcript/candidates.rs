@@ -26,7 +26,7 @@ pub(super) struct Evidence {
     pub(super) before_tool: Vec<Value>,
 }
 
-fn timestamp(value: &Value) -> Option<u64> {
+pub(super) fn timestamp(value: &Value) -> Option<u64> {
     let at = OffsetDateTime::parse(value.as_str()?, &Rfc3339).ok()?;
     u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()
 }
@@ -59,6 +59,12 @@ impl Reader {
             self.evidence.before_tool.clear();
             self.stuck = false;
         }
+        self.error_since = self.error_since.max(at);
+        if self.cli == "claude" {
+            self.claude_parent = Some(id.clone());
+        } else {
+            self.agy_step_index = id.parse().ok();
+        }
         self.inputs.push(id);
         if root {
             self.root_turn_started(at);
@@ -77,9 +83,27 @@ impl Reader {
         })
     }
 
+    // Carry only the proven tip of the main chain across checkpoints. A
+    // synthetic UUID absent from a legacy checkpoint proves no membership.
+    fn claude_linked(&self, row: &Value) -> bool {
+        self.claude_parent.is_some() && row["parentUuid"].as_str() == self.claude_parent.as_deref()
+    }
+
     pub(super) fn claude(&mut self, row: &Value) -> Check {
+        if self.turn_errors
+            && self.turn.is_some()
+            && row["sessionId"] == self.session
+            && row["isSidechain"] == false
+            && row["isApiErrorMessage"] != true
+            && row["subtype"] != "stop_hook_summary"
+            && self.claude_linked(row)
+        {
+            if let Ok(id) = required(&row["uuid"]) {
+                self.claude_parent = Some(id.into());
+            }
+        }
         if matches!(row["type"].as_str(), Some("system" | "attachment")) {
-            self.claude_stop(row);
+            self.claude_stop(row, timestamp(&row["timestamp"]));
         }
         if !matches!(row["type"].as_str(), Some("user" | "assistant")) || row["isSidechain"] == true
         {
@@ -111,7 +135,7 @@ impl Reader {
         }
         if !historical && row["type"] == "user" && row["entrypoint"] == "cli" {
             if row["promptSource"] == "system" {
-                self.system_prompt(row)?;
+                self.system_prompt(row, at)?;
             } else if row.get("promptSource").is_none() {
                 if self.status_journal() {
                     self.background_task(row);
@@ -136,37 +160,37 @@ impl Reader {
             return Ok(());
         }
         let api_error = row.get("isApiErrorMessage").is_some_and(|v| v != false);
-        if api_error && self.turn_errors && self.settlement.cancelled {
-            return Ok(());
-        }
-        if ["isMeta", "isCompactSummary", "isAbortedMidStream"]
+        let excluded = ["isMeta", "isCompactSummary", "isAbortedMidStream"]
             .iter()
-            .any(|key| row.get(key).is_some_and(|v| v != false))
-        {
-            self.claude_output(row);
-            self.evidence.before_tool.clear();
+            .any(|key| row.get(key).is_some_and(|v| v != false));
+        // An old open turn still uses the old rules for error publication.
+        // A duplicate appended beyond its verified prefix is not new output.
+        if api_error && self.offset >= self.turn_errors_from && self.settlement.concluded() {
             return Ok(());
         }
-        if api_error {
-            if self.turn_errors
-                && !historical
-                && self.status_journal()
-                && self.turn.is_some()
-                && self.offset >= self.published_from
-                && at.is_some()
+        if api_error && self.turn_errors {
+            if excluded
+                || historical
+                || !self.status_journal()
+                || self.turn.is_none()
+                || self.offset < self.published_from
+                || !self.claude_linked(row)
+                || at.zip(self.error_since).is_none_or(|(t, input)| t < input)
             {
-                if let (Ok(uuid), Some(error)) = (required(&row["uuid"]), errors::claude(row)) {
-                    // Synthetic messages have no API block index. Retain their UUIDs across replay.
-                    if !self.seen.insert(uuid.into()) {
-                        return Ok(());
-                    }
+                return Ok(());
+            }
+            if let (Ok(uuid), Some(error)) = (required(&row["uuid"]), errors::claude(row)) {
+                if self.seen.insert(uuid.into()) {
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     self.evidence.new_ids.push((uuid.into(), None));
+                    self.claude_parent = Some(uuid.into());
                     self.claude_error(row, uuid, error);
                     self.evidence.before_tool.clear();
-                    return Ok(());
                 }
             }
+            return Ok(());
+        }
+        if excluded || api_error {
             self.claude_output(row);
             self.evidence.before_tool.clear();
             return Ok(());
@@ -314,6 +338,22 @@ impl Reader {
         }
         if self.turn.is_none() {
             return Ok(());
+        }
+        if self.offset >= self.turn_errors_from {
+            let step = row["step_index"].as_u64();
+            if row["status"] == "ERROR" || row["type"] == "ERROR_MESSAGE" {
+                // The hook identifies a step, not its turn. Reject stale
+                // steps before they can reset a newer answer or cancellation.
+                if self.settlement.concluded()
+                    || step
+                        .zip(self.agy_step_index)
+                        .is_none_or(|(n, last)| n <= last)
+                    || at.zip(self.error_since).is_none_or(|(t, input)| t < input)
+                {
+                    return Ok(());
+                }
+            }
+            self.agy_step_index = self.agy_step_index.max(step);
         }
         self.agy_step(row, at);
         self.agy_tools(row, at);

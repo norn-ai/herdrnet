@@ -26,7 +26,7 @@ pub(super) struct Settlement {
     clipped: bool,
     background: bool,
     tool: bool,
-    pub(super) cancelled: bool,
+    cancelled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     claude_error_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,7 +66,7 @@ impl Reader {
             self.continuation.background = true;
         }
     }
-    pub(super) fn system_prompt(&mut self, row: &Value) -> Check {
+    pub(super) fn system_prompt(&mut self, row: &Value, at: Option<u64>) -> Check {
         if !self.status_journal() {
             self.continued();
             return Ok(());
@@ -95,6 +95,8 @@ impl Reader {
         self.continued();
         self.evidence.before_tool.clear();
         self.begin_continuation(uuid, parent);
+        self.error_since = at;
+        self.claude_parent = Some(uuid.into());
         Ok(())
     }
     pub(super) fn background_task(&mut self, row: &Value) {
@@ -144,7 +146,7 @@ impl Reader {
         self.settlement.error = Some(error);
     }
 
-    pub(super) fn claude_stop(&mut self, row: &Value) {
+    pub(super) fn claude_stop(&mut self, row: &Value, at: Option<u64>) {
         if row["isSidechain"] != false || row["sessionId"] != self.session {
             return;
         }
@@ -153,6 +155,12 @@ impl Reader {
             && self.settlement.error.is_some()
         {
             self.reset_claude_error();
+            return;
+        }
+        if self.offset >= self.turn_errors_from
+            && (self.settlement.concluded()
+                || at.zip(self.error_since).is_some_and(|(t, input)| t < input))
+        {
             return;
         }
         if self.settlement.claude_record.is_some()
@@ -198,6 +206,9 @@ impl Reader {
         }
     }
     pub(super) fn claude_end(&mut self, uuid: &str, event: Option<&Value>) {
+        if let Some(event) = event {
+            self.note_answer_time(event);
+        }
         self.settlement.claude_record = Some(uuid.to_owned());
         self.settlement.candidate = event.map(|e| source_id(&self.cli, &self.session, e));
     }
@@ -214,12 +225,6 @@ impl Reader {
         }
     }
     pub(super) fn agy_step(&mut self, row: &Value, at: Option<u64>) {
-        if self.turn_errors
-            && self.settlement.cancelled
-            && (row["status"] == "ERROR" || row["type"] == "ERROR_MESSAGE")
-        {
-            return;
-        }
         // Background Stops have no reply digest. When a previous task is
         // outstanding, another no-tool planner answer can be its report,
         // even in the same file read as the foreground answer.
@@ -257,6 +262,14 @@ impl Reader {
             }
         }
     }
+    // An answer waiting for its Stop is already newer than any earlier
+    // failure. A reply alone cannot supply the missing input boundary.
+    fn note_answer_time(&mut self, event: &Value) {
+        if self.error_since.is_some() {
+            self.error_since = self.error_since.max(event["source_at_ms"].as_u64());
+        }
+    }
+
     pub(super) fn agy_answer(&mut self, event: &Value) {
         if self.settlement.candidate.is_some() {
             return;
@@ -264,6 +277,7 @@ impl Reader {
         let Some(text) = event["text"].as_str() else {
             return;
         };
+        self.note_answer_time(event);
         self.settlement.candidate = Some(source_id(&self.cli, &self.session, event));
         self.settlement.clipped = event["source_truncated"] == true;
         self.settlement.agy_digest = Some(Sha256::digest(text).into());

@@ -4,6 +4,35 @@ use super::*;
 use regex::Regex;
 use std::sync::LazyLock;
 
+// Accept a DNS name, IPv4 or bracketed IPv6, with an optional numeric
+// port. Any ambiguity discards the entire non-whitespace token.
+fn valid_host_port(value: &str) -> bool {
+    let host = if value.ends_with(']') {
+        value
+    } else if let Some((host, port)) = value.rsplit_once(':') {
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+            return false;
+        }
+        host
+    } else {
+        value
+    };
+    if let Some(ip) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return ip.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 fn diagnostic(text: &str, category: Option<&str>) -> Option<Value> {
     const LIMIT: usize = 500;
     // Never scan an unbounded diagnostic. A quoted value, header or URL
@@ -18,9 +47,8 @@ fn diagnostic(text: &str, category: Option<&str>) -> Option<Value> {
     if text.trim().is_empty() {
         return None;
     }
-    static URL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+"#).expect("valid URL pattern")
-    });
+    static URL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://\S*"#).expect("valid URL pattern"));
     static HOME: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)([/\\](?:home|users)[/\\])[^/\\\r\n"']+"#).expect("valid home pattern")
     });
@@ -35,14 +63,17 @@ fn diagnostic(text: &str, category: Option<&str>) -> Option<Value> {
     let urls = URL.replace_all(text, |c: &regex::Captures<'_>| {
         let url = c.get(0).unwrap();
         let (scheme, rest) = url.as_str().split_once("://").unwrap();
-        let base = rest.split(['?', '#']).next().unwrap();
-        let (authority, path) = base.split_at(base.find('/').unwrap_or(base.len()));
-        let host = if truncated && url.end() == text.len() && authority == rest {
-            "[redacted]"
-        } else {
-            authority.rsplit('@').next().unwrap()
-        };
-        format!("{scheme}://{host}{path}")
+        let authority = rest.split(['/', '?', '#']).next().unwrap();
+        // The cut can hide an @ and turn a credential into an apparent host.
+        if truncated && url.end() == text.len() && authority == rest {
+            return "[redacted]".to_owned();
+        }
+        let host = authority.rsplit('@').next().unwrap();
+        if !valid_host_port(host) {
+            return "[redacted]".to_owned();
+        }
+        let suffix = if authority == rest { "" } else { "…" };
+        format!("{scheme}://{host}{suffix}")
     });
     let homes = HOME.replace_all(&urls, "${1}[redacted]");
     let clean = CREDENTIAL.replace_all(&homes, "${1}[redacted]");
@@ -115,17 +146,29 @@ pub(super) fn agy(row: &Value) -> Option<Value> {
 mod turn_errors {
     use super::*;
     #[test]
-    fn keep_public_parts_of_paths_and_drop_complete_queries() {
+    fn keep_only_url_origins_and_mask_invalid_hosts() {
         for (source, expected) in [
+            (
+                "https://hidden:pw@demo.invalid:443/api",
+                "https://demo.invalid:443…",
+            ),
+            (
+                "访问https://demo.invalid/a?token='HIDDEN'，失败",
+                "访问https://demo.invalid…",
+            ),
+            ("http://[::1]:80/path", "http://[::1]:80…"),
+            ("https://hidden:pw@/path", "[redacted]"),
+            ("http://hidden:badport/path", "[redacted]"),
+            ("https://invalid%40secret?no", "[redacted]"),
             ("/home/hidden/project", "/home/[redacted]/project"),
             ("Cookie: session=hidden", "Cookie: [redacted]"),
             (
                 "https://example.org/api?filter=(hidden)&id=hidden",
-                "https://example.org/api",
+                "https://example.org…",
             ),
             (
                 "https://example.org/api?key=hidden#hidden",
-                "https://example.org/api",
+                "https://example.org…",
             ),
         ] {
             assert_eq!(diagnostic(source, None).unwrap()["message"], expected);
@@ -147,7 +190,7 @@ mod turn_errors {
             let message = diagnostic(line, None).unwrap();
             assert!(!message.to_string().contains("hidden"), "{line}");
             if line.starts_with("https") {
-                assert_eq!(message["message"], "https://example.org/path");
+                assert_eq!(message["message"], "https://example.org…");
             }
         }
     }

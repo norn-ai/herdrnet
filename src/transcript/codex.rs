@@ -20,6 +20,18 @@ impl Reader {
         }
     }
 
+    // A matching turn_id identifies the completion even without timestamps.
+    // completed_at only has second precision, unlike the input item.
+    fn codex_error_time(&self, row: &Value) -> bool {
+        let p = &row["payload"];
+        let Some(input) = self.error_since else {
+            return true;
+        };
+        p["completed_at"].as_u64().is_none_or(|t| t >= input / 1000)
+            && p["completed_at_ms"].as_u64().is_none_or(|t| t >= input)
+            && candidates::timestamp(&row["timestamp"]).is_none_or(|t| t >= input)
+    }
+
     pub(super) fn codex(&mut self, row: &Value, held: bool) -> Check {
         let p = &row["payload"];
         if row["type"] == "session_meta" {
@@ -71,6 +83,7 @@ impl Reader {
                 self.isolate_turn("unsettled_turn");
             }
             self.begin_turn(turn.into());
+            self.error_since = p["started_at"].as_u64().and_then(|s| s.checked_mul(1000));
             return Ok(());
         }
         if !matches!(kind, "item_completed" | "turn_aborted" | "task_complete") {
@@ -117,7 +130,7 @@ impl Reader {
                 }
                 if let Some(reply) = &mut self.pending {
                     limit_reply(reply);
-                } else if self.turn_errors {
+                } else if self.turn_errors && self.codex_error_time(row) {
                     if let Some(error) = errors::codex(&p["error"]) {
                         event["error"] = error;
                     }
@@ -152,6 +165,10 @@ impl Reader {
             // A joined input supersedes the apparent final. Publish it once
             // for the inputs present when it was observed, before joining.
             self.publish_pending_progress();
+            self.error_since = self
+                .error_since
+                .max(p["completed_at_ms"].as_u64())
+                .max(candidates::timestamp(&row["timestamp"]));
             self.inputs.push(id.into());
             return Ok(());
         }

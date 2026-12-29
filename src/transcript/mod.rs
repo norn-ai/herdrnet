@@ -134,6 +134,12 @@ pub(crate) struct Reader {
     // even if its last records are appended after the upgrade.
     #[serde(default)]
     turn_errors: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error_since: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agy_step_index: Option<u64>,
     #[serde(skip)]
     pub(crate) turn_errors_from: u64,
     inputs: Vec<String>,
@@ -180,6 +186,9 @@ fn parse_record(line: &[u8]) -> Result<Value, &'static str> {
 
 impl Reader {
     fn begin_turn(&mut self, id: String) {
+        self.error_since = None;
+        self.claude_parent = None;
+        self.agy_step_index = None;
         self.turn = Some(id);
         self.turn_errors = self.offset >= self.turn_errors_from;
     }

@@ -705,6 +705,8 @@ Named sessions have separate sockets:
 ~/.config/herdr/sessions/<name>/herdr.sock
 ```
 
+On Unix, a connection timeout leaves the socket in place. If the server is busy, retry the connection later.
+
 Resolution order:
 
 1. explicit CLI `--session <name>`

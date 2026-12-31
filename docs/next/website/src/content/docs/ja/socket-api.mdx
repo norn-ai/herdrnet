@@ -528,6 +528,8 @@ Herdr はローカルソケット上の改行区切り JSON を使います。Un
 ~/.config/herdr/sessions/<name>/herdr.sock
 ```
 
+Unix では接続がタイムアウトしてもソケットは残ります。サーバーが混雑している場合は、時間をおいてから再接続してください。
+
 解決順:
 
 1. 明示的な CLI の `--session <name>`

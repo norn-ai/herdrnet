@@ -524,6 +524,8 @@ Herdr 在本地 socket 上使用换行分隔的 JSON。在 Unix 上,那个 socke
 ~/.config/herdr/sessions/<name>/herdr.sock
 ```
 
+在 Unix 上，连接超时会保留原有的套接字。如果服务器繁忙，请稍后重试。
+
 解析顺序:
 
 1. 显式的 CLI `--session <name>`

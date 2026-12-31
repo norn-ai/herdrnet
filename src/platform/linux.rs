@@ -33,6 +33,8 @@ pub(crate) use transcript::{
 pub(crate) use transcript::{
     birth as journal_birth, journal_process, resumed_transcript, JournalProcess,
 };
+mod child;
+pub(crate) use child::wait_for_child;
 mod shutdown;
 pub(crate) use shutdown::monitor_host_shutdown;
 

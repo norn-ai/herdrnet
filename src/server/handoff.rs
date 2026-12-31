@@ -387,7 +387,11 @@ fn read_line_unbuffered(stream: &mut dyn Read) -> io::Result<String> {
     let mut bytes = Vec::new();
     let mut byte = [0u8; 1];
     loop {
-        let read = stream.read(&mut byte)?;
+        let read = match stream.read(&mut byte) {
+            Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -497,12 +501,18 @@ fn recv_fd_batch(stream: &UnixStream, wanted: usize) -> io::Result<Vec<RawFd>> {
     msg.msg_iov = iov.as_mut_ptr();
     msg.msg_iovlen = iov.len() as _;
     msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = control.len() as _;
 
-    let read = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) };
-    if read < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let read = loop {
+        msg.msg_controllen = control.len() as _;
+        let read = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) };
+        if read >= 0 {
+            break read;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    };
 
     let mut out = Vec::new();
     unsafe {
@@ -560,6 +570,27 @@ pub(crate) fn log_import_result(panes: usize) {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn interrupted_handoff_read_preserves_the_partial_line() {
+        struct InterruptedOnce(bool);
+        impl Read for InterruptedOnce {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+
+        let mut stream = b"rea"
+            .as_slice()
+            .chain(InterruptedOnce(true))
+            .chain(b"dy\nnext\n".as_slice());
+        assert_eq!(read_line_unbuffered(&mut stream).unwrap(), "ready\n");
+        assert_eq!(read_line_unbuffered(&mut stream).unwrap(), "next\n");
+    }
 
     fn empty_snapshot() -> crate::persist::SessionSnapshot {
         crate::persist::SessionSnapshot {

@@ -68,6 +68,8 @@ pane_history = true
 
 When enabled, Herdr stores saved pane history in `session-history.json` next to `session.json`. Treat the Herdr config/session directory like terminal history.
 
+Herdr writes each layout and history file to a temporary file and synchronizes its contents before replacing the previous file. If writing or syncing the temporary file fails, the previous file stays in place.
+
 History is replayed only when it matches the exact saved layout. History from a different layout, including after manual snapshot recovery, is ignored. Older history files without layout verification are also ignored; newly saved history can be replayed on the next restart.
 
 ## Native agent session restore

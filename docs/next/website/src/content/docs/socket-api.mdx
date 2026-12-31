@@ -707,6 +707,8 @@ Named sessions have separate sockets:
 
 On Unix, a connection timeout leaves the socket in place. If the server is busy, retry the connection later.
 
+The API listener retries transient accept errors so later connections can still reach the session.
+
 Resolution order:
 
 1. explicit CLI `--session <name>`

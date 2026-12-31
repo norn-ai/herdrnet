@@ -709,6 +709,8 @@ On Unix, a connection timeout leaves the socket in place. If the server is busy,
 
 The API listener retries transient accept errors so later connections can still reach the session.
 
+If the system cannot start a connection worker, Herdr drops that connection and keeps serving other clients. If a prompt cannot get a completion worker, Herdr rejects it before typing any text.
+
 Resolution order:
 
 1. explicit CLI `--session <name>`

@@ -53,18 +53,13 @@ impl App {
             return;
         }
 
-        self.git_refresh_in_flight = true;
         let event_tx = self.event_tx.clone();
         let cache = self.git_status_cache.clone();
         let mut demand = self.git_refresh_demand();
         if self.git_identity_refresh_requested {
             demand.branch = true;
         }
-        self.git_identity_refresh_requested = false;
-        if refresh_repo_discovery {
-            self.last_git_repo_discovery_refresh = now;
-        }
-        std::thread::spawn(move || {
+        let spawned = crate::thread_spawn::spawn_named("herdr-git-refresh", move || {
             let output =
                 refresh_workspace_git_statuses_with_cache_and_demand(workspaces, &cache, demand);
             let _ = event_tx.blocking_send(AppEvent::GitStatusRefreshed {
@@ -72,6 +67,17 @@ impl App {
                 cache_updates: output.cache_updates,
             });
         });
+        if let Err(err) = spawned {
+            // Keep the pending requests and retry after the normal interval.
+            tracing::warn!(err = %err, "failed to spawn git refresh thread; retrying later");
+            self.last_git_remote_status_refresh = now;
+            return;
+        }
+        self.git_refresh_in_flight = true;
+        self.git_identity_refresh_requested = false;
+        if refresh_repo_discovery {
+            self.last_git_repo_discovery_refresh = now;
+        }
     }
 
     pub(crate) fn request_git_identity_refresh(&mut self, now: Instant) {
@@ -205,6 +211,27 @@ fn refresh_workspace_git_statuses_with_cache_and_demand(
 mod tests {
     use super::*;
     use crate::workspace::Workspace;
+
+    #[test]
+    fn failed_git_refresh_spawn_retries_after_interval() {
+        let mut config = crate::config::Config::default();
+        config.ui.sidebar.spaces.rows = vec![vec![crate::config::SpaceSidebarToken::Workspace]];
+        let mut app = test_app(&config);
+        app.state.workspaces.push(Workspace::test_new("test"));
+        let now = Instant::now();
+        app.request_git_identity_refresh(now);
+
+        crate::thread_spawn::test_hook::fail_next_spawns(1);
+        app.start_git_status_refresh_if_due(now);
+
+        let retry_at = app.git_refresh_deadline().expect("refresh still scheduled");
+        app.start_git_status_refresh_if_due(retry_at);
+        let event = app.event_rx.blocking_recv().expect("retried refresh");
+        assert!(matches!(
+            event,
+            crate::events::AppEvent::GitStatusRefreshed { .. }
+        ));
+    }
 
     #[test]
     fn git_refresh_deduplicates_workspaces_with_same_cache_key() {

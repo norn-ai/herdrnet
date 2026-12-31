@@ -231,9 +231,16 @@ impl App {
     ) {
         match self.plan_agent_history(&id, &params, home) {
             Ok(plan) => {
-                std::thread::spawn(move || {
-                    let _ = respond_to.send(plan.run(id));
-                });
+                let reply = respond_to.clone();
+                let request_id = id.clone();
+                if let Err(err) =
+                    crate::thread_spawn::spawn_named("herdr-agent-history", move || {
+                        let _ = reply.send(plan.run(request_id));
+                    })
+                {
+                    let _ =
+                        respond_to.send(encode_error(id, "agent_history_failed", err.to_string()));
+                }
             }
             Err(response) => {
                 let _ = respond_to.send(response);
@@ -462,10 +469,11 @@ impl App {
             }
             _ => return false,
         };
-        match self.queue_agent_prompt(request.id, params) {
-            Ok((id, agent, completion)) => {
-                std::thread::spawn(move || {
-                    let response = match wait_for_submission(completion) {
+        match self.queue_agent_prompt(request.id.clone(), params) {
+            Ok(submission) => {
+                let id = request.id;
+                submission.finish(move |agent, result| {
+                    let response = match result {
                         Ok(()) => encode_success(id, ResponseResult::AgentPrompted { agent }),
                         Err(failure) => failure.encode(id),
                     };
@@ -483,14 +491,7 @@ impl App {
         &mut self,
         id: String,
         params: AgentPromptParams,
-    ) -> Result<
-        (
-            String,
-            crate::api::schema::AgentInfo,
-            std::sync::mpsc::Receiver<std::io::Result<()>>,
-        ),
-        String,
-    > {
+    ) -> Result<AgentSubmission, String> {
         if params.text.is_empty() {
             return Err(encode_error(
                 id,
@@ -521,7 +522,7 @@ impl App {
         }
         let text = params.text;
         match self.submit_agent_prompt(resolved.ws_idx, resolved.pane_id, &text, submit_deadline) {
-            Ok(submission) => Ok((id, submission.agent, submission.completion)),
+            Ok(submission) => Ok(submission),
             Err(err) => Err(err.encode(id, &params.target)),
         }
     }
@@ -569,6 +570,15 @@ impl App {
         if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
             return Err(AgentSubmitError::NotForeground);
         }
+        // Reserve the waiter before writing any input. Otherwise a caller
+        // retrying a rejected request could send the same prompt twice.
+        let (waiter, work) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        crate::thread_spawn::spawn_named("herdr-agent-prompt", move || {
+            if let Ok(finish) = work.recv() {
+                finish();
+            }
+        })
+        .map_err(|err| AgentSubmitError::Failed(err.to_string()))?;
         if expected_agent == crate::detect::Agent::GithubCopilot {
             // Copilot ignores synthetic Enter after focus loss until it receives focus gained.
             let focus = crate::ghostty::encode_focus(crate::ghostty::FocusEvent::Gained)
@@ -597,7 +607,11 @@ impl App {
                 submit_deadline,
             )
             .map_err(|err| AgentSubmitError::Failed(err.to_string()))?;
-        Ok(AgentSubmission { agent, completion })
+        Ok(AgentSubmission {
+            agent,
+            completion,
+            waiter,
+        })
     }
 
     pub(super) fn handle_agent_read(
@@ -760,8 +774,20 @@ impl App {
 
 /// Text typed into an agent's terminal; `completion` reports when Enter was sent.
 pub(super) struct AgentSubmission {
-    pub(super) agent: AgentInfo,
-    pub(super) completion: std::sync::mpsc::Receiver<std::io::Result<()>>,
+    agent: AgentInfo,
+    completion: std::sync::mpsc::Receiver<std::io::Result<()>>,
+    waiter: std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>,
+}
+
+impl AgentSubmission {
+    pub(super) fn finish(
+        self,
+        handle: impl FnOnce(AgentInfo, Result<(), SubmissionFailure>) + Send + 'static,
+    ) {
+        let _ = self.waiter.send(Box::new(move || {
+            handle(self.agent, wait_for_submission(self.completion))
+        }));
+    }
 }
 
 // Only treat text between a live editor prompt and its cursor as a
@@ -847,7 +873,7 @@ impl std::fmt::Display for SubmissionFailure {
 }
 
 /// Waits until a queued submission sent Enter to the terminal.
-pub(super) fn wait_for_submission(
+fn wait_for_submission(
     completion: std::sync::mpsc::Receiver<std::io::Result<()>>,
 ) -> Result<(), SubmissionFailure> {
     match completion.recv() {
@@ -1104,6 +1130,86 @@ mod tests {
         let error: crate::api::schema::ErrorResponse = serde_json::from_str(&rejected).unwrap();
         assert_eq!(error.error.code, "agent_not_found");
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_waiter_spawn_failure_fails_before_submitting() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::OpenCode), AgentState::Idle);
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        crate::thread_spawn::test_hook::fail_next_spawns(1);
+        let response = run_deferred_agent_prompt(
+            &mut app,
+            "req",
+            AgentPromptParams {
+                target: "reviewer".into(),
+                text: "hello".into(),
+                wait: None,
+            },
+        );
+
+        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "agent_prompt_failed");
+        assert!(rx.try_recv().is_err(), "a failed prompt must not be sent");
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_validation_errors_win_over_waiter_spawn_failure() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::OpenCode), AgentState::Idle);
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        for (target, text, code) in [
+            ("reviewer", "", "empty_agent_prompt"),
+            ("missing", "hello", "agent_not_found"),
+        ] {
+            crate::thread_spawn::test_hook::fail_next_spawns(1);
+            let response = run_deferred_agent_prompt(
+                &mut app,
+                "req",
+                AgentPromptParams {
+                    target: target.into(),
+                    text: text.into(),
+                    wait: None,
+                },
+            );
+
+            let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+            assert_eq!(error.error.code, code);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn history_spawn_failure_returns_an_error_to_the_requester() {
+        let (mut app, pane_id) = claude_app();
+        let home = history_home("spawn-failure");
+        report_session(
+            &mut app,
+            &pane_id,
+            "herdr:claude",
+            "claude",
+            "missing-session",
+        );
+        crate::thread_spawn::test_hook::fail_next_spawns(1);
+        let response = agent_history(&mut app, Some(home.clone()), &pane_id, None);
+        assert_eq!(response["error"]["code"], "agent_history_failed");
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[tokio::test]

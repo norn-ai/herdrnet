@@ -7,18 +7,18 @@
 //! machines go to the relay, and `agent.deliver_call_notice` queues the
 //! notices that the relay brings from other machines for callers here.
 
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use crate::api::schema::{
-    AgentCallParams, AgentDeliverCallNoticeParams, AgentInfo, RemoteCaller, ResponseResult,
+    AgentCallParams, AgentDeliverCallNoticeParams, RemoteCaller, ResponseResult,
 };
 use crate::app::agent_calls::{CallCaller, NewAgentCall, RemoteCallCaller};
 use crate::app::App;
 use crate::detect::AgentState;
 use crate::events::AppEvent;
 
-use super::agents::{wait_for_submission, AgentSubmitError};
+use super::agents::{AgentSubmission, AgentSubmitError};
 use super::panes::pane_not_found;
 use super::responses::{encode_error, encode_error_body, encode_success};
 
@@ -53,8 +53,7 @@ fn caller_for_log(params: &AgentCallParams) -> String {
 /// A call whose task is on its way to the target.
 struct QueuedAgentCall {
     call_id: u64,
-    agent: AgentInfo,
-    completion: Receiver<std::io::Result<()>>,
+    submission: AgentSubmission,
 }
 
 impl App {
@@ -81,13 +80,13 @@ impl App {
             "agent call submitted"
         );
         let events = self.event_tx.clone();
-        std::thread::spawn(move || {
-            let response = match wait_for_submission(queued.completion) {
+        queued.submission.finish(move |agent, result| {
+            let response = match result {
                 Ok(()) => encode_success(
                     id,
                     ResponseResult::AgentCalled {
                         call_id: queued.call_id,
-                        agent: queued.agent,
+                        agent,
                     },
                 ),
                 Err(failure) => {
@@ -189,8 +188,7 @@ impl App {
         });
         Ok(QueuedAgentCall {
             call_id,
-            agent: submission.agent,
-            completion: submission.completion,
+            submission,
         })
     }
 
@@ -373,8 +371,8 @@ impl App {
                     self.state.agent_call_notice_submitted(notice.caller_pane);
                     tracing::info!(call_id = notice.call_id, "agent call notice submitted");
                     let call_id = notice.call_id;
-                    std::thread::spawn(move || {
-                        if let Err(failure) = wait_for_submission(submission.completion) {
+                    submission.finish(move |_, result| {
+                        if let Err(failure) = result {
                             tracing::warn!(call_id, %failure, "agent call notice was not submitted");
                         }
                     });
@@ -574,6 +572,16 @@ mod tests {
                 .is_err(),
             "no terminal input expected"
         );
+    }
+
+    #[tokio::test]
+    async fn call_waiter_spawn_failure_leaves_the_target_untouched() {
+        let mut f = fixture();
+        crate::thread_spawn::test_hook::fail_next_spawns(1);
+        let response = f.call("review the diff");
+        assert_eq!(response["error"]["code"], "agent_prompt_failed");
+        assert!(f.callee_input.try_recv().is_err());
+        assert_eq!(f.app.state.agent_call_of_callee(f.callee), None);
     }
 
     #[tokio::test]
